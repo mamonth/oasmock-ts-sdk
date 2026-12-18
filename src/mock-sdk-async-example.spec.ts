@@ -8,10 +8,18 @@ Then addAsyncExample is called with mapped async params
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MockSDK } from './mock-sdk';
 import { MockSDKAsyncEventExample, MockSDKAsyncExample } from './mock-sdk-async-example';
-import { SDKEvent } from './types';
+import { type IAsyncExampleRequest, SDKEvent } from './types';
 
-const mockAddAsyncExample = vi.fn();
+const mockAddAsyncExample = vi.fn<MockSDK['addAsyncExample']>();
 const mockSdk = { addAsyncExample: mockAddAsyncExample } as unknown as MockSDK;
+
+function firstAsyncExampleRequest(): IAsyncExampleRequest {
+  const call = mockAddAsyncExample.mock.calls[0];
+  if (!call) {
+    throw new Error('Expected addAsyncExample to be called');
+  }
+  return call[0];
+}
 
 beforeEach(() => {
   mockAddAsyncExample.mockClear();
@@ -73,7 +81,7 @@ describe('MockSDKAsyncEventExample', () => {
 
     await example.push({});
 
-    const params = mockAddAsyncExample.mock.calls[0][0];
+    const params = firstAsyncExampleRequest();
     expect(params.conditions).toEqual({
       '{$event.name}': 'user.created',
       '{$connection.id}': 'conn-1',
@@ -92,7 +100,7 @@ describe('MockSDKAsyncEventExample', () => {
 
     await example.pushOnce({ hello: true }, { ttl: '10s' });
 
-    const params = mockAddAsyncExample.mock.calls[0][0];
+    const params = firstAsyncExampleRequest();
     expect(params.once).toBe(true);
     expect(params.ttl).toBe(10);
   });
@@ -109,7 +117,7 @@ describe('MockSDKAsyncEventExample', () => {
 
     await example.push({});
 
-    expect(mockAddAsyncExample.mock.calls[0][0].delay).toBe(1000);
+    expect(firstAsyncExampleRequest().delay).toBe(1000);
   });
 
   /*
@@ -124,22 +132,78 @@ describe('MockSDKAsyncEventExample', () => {
 
     await example.push({}, { ttl: '10s', validate: false });
 
-    const params = mockAddAsyncExample.mock.calls[0][0];
+    const params = firstAsyncExampleRequest();
     expect(params.ttl).toBe(10);
     expect(params.validate).toBe(false);
   });
 
   /*
-  Scenario: Rejecting wildcard event identity
-  Given an event example with SDKEvent.ANY
+  Scenario: Rejecting wildcard event identity without event conditions
+  Given an event example with SDKEvent.ANY and no conditions
   When push is called
-  Then throws because the server does not support wildcard identities
+  Then throws requiring an event-context condition
   */
-  it('should throw for SDKEvent.ANY', async () => {
+  it('should throw for SDKEvent.ANY without event conditions', async () => {
     const example = eventExample(SDKEvent.ANY);
 
     await expect(example.push({})).rejects.toThrow(
-      'SDKEvent.ANY is not supported by the server for event examples'
+      'Event examples require an event-context condition'
+    );
+    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+  });
+
+  /*
+  Scenario: Supporting wildcard event identity with event conditions
+  Given an event example with SDKEvent.ANY and an event data condition
+  When push is called
+  Then registers without an event.name pin
+  */
+  it('should allow SDKEvent.ANY with event context conditions', async () => {
+    const example = eventExample(SDKEvent.ANY).withConditions({
+      '{$event.data}': { type: 'object' },
+      '{$connection.id}': 'conn-1',
+    });
+    mockAddAsyncExample.mockResolvedValue('example-1');
+
+    const id = await example.push({ ok: true });
+
+    expect(id).toBe('example-1');
+    expect(mockAddAsyncExample).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conditions: {
+          '{$event.data}': { type: 'object' },
+          '{$connection.id}': 'conn-1',
+        },
+      })
+    );
+  });
+
+  /*
+  Scenario: Rejecting reply contexts on event examples
+  Given a concrete event example with a reply-context condition
+  When push is called
+  Then throws before calling the server
+  */
+  it('should reject reply contexts on event examples', async () => {
+    const example = eventExample('user.created').withConditions({
+      '{$message.payload.kind}': 'ping',
+    });
+
+    await expect(example.push({})).rejects.toThrow('Event examples cannot mix reply contexts');
+    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+  });
+
+  /*
+  Scenario: Rejecting templated event identity values
+  Given an event example whose identity value contains a template
+  When push is called
+  Then throws before calling the server
+  */
+  it('should reject templated event identity values', async () => {
+    const example = eventExample('order-{$state.tenant}');
+
+    await expect(example.push({})).rejects.toThrow(
+      'Event name must be a literal string without {$...} templates'
     );
     expect(mockAddAsyncExample).not.toHaveBeenCalled();
   });
@@ -156,7 +220,7 @@ describe('MockSDKAsyncEventExample', () => {
 
     await example.push({});
 
-    expect(mockAddAsyncExample.mock.calls[0][0].conditions).toEqual({
+    expect(firstAsyncExampleRequest().conditions).toEqual({
       '{$event.name}': 'receive',
     });
   });
@@ -176,7 +240,7 @@ describe('MockSDKAsyncExample (interval)', () => {
     const id = await example.push({ ping: 'pong' }, { ttl: '10s', validate: false });
 
     expect(id).toBe('example-2');
-    const params = mockAddAsyncExample.mock.calls[0][0];
+    const params = firstAsyncExampleRequest();
     expect(params.interval).toBe(1000);
     expect(params.ttl).toBe(10);
     expect(params.validate).toBe(false);

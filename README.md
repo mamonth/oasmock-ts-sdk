@@ -115,10 +115,134 @@ const qaA = (await mockSDK.getConsumerList('/qoden/OpenOrders'))
 await qaA?.push([{ orderId: 'grid-1' }])  // arrays/scalars delivered verbatim
 
 // Management notification stream (lazy WebSocket)
-const off = mockSDK.on('push', ({ push }) => console.log(push.channel, push.payload))
-const offEvents = mockSDK.on('user.created', ({ event }) => console.log(event.name))
-off()  // unsubscribe; socket closes when the last handler is removed
+const off = mockSDK.onType('push', ({ push }) => console.log(push.channel, push.payload))
+const offEvents = mockSDK.onEvent('user.created', ({ event }) => console.log(event.name))
+off()  // unsubscribe; the connection closes when its last handler is removed
 ```
+
+### v0.1.3 features
+
+#### State management
+
+```typescript
+// Write state with path-aware keys and operators; omit namespace for the empty namespace.
+// Namespaces are raw schema prefixes: '/v1' stays '/v1' (trailing slashes are trimmed)
+await mockSDK.state.set(
+  {
+    greeting: 'hello',
+    'orders.count': { increment: 1 },
+    flags: { merge: { beta: true } },
+    obsolete: null, // delete
+  },
+  '/v1'
+)
+
+const namespaceState = await mockSDK.state.get('/v1')
+const allState = await mockSDK.state.list()
+await mockSDK.state.clear()      // clears the empty namespace
+await mockSDK.state.clear('/v1')
+await mockSDK.state.clearAll()
+```
+
+#### Dynamic replies and event/connection matching
+
+```typescript
+// Dynamic WS/HTTP reply example (omit withConditions for an unconditional reply).
+// Reply delay/drop are configured on the builder, not in respondWith response data.
+await mockSDK
+  .asyncChannel('/schema-prefix/chat', 'ws')
+  .onReply()
+  .withConditions({
+    '{$message.payload.kind}': 'ping',
+    '{$connection.header.x-tenant}': 'acme',
+  })
+  .withDelay('100ms')
+  .withDrop('close')
+  .respondWith({ body: { kind: 'pong' } })
+
+// Wildcard event identity with event data and per-connection recipient targeting
+await mockSDK
+  .asyncChannel('/schema-prefix/user/updates')
+  .onEvent('*')
+  .withConditions({
+    '{$event.parity}': { type: 'string' },
+    '{$connection.id}': '{$event.connectionId}',
+  })
+  .push({ kind: 'targeted' })
+```
+
+#### Delay and drop on sync examples
+
+```typescript
+await mockSDK.onRequest('/slow').respondWith({ body: { ok: true }, delay: '250ms' })
+await mockSDK.onRequest('/flaky').respondWith({ drop: 'reset' })
+```
+
+#### Request history v2
+
+```typescript
+const page = await mockSDK.getRequestList({
+  pathPrefix: '/orders',
+  method: 'POST',
+  protocol: 'http',
+  responseCode: 201,
+  bodyFields: { 'items.id': '42' },
+  queryFields: { page: '2' },
+  order: 'desc',
+  limit: 50,
+})
+const older = await mockSDK.getRequestList({ fromSeq: page.at(-1)?.seq, limit: 50 })
+```
+
+#### Live management stream filters
+
+```typescript
+// Filter object: values within one filter are ORed, different filters ANDed
+const offLifecycle = mockSDK.on(
+  { types: ['request', 'response'], protocols: 'http' },
+  (envelope) => {
+    if (envelope.type === 'request') console.log(envelope.request.requestId)
+    if (envelope.type === 'response') console.log(envelope.response.statusCode)
+  }
+)
+const offReady = mockSDK.onType('subscribed', () => console.log('stream subscribed'))
+const offExample = mockSDK.onType('example', ({ example }) => console.log(example.exampleId))
+offLifecycle()
+offReady()
+offExample()
+```
+
+The stream sends a `subscribed` control frame first, carries a global `seq` on
+domain envelopes, and has no replay. Readiness is per filter-set connection:
+`sdk.onType('subscribed', ...)` does not imply that other filter sockets are ready;
+include `'subscribed'` in the same filter set's `types` to await that connection.
+Server rejection of malformed examples (`400`/`413`) now surfaces the server
+error message through `OASMockApiError`.
+
+### HTTPS / TLS
+
+The v0.1.3 server can serve HTTPS alongside HTTP (`--tls-cert`, `--tls-key`,
+`--tls-port`). Point the SDK at the HTTPS listener; the management stream uses
+`wss://` automatically:
+
+```typescript
+const mockSDK = new MockSDK('https://localhost:8443')
+```
+
+Trust the server certificate through the platform store or `NODE_EXTRA_CA_CERTS`
+for self-signed certificates.
+
+### Other v0.1.3 changes
+
+- Request history now defaults to newest-first, exposes `seq` cursor paging and
+  extra filters/metadata, and no longer records management calls under `/_mock/*`.
+- Legacy `/_mock/ws/*` and `/_mock/events/fire` endpoints are removed; the SDK
+  uses the canonical `/async/messages`, `/async/consumers`, and `/events` API.
+- Server-side options such as raw WebSocket keepalive (`--ws-read-idle`,
+  `x-ws-*`), global `--delay`, and RPC procedure-path routing are configured on
+  the OASMock server; see the upstream OASMock docs for flags and spec extensions.
+- All SDK delay options — including `fireEvent()` and `pushToChannel()` — enforce
+  a `0..86400000 ms` (24h) client-side bound as an SDK design decision.
 
 ## API Reference
 
@@ -145,7 +269,13 @@ npm run format
 ### Type Checking
 ```bash
 npm run typecheck
+npm run typecheck:test
 ```
+
+`npm run typecheck` checks the library sources. `npm run typecheck:test` also
+checks unit specs, integration tests, and compile-time API assertions against
+the source types; run `npm run build` first when exercising the integration
+tests.
 
 ## Releasing
 

@@ -2,3 +2,4 @@ node_modules
 dist
 coverage
 src/client/generated
+.project-graph-cache.json

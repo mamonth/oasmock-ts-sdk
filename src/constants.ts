@@ -59,6 +59,21 @@ export const CONDITION_KEY_PREFIXES = {
 export const DEFAULT_ASYNC_PROTOCOL = 'ws' as const;
 
 /**
+ * Maximum local delay accepted by the server (24 hours in milliseconds).
+ */
+export const MAX_DELAY_MS = 86_400_000;
+
+/**
+ * Valid transport protocols used by filters and request history.
+ */
+export const VALID_PROTOCOLS = ['http', 'ws', 'signalr'] as const;
+
+/**
+ * Valid drop kinds for reply/response examples.
+ */
+export const VALID_DROP_KINDS = ['reset', 'close'] as const;
+
+/**
  * Default timeouts used by integration test tooling (milliseconds).
  */
 export const DEFAULT_TIMEOUTS = {

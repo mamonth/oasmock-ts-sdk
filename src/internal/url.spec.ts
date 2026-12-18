@@ -6,7 +6,7 @@ Then returns URL with /_mock suffix and no duplicate slashes
 */
 
 import { describe, expect, it } from 'vitest';
-import { normalizeBaseUrl } from './url';
+import { normalizeBaseUrl, normalizeStateNamespace } from './url';
 
 describe('normalizeBaseUrl', () => {
   /*
@@ -47,5 +47,30 @@ describe('normalizeBaseUrl', () => {
   */
   it('should preserve path segments before adding suffix', () => {
     expect(normalizeBaseUrl('http://example.com/api')).toBe('http://example.com/api/_mock');
+  });
+});
+
+describe('normalizeStateNamespace', () => {
+  /*
+  Scenario: Preserving a leading slash schema prefix while trimming trailing slashes
+  Given namespaces written as schema prefixes with leading and trailing slashes
+  When normalizeStateNamespace is called
+  Then the leading slash is kept and only trailing slashes are removed
+  */
+  it('should preserve leading slash and trim trailing slashes', () => {
+    expect(normalizeStateNamespace('/v1/')).toBe('/v1');
+    expect(normalizeStateNamespace('api/v2//')).toBe('api/v2');
+    expect(normalizeStateNamespace('/')).toBe('');
+  });
+
+  /*
+  Scenario: Normalizing an omitted namespace
+  Given an undefined namespace
+  When normalizeStateNamespace is called
+  Then returns the empty namespace
+  */
+  it('should map an omitted namespace to empty', () => {
+    expect(normalizeStateNamespace()).toBe('');
+    expect(normalizeStateNamespace('')).toBe('');
   });
 });

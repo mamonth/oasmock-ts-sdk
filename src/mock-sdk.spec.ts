@@ -8,7 +8,45 @@ Then returns properly formatted runtime expression string
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HttpClient } from './client/http';
 import { MockSDK } from './mock-sdk';
-import type { IClearExamplesOptions } from './types';
+import type {
+  IClearExamplesOptions,
+  IEventEnvelope,
+  IRequestEnvelope,
+  WebSocketLike,
+} from './types';
+
+class FakeStreamSocket implements WebSocketLike {
+  closed = false;
+  private readonly listeners = new Map<string, Set<(event: unknown) => void>>();
+
+  constructor(readonly url: string) {}
+
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    const set = this.listeners.get(type) ?? new Set();
+    set.add(listener);
+    this.listeners.set(type, set);
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+
+  emitMessage(envelope: unknown): void {
+    for (const listener of this.listeners.get('message') ?? []) {
+      listener({ data: JSON.stringify(envelope) });
+    }
+  }
+}
+
+function createStreamSocketFactory() {
+  const sockets: FakeStreamSocket[] = [];
+  const wsFactory = vi.fn((url: string) => {
+    const socket = new FakeStreamSocket(url);
+    sockets.push(socket);
+    return socket;
+  });
+  return { sockets, wsFactory };
+}
 
 const { mockCreateHttpClient, mockExampleIdStore } = vi.hoisted(() => ({
   mockCreateHttpClient: vi.fn(),
@@ -60,6 +98,11 @@ describe('MockSDK', () => {
     createExample: vi.fn(),
     deleteExample: vi.fn(),
     getRequests: vi.fn(),
+    listState: vi.fn(),
+    getStateNamespace: vi.fn(),
+    setStateValues: vi.fn(),
+    clearStateNamespace: vi.fn(),
+    clearAllState: vi.fn(),
     fireEvent: vi.fn(),
     postMessage: vi.fn(),
     listConsumers: vi.fn(),
@@ -74,6 +117,11 @@ describe('MockSDK', () => {
     vi.mocked(mockHttpClient.createExample).mockClear();
     vi.mocked(mockHttpClient.deleteExample).mockClear();
     vi.mocked(mockHttpClient.getRequests).mockClear();
+    vi.mocked(mockHttpClient.listState).mockClear();
+    vi.mocked(mockHttpClient.getStateNamespace).mockClear();
+    vi.mocked(mockHttpClient.setStateValues).mockClear();
+    vi.mocked(mockHttpClient.clearStateNamespace).mockClear();
+    vi.mocked(mockHttpClient.clearAllState).mockClear();
     vi.mocked(mockHttpClient.fireEvent).mockClear();
     vi.mocked(mockHttpClient.postMessage).mockClear();
     vi.mocked(mockHttpClient.listConsumers).mockClear();
@@ -245,7 +293,7 @@ describe('MockSDK', () => {
       const result = await sdk.setExample(conditions, responseData);
 
       expect(mockHttpClient.createExample).toHaveBeenCalledOnce();
-      const calledWith = vi.mocked(mockHttpClient.createExample).mock.calls[0][0];
+      const calledWith = vi.mocked(mockHttpClient.createExample).mock.calls[0]?.[0];
       expect(calledWith).toMatchObject({
         path: '/test',
         method: 'GET',
@@ -271,8 +319,8 @@ describe('MockSDK', () => {
       const conditions = { path: '/test' };
       await sdk.setExample(conditions, { body: { ok: true } });
 
-      const calledWith = vi.mocked(mockHttpClient.createExample).mock.calls[0][0];
-      expect(calledWith.response.code).toBe(200);
+      const calledWith = vi.mocked(mockHttpClient.createExample).mock.calls[0]?.[0];
+      expect(calledWith?.response.code).toBe(200);
     });
 
     /*
@@ -290,8 +338,8 @@ describe('MockSDK', () => {
       const responseData = { code: 200, ttl: 60 };
       await sdk.setExample(conditions, responseData);
 
-      const calledWith = vi.mocked(mockHttpClient.createExample).mock.calls[0][0];
-      expect(calledWith.ttl).toBe(60);
+      const calledWith = vi.mocked(mockHttpClient.createExample).mock.calls[0]?.[0];
+      expect(calledWith?.ttl).toBe(60);
     });
 
     /*
@@ -402,7 +450,7 @@ describe('MockSDK', () => {
 
       await sdk.getRequestList({ since: '-10s', till: '+1h' });
 
-      const calledWith = vi.mocked(mockHttpClient.getRequests).mock.calls[0][0];
+      const calledWith = vi.mocked(mockHttpClient.getRequests).mock.calls[0]?.[0];
       expect(calledWith).toHaveProperty('time_from');
       expect(calledWith).toHaveProperty('time_till');
       expect(typeof calledWith?.time_from).toBe('number');
@@ -456,6 +504,7 @@ describe('MockSDK', () => {
 
       expect(mockHttpClient.getRequests).toHaveBeenCalledWith({
         path: '/test',
+        order: 'desc',
         limit: 1,
       });
       expect(result).toEqual(mockItem);
@@ -602,7 +651,7 @@ describe('MockSDK', () => {
       vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
         status: undefined,
         error,
-      });
+      } as unknown as DeleteResult);
 
       await expect(sdk.deleteExample('example-1')).rejects.toMatchObject({
         message: 'Failed to delete example: example-1 (status unknown)',
@@ -662,6 +711,195 @@ describe('MockSDK', () => {
       await sdk.deleteExample('gone');
 
       expect(store.remove).toHaveBeenCalledWith('gone');
+    });
+  });
+
+  describe('addAsyncExample validation', () => {
+    /*
+    Scenario: Normalizing async duration strings and reply drop
+    Given an async reply request with duration strings and a drop kind
+    When addAsyncExample is called
+    Then the wire payload receives resolved milliseconds, seconds, and the drop
+    */
+    it('should normalize async duration strings and reply drop', async () => {
+      const sdk = new MockSDK('http://localhost:19191');
+      vi.mocked(mockHttpClient.createExample).mockResolvedValue({
+        success: true,
+        id: 'async-1',
+      });
+
+      await sdk.addAsyncExample({
+        channel: '/ch',
+        protocol: 'ws',
+        conditions: { '{$request.body.id}': '1' },
+        delay: '250ms',
+        ttl: '1m',
+        drop: 'reset',
+        payload: { ok: true },
+      });
+
+      const calledWith = vi.mocked(mockHttpClient.createExample).mock.calls[0]?.[0];
+      expect(calledWith?.delay).toBe(250);
+      expect(calledWith?.ttl).toBe(60);
+      expect(calledWith?.drop).toBe('reset');
+    });
+
+    /*
+    Scenario: Rejecting invalid async delays
+    Given a negative, fractional, over-bound, or unparseable delay
+    When addAsyncExample is called
+    Then it throws before sending to the HTTP client
+    */
+    it.each<[number | string]>([
+      [-1],
+      [1.5],
+      [86_400_001],
+      ['soon'],
+    ])('should reject invalid async delay %s', async (delay) => {
+      const sdk = new MockSDK('http://localhost:19191');
+
+      await expect(sdk.addAsyncExample({ channel: '/ch', delay, payload: {} })).rejects.toThrow(
+        /Invalid (delay|duration)/
+      );
+      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
+    });
+
+    /*
+    Scenario: Rejecting invalid async ttl values
+    Given a negative, fractional, sub-second, or unparseable ttl
+    When addAsyncExample is called
+    Then it throws before sending to the HTTP client
+    */
+    it.each<[number | string]>([
+      [-1],
+      [1.5],
+      ['500ms'],
+      ['soon'],
+    ])('should reject invalid async ttl %s', async (ttl) => {
+      const sdk = new MockSDK('http://localhost:19191');
+
+      await expect(sdk.addAsyncExample({ channel: '/ch', ttl, payload: {} })).rejects.toThrow(
+        /ttl must|Invalid duration/
+      );
+      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
+    });
+
+    /*
+    Scenario: Rejecting invalid async intervals
+    Given a zero, negative, or fractional interval
+    When addAsyncExample is called
+    Then it throws before sending to the HTTP client
+    */
+    it.each<[number]>([
+      [0],
+      [-1],
+      [1.5],
+    ])('should reject invalid async interval %s', async (interval) => {
+      const sdk = new MockSDK('http://localhost:19191');
+
+      await expect(sdk.addAsyncExample({ channel: '/ch', interval, payload: {} })).rejects.toThrow(
+        'Invalid interval'
+      );
+      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
+    });
+
+    /*
+    Scenario: Rejecting conditions on interval examples
+    Given an interval request with non-empty conditions
+    When addAsyncExample is called
+    Then it throws because interval examples are single-trigger
+    */
+    it('should reject interval examples with conditions', async () => {
+      const sdk = new MockSDK('http://localhost:19191');
+
+      await expect(
+        sdk.addAsyncExample({
+          channel: '/ch',
+          interval: 1000,
+          conditions: { '{$event.name}': 'user.created' },
+          payload: {},
+        })
+      ).rejects.toThrow('Interval examples are single-trigger and cannot have conditions');
+      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
+    });
+
+    /*
+    Scenario: Rejecting invalid drop kinds
+    Given an unsupported drop value on a reply example
+    When addAsyncExample is called
+    Then it throws before sending to the HTTP client
+    */
+    it('should reject invalid async drop kind', async () => {
+      const sdk = new MockSDK('http://localhost:19191');
+
+      await expect(
+        sdk.addAsyncExample({ channel: '/ch', drop: 'invalid' as 'reset', payload: {} })
+      ).rejects.toThrow('Invalid drop kind');
+      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
+    });
+
+    /*
+    Scenario: Rejecting drop on emission examples
+    Given an interval or event-context request with a drop kind
+    When addAsyncExample is called
+    Then it throws because drop is only valid for reply/response examples
+    */
+    it.each<[string, { interval?: number; conditions?: Record<string, unknown> }]>([
+      ['interval', { interval: 1000 }],
+      ['event-context', { conditions: { '{$event.name}': 'user.created' } }],
+    ])('should reject drop on %s examples', async (_name, trigger) => {
+      const sdk = new MockSDK('http://localhost:19191');
+
+      await expect(
+        sdk.addAsyncExample({ channel: '/ch', ...trigger, drop: 'reset', payload: {} })
+      ).rejects.toThrow('drop is valid only for reply/response examples');
+      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
+    });
+
+    /*
+    Scenario: Rejecting invalid async conditions
+    Given mixed, protocol-invalid, identity-invalid, or contextless conditions
+    When addAsyncExample is called
+    Then it throws before sending to the HTTP client
+    */
+    it.each<[string, Record<string, unknown>, 'ws' | 'http', string]>([
+      [
+        'mixed event and reply contexts',
+        { '{$event.name}': 'user.created', '{$request.body.id}': '1' },
+        'ws',
+        'Event examples cannot mix reply contexts',
+      ],
+      [
+        'event connection conditions on HTTP',
+        { '{$event.name}': 'user.created', '{$connection.id}': 'conn-1' },
+        'http',
+        'Connection conditions ({$connection.*}) are not supported on HTTP targets',
+      ],
+      [
+        'reply connection conditions on HTTP',
+        { '{$request.body.id}': '1', '{$connection.id}': 'conn-1' },
+        'http',
+        'Connection conditions ({$connection.*}) are not supported on HTTP targets',
+      ],
+      [
+        'invalid event identity value',
+        { '{$event.name}': 123 },
+        'ws',
+        'Event identity condition {$event.name} must be a non-empty literal string',
+      ],
+      [
+        'literal-only reply conditions',
+        { static: 'value' },
+        'ws',
+        'Reply conditions must reference a reply context',
+      ],
+    ])('should reject %s', async (_name, conditions, protocol, message) => {
+      const sdk = new MockSDK('http://localhost:19191');
+
+      await expect(
+        sdk.addAsyncExample({ channel: '/ch', protocol, conditions, payload: {} })
+      ).rejects.toThrow(message);
+      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
     });
   });
 
@@ -828,7 +1066,7 @@ describe('MockSDK', () => {
 
       const off = sdk.createScope().on('push', () => {});
 
-      expect(wsFactory).toHaveBeenCalledWith('wss://example.com/_mock/stream');
+      expect(wsFactory).toHaveBeenCalledWith('wss://example.com/_mock/stream?types=push');
       off();
     });
 
@@ -1279,8 +1517,8 @@ describe('MockSDK', () => {
         channel: '/schema/user/updates',
         protocol: 'ws',
       });
-      expect(typeof consumers[0].disconnect).toBe('function');
-      expect(typeof consumers[0].push).toBe('function');
+      expect(typeof consumers[0]?.disconnect).toBe('function');
+      expect(typeof consumers[0]?.push).toBe('function');
     });
 
     /*
@@ -1311,7 +1549,7 @@ describe('MockSDK', () => {
         protocol: 'signalr',
         path: '/qoden/ws/account/qa-A',
       });
-      expect(consumers[0].path).toBe('/qoden/ws/account/qa-A');
+      expect(consumers[0]?.path).toBe('/qoden/ws/account/qa-A');
     });
 
     /*
@@ -1435,6 +1673,426 @@ describe('MockSDK', () => {
         channel: '/schema-prefix/user/updates',
         payload: { now: true },
       });
+    });
+  });
+
+  describe('state facade', () => {
+    /*
+    Scenario: Listing all state namespaces through the facade
+    Given an HTTP client returning namespaced state
+    When sdk.state.list is called
+    Then returns the snapshot data
+    */
+    it('should list state via the facade', async () => {
+      const sdk = new MockSDK('http://localhost:19191');
+      vi.mocked(mockHttpClient.listState).mockResolvedValue({
+        data: { '': { a: 1 }, v1: { b: 2 } },
+      });
+
+      const result = await sdk.state.list();
+
+      expect(result).toEqual({ '': { a: 1 }, v1: { b: 2 } });
+    });
+
+    /*
+    Scenario: Reading a namespace while preserving its leading slash
+    Given a namespace '/v1'
+    When sdk.state.get is called
+    Then queries the raw schema-prefix namespace '/v1'
+    */
+    it('should preserve the schema-prefix namespace when reading state', async () => {
+      const sdk = new MockSDK('http://localhost:19191');
+      vi.mocked(mockHttpClient.getStateNamespace).mockResolvedValue({ data: { a: 1 } });
+
+      const result = await sdk.state.get('/v1/');
+
+      expect(mockHttpClient.getStateNamespace).toHaveBeenCalledWith('/v1');
+      expect(result).toEqual({ a: 1 });
+    });
+
+    /*
+    Scenario: Reading a missing namespace response
+    Given the HTTP client returns undefined
+    When sdk.state.get is called
+    Then returns an empty state map
+    */
+    it('should return empty map when state response is absent', async () => {
+      const sdk = new MockSDK('http://localhost:19191');
+      vi.mocked(mockHttpClient.getStateNamespace).mockResolvedValue(undefined);
+
+      expect(await sdk.state.get('v1')).toEqual({});
+    });
+
+    /*
+    Scenario: Writing state with operators
+    Given operator entries and a namespace
+    When sdk.state.set is called
+    Then forwards the values map to the HTTP client
+    */
+    it('should write state values via the facade', async () => {
+      const sdk = new MockSDK('http://localhost:19191');
+      vi.mocked(mockHttpClient.setStateValues).mockResolvedValue({ success: true });
+      const values = { 'orders.count': { increment: 1 }, obsolete: null };
+
+      await sdk.state.set(values, '/v1');
+
+      expect(mockHttpClient.setStateValues).toHaveBeenCalledWith('/v1', values);
+    });
+
+    /*
+    Scenario: Clearing a state namespace
+    Given a namespace
+    When sdk.state.clear is called
+    Then invokes the namespace clear HTTP client operation
+    */
+    it('should clear a state namespace', async () => {
+      const sdk = new MockSDK('http://localhost:19191');
+      vi.mocked(mockHttpClient.clearStateNamespace).mockResolvedValue({ success: true });
+
+      await sdk.state.clear('/v1');
+
+      expect(mockHttpClient.clearStateNamespace).toHaveBeenCalledWith('/v1');
+    });
+
+    /*
+    Scenario: Clearing all state
+    Given the clearAll helper
+    When sdk.state.clearAll is called
+    Then invokes the clear all HTTP client operation
+    */
+    it('should clear all state', async () => {
+      const sdk = new MockSDK('http://localhost:19191');
+      vi.mocked(mockHttpClient.clearAllState).mockResolvedValue({ success: true });
+
+      await sdk.state.clearAll();
+
+      expect(mockHttpClient.clearAllState).toHaveBeenCalledWith();
+    });
+
+    /*
+    Scenario: Clearing the empty namespace by default
+    Given no namespace argument
+    When sdk.state.clear is called
+    Then clears the empty namespace
+    */
+    it('should clear the empty namespace by default', async () => {
+      const sdk = new MockSDK('http://localhost:19191');
+      vi.mocked(mockHttpClient.clearStateNamespace).mockResolvedValue({ success: true });
+
+      await sdk.state.clear();
+
+      expect(mockHttpClient.clearStateNamespace).toHaveBeenCalledWith('');
+    });
+  });
+
+  describe('v0.1.3 request history', () => {
+    /*
+    Scenario: Preserving v0.1.3 history metadata
+    Given history items containing seq, protocol, direction, resolvedPath, responseCode, and delay
+    When getRequestList is called
+    Then maps all metadata fields
+    */
+    it('should preserve v0.1.3 history fields', async () => {
+      const sdk = new MockSDK('http://localhost:19191');
+      vi.mocked(mockHttpClient.getRequests).mockResolvedValue({
+        data: [
+          {
+            seq: 7,
+            ts: 100,
+            url: 'http://localhost/orders/1',
+            method: 'async',
+            protocol: 'ws',
+            direction: 'in',
+            resolvedPath: '/orders/1',
+            responseCode: 0,
+            delay: 25,
+            headers: {},
+          },
+        ],
+      });
+
+      const result = await sdk.getRequestList();
+
+      expect(result[0]).toMatchObject({
+        seq: 7,
+        protocol: 'ws',
+        direction: 'in',
+        resolvedPath: '/orders/1',
+        responseCode: 0,
+        delay: 25,
+        method: 'async',
+      });
+    });
+
+    /*
+    Scenario: Forwarding new history filters
+    Given pathGlob, pathPrefix, protocol, responseCode, order, and cursor options
+    When getRequestList is called
+    Then maps options to wire query parameters
+    */
+    it('should map new history filters', async () => {
+      const sdk = new MockSDK('http://localhost:19191');
+      vi.mocked(mockHttpClient.getRequests).mockResolvedValue({ data: [] });
+
+      await sdk.getRequestList({
+        pathGlob: '/orders/*',
+        pathPrefix: '/orders',
+        protocol: 'http',
+        responseCode: 201,
+        bodyFields: { 'items.id': '1' },
+        queryFields: { page: '2' },
+        order: 'asc',
+        fromSeq: 10,
+      });
+
+      expect(mockHttpClient.getRequests).toHaveBeenCalledWith({
+        path_glob: '/orders/*',
+        path_prefix: '/orders',
+        protocol: 'http',
+        response_code: 201,
+        'body.items.id': '1',
+        'query.page': '2',
+        order: 'asc',
+        from_seq: 10,
+      });
+    });
+  });
+
+  describe('v0.1.3 example options', () => {
+    /*
+    Scenario: Forwarding sync delay and drop
+    Given response data with delay and drop
+    When setExample is called
+    Then sends top-level delay and drop to the server
+    */
+    it('should forward sync delay and drop', async () => {
+      const sdk = new MockSDK('http://localhost:19191', { trackExamples: false });
+      vi.mocked(mockHttpClient.createExample).mockResolvedValue({ success: true, id: 'ex-1' });
+
+      await sdk.setExample({ path: '/test' }, { code: 200, delay: '250ms', drop: 'close' });
+
+      expect(mockHttpClient.createExample).toHaveBeenCalledWith(
+        expect.objectContaining({ delay: 250, drop: 'close' })
+      );
+    });
+  });
+
+  describe('management stream filters', () => {
+    /*
+    Scenario: Subscribing with a filter object
+    Given types and protocols filters
+    When sdk.on is called with a filter object
+    Then opens the stream with projected connect-time query parameters
+    */
+    it('should subscribe with a filter object', () => {
+      const wsFactory = vi.fn().mockReturnValue({
+        addEventListener: vi.fn(),
+        close: vi.fn(),
+      });
+      const sdk = new MockSDK('https://example.com', { wsFactory });
+      const handler = vi.fn();
+
+      const off = sdk.on({ types: ['request', 'response'], protocols: 'http' }, handler);
+
+      expect(wsFactory).toHaveBeenCalledWith(
+        'wss://example.com/_mock/stream?types=request.*,response.*&protocols=http'
+      );
+      off();
+    });
+
+    /*
+    Scenario: Capturing request context for response-only subscriptions
+    Given a response subscription with method filters
+    When sdk.on opens the stream
+    Then the connect-time types union includes request capture
+    */
+    it('should include request capture for response-only subscriptions', () => {
+      const wsFactory = vi.fn().mockReturnValue({
+        addEventListener: vi.fn(),
+        close: vi.fn(),
+      });
+      const sdk = new MockSDK('https://example.com', { wsFactory });
+
+      const off = sdk.on({ types: 'response', methods: ['GET', 'POST'] }, () => {});
+
+      expect(wsFactory).toHaveBeenCalledWith(
+        'wss://example.com/_mock/stream?types=response.*,request.*&methods=GET,POST'
+      );
+      off();
+    });
+
+    /*
+    Scenario: Rejecting invalid stream filter values before connecting
+    Given an invalid protocol filter
+    When sdk.on is called
+    Then throws without opening a socket
+    */
+    it('should validate protocols before connecting', () => {
+      const wsFactory = vi.fn();
+      const sdk = new MockSDK('http://localhost:19191', { wsFactory });
+
+      expect(() => sdk.on({ types: 'request', protocols: 'ftp' as 'http' }, () => {})).toThrow(
+        'Invalid protocol filter: ftp'
+      );
+      expect(wsFactory).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('stream subscription selectors', () => {
+    /*
+    Scenario: Subscribing to request envelopes by type
+    Given a management stream with a fake socket
+    When sdk.onType('request') is called and a request envelope arrives
+    Then the socket opens with types=request.* and the handler receives the typed request envelope
+    */
+    it('should subscribe to request envelopes with onType', () => {
+      const { sockets, wsFactory } = createStreamSocketFactory();
+      const sdk = new MockSDK('https://example.com', { wsFactory });
+      const received: Array<IRequestEnvelope['request']> = [];
+
+      const off = sdk.onType('request', (envelope) => {
+        received.push(envelope.request);
+      });
+      sockets[0]?.emitMessage({
+        type: 'request',
+        ts: 1,
+        request: { action: 'accepted', requestId: 'r-1' },
+      });
+
+      expect(wsFactory).toHaveBeenCalledWith('wss://example.com/_mock/stream?types=request.*');
+      expect(received).toEqual([{ action: 'accepted', requestId: 'r-1' }]);
+      off();
+    });
+
+    /*
+    Scenario: Subscribing to the subscribed control frame by type
+    Given a management stream with a fake socket
+    When sdk.onType('subscribed') is called and the control frame arrives
+    Then the socket opens with types=subscribed and the handler receives the control frame
+    */
+    it('should subscribe to the subscribed control frame with onType', () => {
+      const { sockets, wsFactory } = createStreamSocketFactory();
+      const sdk = new MockSDK('https://example.com', { wsFactory });
+      const handler = vi.fn();
+
+      const off = sdk.onType('subscribed', handler);
+      sockets[0]?.emitMessage({ type: 'subscribed', ts: 1 });
+
+      expect(wsFactory).toHaveBeenCalledWith('wss://example.com/_mock/stream?types=subscribed');
+      expect(handler).toHaveBeenCalledWith(expect.objectContaining({ type: 'subscribed' }));
+      off();
+    });
+
+    /*
+    Scenario: Treating a reserved-looking event name as an event by onEvent
+    Given a management stream with a fake socket
+    When sdk.onEvent('request') is called
+    Then the socket opens with events=request and types=event rather than domain selection
+    */
+    it('should subscribe to the request event name with onEvent', () => {
+      const { wsFactory } = createStreamSocketFactory();
+      const sdk = new MockSDK('https://example.com', { wsFactory });
+      const handler = vi.fn<(envelope: IEventEnvelope) => void>();
+
+      const off = sdk.onEvent('request', handler);
+
+      expect(wsFactory).toHaveBeenCalledWith(
+        'wss://example.com/_mock/stream?events=request&types=event'
+      );
+      off();
+    });
+
+    /*
+    Scenario: Keeping the legacy push selector
+    Given a management stream with a fake socket
+    When sdk.on('push') is called
+    Then the socket opens with types=push
+    */
+    it('should keep the legacy push selector', () => {
+      const { wsFactory } = createStreamSocketFactory();
+      const sdk = new MockSDK('https://example.com', { wsFactory });
+
+      const off = sdk.on('push', () => {});
+
+      expect(wsFactory).toHaveBeenCalledWith('wss://example.com/_mock/stream?types=push');
+      off();
+    });
+
+    /*
+    Scenario: Merging filters on onEvent
+    Given methods, pathPrefixes, protocols, and types options
+    When sdk.onEvent is called with an event name
+    Then the socket query contains the event name, event type, and merged filters
+    */
+    it('should merge options on onEvent', () => {
+      const { wsFactory } = createStreamSocketFactory();
+      const sdk = new MockSDK('https://example.com', { wsFactory });
+
+      const off = sdk.onEvent('user.created', () => {}, {
+        methods: ['POST'],
+        pathPrefixes: '/orders',
+        protocols: 'http',
+        types: 'request',
+      });
+
+      expect(wsFactory).toHaveBeenCalledWith(
+        'wss://example.com/_mock/stream?events=user.created&types=request.*,event&methods=POST&path_prefixes=%2Forders&protocols=http'
+      );
+      off();
+    });
+
+    /*
+    Scenario: Merging filters on onType
+    Given methods, pathPrefixes, and protocols options
+    When sdk.onType is called for request envelopes
+    Then the socket query contains request.* and the merged filters
+    */
+    it('should merge options on onType', () => {
+      const { wsFactory } = createStreamSocketFactory();
+      const sdk = new MockSDK('https://example.com', { wsFactory });
+
+      const off = sdk.onType('request', () => {}, {
+        methods: ['GET'],
+        pathPrefixes: '/orders',
+        protocols: 'http',
+      });
+
+      expect(wsFactory).toHaveBeenCalledWith(
+        'wss://example.com/_mock/stream?types=request.*&methods=GET&path_prefixes=%2Forders&protocols=http'
+      );
+      off();
+    });
+
+    /*
+    Scenario: Rejecting invalid protocols on onType
+    Given an invalid protocol filter
+    When sdk.onType is called
+    Then it throws before opening a socket
+    */
+    it('should validate protocols on onType before connecting', () => {
+      const wsFactory = vi.fn();
+      const sdk = new MockSDK('http://localhost:19191', { wsFactory });
+
+      expect(() => sdk.onType('request', () => {}, { protocols: 'ftp' as 'http' })).toThrow(
+        'Invalid protocol filter: ftp'
+      );
+      expect(wsFactory).not.toHaveBeenCalled();
+    });
+
+    /*
+    Scenario: Rejecting invalid protocols on onEvent
+    Given an invalid protocol filter
+    When sdk.onEvent is called
+    Then it throws before opening a socket
+    */
+    it('should validate protocols on onEvent before connecting', () => {
+      const wsFactory = vi.fn();
+      const sdk = new MockSDK('http://localhost:19191', { wsFactory });
+
+      expect(() => sdk.onEvent('user.created', () => {}, { protocols: 'ftp' as 'http' })).toThrow(
+        'Invalid protocol filter: ftp'
+      );
+      expect(wsFactory).not.toHaveBeenCalled();
     });
   });
 });

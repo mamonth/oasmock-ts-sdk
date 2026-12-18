@@ -5,6 +5,8 @@ export interface AsyncTestConsumer {
   messages(): unknown[];
   /** Waits until a message matches the predicate, returning it. */
   waitForMessage(predicate: (message: unknown) => boolean, timeoutMs?: number): Promise<unknown>;
+  /** Sends a JSON frame from the consumer to the server. */
+  send(payload: unknown): void;
   /** Resolves when the socket is closed (e.g. after a force-disconnect). */
   waitForClose(timeoutMs?: number): Promise<void>;
   close(): void;
@@ -66,6 +68,7 @@ export async function connectAsyncConsumer(
   return {
     messages: () => messages,
     waitForMessage,
+    send: (payload: unknown) => ws.send(JSON.stringify(payload)),
     waitForClose,
     close: () => ws.close(),
   };

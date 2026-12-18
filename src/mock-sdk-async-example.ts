@@ -1,4 +1,5 @@
-import { parseDurationToMs, resolveTtlSeconds } from './internal/duration';
+import { validateEventConditions } from './internal/async-conditions';
+import { resolveDelayMs, resolveTtlSeconds } from './internal/duration';
 import type { MockSDK } from './mock-sdk';
 import type {
   IAsyncEventExample,
@@ -11,7 +12,7 @@ import type {
 
 type AsyncTrigger = { kind: 'event'; name?: string } | { kind: 'interval'; interval: number };
 
-/** Sentinel for SDKEvent.ANY: no identity pin, unsupported by the server. */
+/** Sentinel for SDKEvent.ANY: no identity pin, conditions must supply event context. */
 const ANY_IDENTITY = '*';
 
 function isWildcardIdentity(name: string | undefined): boolean {
@@ -50,11 +51,14 @@ export class MockSDKAsyncExample implements IAsyncExample {
    * Registers the example and returns its ID.
    */
   async push(payload: unknown, opts: IAsyncPushOptions = {}): Promise<string> {
-    this.assertEventContext();
+    const conditions = this.toConditions();
+    if (this.trigger.kind === 'event') {
+      validateEventConditions(conditions, this.trigger.name, this.protocol);
+    }
     return this.sdk.addAsyncExample({
       channel: this.channel,
       protocol: this.protocol,
-      conditions: this.toConditions(),
+      conditions,
       interval: this.trigger.kind === 'interval' ? this.trigger.interval : undefined,
       delay: this.delay,
       once: opts.once,
@@ -65,20 +69,8 @@ export class MockSDKAsyncExample implements IAsyncExample {
   }
 
   /**
-   * Wildcard identity (SDKEvent.ANY) is not supported by the server runtime
-   * API (identities are matched exactly). Guidance: use a concrete event name,
-   * or subscribe via sdk.on(SDKEvent.ANY) and push manually.
-   */
-  private assertEventContext(): void {
-    if (this.trigger.kind === 'event' && isWildcardIdentity(this.trigger.name)) {
-      throw new Error(
-        'SDKEvent.ANY is not supported by the server for event examples; use a concrete event name or subscribe with sdk.on() and push manually'
-      );
-    }
-  }
-
-  /**
-   * Merges user conditions with the event identity (when pinned).
+   * Merges user conditions with the event identity (when pinned). A wildcard
+   * identity adds no identity pin; validation requires event-context conditions.
    */
   protected toConditions(): TAsyncConditions | undefined {
     const conditions = { ...this.conditions };
@@ -98,7 +90,7 @@ export class MockSDKAsyncEventExample extends MockSDKAsyncExample implements IAs
    * Delays emission after the event fires.
    */
   withDelay(timer: TDuration): this {
-    this.delay = parseDurationToMs(timer);
+    this.delay = resolveDelayMs(timer);
     return this;
   }
 

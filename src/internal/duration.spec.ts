@@ -6,7 +6,13 @@ Then convert with correct units or throw for invalid input
 */
 
 import { describe, expect, it } from 'vitest';
-import { parseDurationToMs, parseDurationToSeconds, resolveTtlSeconds } from './duration';
+import {
+  parseDurationToMs,
+  parseDurationToSeconds,
+  resolveDelayMs,
+  resolveIntervalMs,
+  resolveTtlSeconds,
+} from './duration';
 
 describe('parseDurationToMs', () => {
   /*
@@ -91,6 +97,72 @@ describe('parseDurationToSeconds', () => {
   */
   it('should treat numbers as seconds', () => {
     expect(parseDurationToSeconds(60)).toBe(60);
+  });
+});
+
+describe('resolveDelayMs', () => {
+  /*
+  Scenario: Resolving valid delay forms
+  Given integer milliseconds or duration strings
+  When resolveDelayMs is called
+  Then returns whole milliseconds within bounds
+  */
+  it('should resolve valid delays', () => {
+    expect(resolveDelayMs(0)).toBe(0);
+    expect(resolveDelayMs(1500)).toBe(1500);
+    expect(resolveDelayMs('1500ms')).toBe(1500);
+    expect(resolveDelayMs('2s')).toBe(2000);
+    expect(resolveDelayMs('1m')).toBe(60000);
+    expect(resolveDelayMs('0.1s')).toBe(100);
+  });
+
+  /*
+  Scenario: Rounding fractional duration strings to whole milliseconds
+  Given a duration string representing a fraction of a millisecond
+  When resolveDelayMs is called
+  Then rounds to the nearest whole millisecond
+  */
+  it('should round duration strings to whole milliseconds', () => {
+    expect(resolveDelayMs('1.5ms')).toBe(2);
+    expect(resolveDelayMs('0.4ms')).toBe(0);
+  });
+
+  /*
+  Scenario: Rejecting invalid delay values
+  Given fractional numbers, negatives, or over-bound values
+  When resolveDelayMs is called
+  Then throws
+  */
+  it('should reject invalid delays', () => {
+    expect(() => resolveDelayMs(1.5)).toThrow('Invalid delay');
+    expect(() => resolveDelayMs(-1)).toThrow('Invalid delay');
+    expect(() => resolveDelayMs(86_400_001)).toThrow('Invalid delay');
+    expect(() => resolveDelayMs('1h30s')).toThrow('Invalid duration');
+  });
+});
+
+describe('resolveIntervalMs', () => {
+  /*
+  Scenario: Resolving valid intervals
+  Given positive whole-millisecond values
+  When resolveIntervalMs is called
+  Then returns the interval
+  */
+  it('should resolve valid intervals', () => {
+    expect(resolveIntervalMs(1)).toBe(1);
+    expect(resolveIntervalMs('1s')).toBe(1000);
+  });
+
+  /*
+  Scenario: Rejecting invalid intervals
+  Given zero, negative, or fractional intervals
+  When resolveIntervalMs is called
+  Then throws
+  */
+  it('should reject invalid intervals', () => {
+    expect(() => resolveIntervalMs(0)).toThrow('Invalid interval');
+    expect(() => resolveIntervalMs(1.5)).toThrow('Invalid interval');
+    expect(() => resolveIntervalMs('1.5ms')).toThrow('Invalid interval');
   });
 });
 

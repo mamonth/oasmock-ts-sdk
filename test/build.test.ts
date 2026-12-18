@@ -25,8 +25,10 @@ const PUBLIC_EXPORTS = [
   'MockSDKAsyncChannel',
   'MockSDKAsyncEventExample',
   'MockSDKAsyncExample',
+  'MockSDKAsyncReplyExample',
   'MockSDKConsumer',
   'MockSDKRequest',
+  'OASMockApiError',
   'SDKEvent',
 ];
 

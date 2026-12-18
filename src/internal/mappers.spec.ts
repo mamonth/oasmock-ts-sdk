@@ -114,6 +114,9 @@ describe('Mappers', () => {
       const responseData = { code: 200 };
 
       const result = mapConditionsToAddExampleRequest(conditions, responseData);
+      if (!('path' in result)) {
+        throw new Error('Expected a sync example request');
+      }
 
       expect(result.path).toBe('/test');
       expect(result.method).toBeUndefined();
@@ -301,6 +304,45 @@ describe('Mappers', () => {
       expect(result.ttl).toBe(10);
       expect(result.validate).toBe(false);
       expect(result.delay).toBe(150);
+    });
+
+    /*
+    Scenario: Resolving async duration strings and drop in mapping
+    Given async reply request with delay/ttl duration strings and a drop kind
+    When mapAsyncExampleToRequest is called
+    Then returns resolved delay milliseconds, ttl seconds, and the drop
+    */
+    it('should resolve async duration strings and drop', () => {
+      const result = mapAsyncExampleToRequest({
+        channel: '/schema/user/updates',
+        protocol: 'ws',
+        conditions: { '{$request.body.id}': '1' },
+        delay: '250ms',
+        ttl: '1m',
+        drop: 'reset',
+        payload: { ok: true },
+      });
+
+      expect(result.delay).toBe(250);
+      expect(result.ttl).toBe(60);
+      expect(result.drop).toBe('reset');
+    });
+
+    /*
+    Scenario: Rejecting drop on emission example in mapping
+    Given an interval request with a drop kind
+    When mapAsyncExampleToRequest is called
+    Then throws because mapping validates drop invariants
+    */
+    it('should reject drop on interval examples during mapping', () => {
+      expect(() =>
+        mapAsyncExampleToRequest({
+          channel: '/schema/user/updates',
+          interval: 1000,
+          drop: 'reset',
+          payload: {},
+        })
+      ).toThrow('drop is valid only for reply/response examples');
     });
   });
 
@@ -502,6 +544,104 @@ describe('Mappers', () => {
       const result = mapHistoryOptionsToGetRequestsData(options);
 
       expect(result).not.toHaveProperty('time_from');
+    });
+  });
+
+  describe('v0.1.3 example and history extensions', () => {
+    /*
+    Scenario: Mapping sync response delay and drop
+    Given response data with delay and drop
+    When mapConditionsToAddExampleRequest is called
+    Then delay is resolved to milliseconds and drop is forwarded
+    */
+    it('should map sync delay and drop', () => {
+      const result = mapConditionsToAddExampleRequest(
+        { path: '/test' },
+        { code: 200, delay: '250ms', drop: 'reset' }
+      );
+
+      expect(result.delay).toBe(250);
+      expect(result.drop).toBe('reset');
+    });
+
+    /*
+    Scenario: Rejecting invalid sync drop kind
+    Given an unsupported drop value
+    When mapConditionsToAddExampleRequest is called
+    Then throws
+    */
+    it('should reject invalid drop kind', () => {
+      expect(() =>
+        mapConditionsToAddExampleRequest(
+          { path: '/test' },
+          { code: 200, drop: 'invalid' as 'reset' }
+        )
+      ).toThrow('Invalid drop kind');
+    });
+
+    /*
+    Scenario: Mapping async reply response code, headers, and drop
+    Given reply fields with custom response code and headers
+    When mapAsyncExampleToRequest is called
+    Then forwards code, headers, and drop
+    */
+    it('should map async reply response fields', () => {
+      const result = mapAsyncExampleToRequest({
+        channel: '/schema/user/updates',
+        protocol: 'http',
+        conditions: { '{$request.body.id}': '1' },
+        code: 201,
+        headers: { 'x-reply': 'yes' },
+        drop: 'close',
+        delay: 50,
+        payload: { ok: true },
+      });
+
+      expect(result).toEqual({
+        channel: '/schema/user/updates',
+        protocol: 'http',
+        conditions: { '{$request.body.id}': '1' },
+        drop: 'close',
+        delay: 50,
+        response: {
+          code: 201,
+          headers: { 'x-reply': 'yes' },
+          body: { ok: true },
+        },
+      });
+    });
+
+    /*
+    Scenario: Mapping history v2 filters
+    Given new filter options including body and query fields
+    When mapHistoryOptionsToGetRequestsData is called
+    Then maps camelCase options to wire query parameters
+    */
+    it('should map history v2 options', () => {
+      const result = mapHistoryOptionsToGetRequestsData({
+        pathGlob: '/orders/*',
+        pathPrefix: '/orders',
+        method: 'async',
+        protocol: 'ws',
+        responseCode: 201,
+        bodyFields: { 'items.id': ['1', '2'], kind: 'checkout' },
+        queryFields: { page: '2' },
+        order: 'asc',
+        fromSeq: 42,
+      });
+
+      expect(result).toEqual({
+        path_glob: '/orders/*',
+        path_prefix: '/orders',
+        method: 'async',
+        protocol: 'ws',
+        response_code: 201,
+        'body.items.id': ['1', '2'],
+        'body.kind': 'checkout',
+        'query.page': '2',
+        order: 'asc',
+        from_seq: 42,
+      });
     });
   });
 });

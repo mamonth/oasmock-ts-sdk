@@ -1,7 +1,24 @@
+import type { STREAM_HOST_TYPES } from './internal/stream/envelope-metadata';
+
 /**
  * HTTP method used to match a mocked request.
  */
 export type TMethod = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE' | 'HEAD' | 'OPTIONS';
+
+/**
+ * Transport protocol used by the server (requests, consumer listings, stream filters).
+ */
+export type TProtocol = 'http' | 'ws' | 'signalr';
+
+/**
+ * Transport protocol used by a connected async consumer.
+ */
+export type TConsumerProtocol = 'ws' | 'signalr';
+
+/**
+ * Drop behavior for a reply/response example: abort or cleanly close the transport.
+ */
+export type TDropKind = 'reset' | 'close';
 
 /**
  * Describes a mock response the server should return for matching requests.
@@ -36,7 +53,27 @@ export interface IResponseData {
    * Response headers to return.
    */
   headers?: Record<string, string | string[]>;
+
+  /**
+   * Local delay applied to the mocked sync response after matching.
+   * Accepts integer milliseconds or a duration string ('500ms', '2s', '1m');
+   * valid range 0..86400000 ms (24h). Overrides the server-wide --delay.
+   */
+  delay?: TDuration;
+
+  /**
+   * Drop the transport instead of writing a response. Valid for sync response
+   * examples only, not for emission/interval examples.
+   */
+  drop?: TDropKind;
 }
+
+/**
+ * Response data accepted by async reply examples. Reply delay and drop are
+ * configured through the builder's `withDelay()`/`withDrop()` methods, so they
+ * are omitted from reply response data.
+ */
+export type IAsyncReplyResponse = Omit<IResponseData, 'delay' | 'drop'>;
 
 /**
  * Conditions describing which incoming request a mock example matches.
@@ -121,9 +158,24 @@ export interface IClearExamplesOptions {
 }
 
 /**
+ * Method shown in request history: an HTTP verb or `async` for AsyncAPI exchanges.
+ */
+export type THistoryMethod = TMethod | 'async';
+
+/**
+ * Direction of an async exchange recorded in request history.
+ */
+export type THistoryDirection = 'in' | 'out';
+
+/**
  * A single request recorded by the mock server.
  */
 export interface IRequestHistoryItem {
+  /**
+   * Sparse global live-event sequence anchored to request.accepted.
+   */
+  seq?: number;
+
   /**
    * Timestamp of the request, milliseconds since epoch.
    */
@@ -135,9 +187,34 @@ export interface IRequestHistoryItem {
   url: string;
 
   /**
-   * HTTP method used for the request.
+   * HTTP method used for the request, or `async` for AsyncAPI exchanges.
    */
-  method: TMethod;
+  method: THistoryMethod;
+
+  /**
+   * Transport protocol (http, ws, or signalr).
+   */
+  protocol?: TProtocol;
+
+  /**
+   * Exchange direction (in for inbound, out for server pushes).
+   */
+  direction?: THistoryDirection;
+
+  /**
+   * Concrete request path with path parameters substituted.
+   */
+  resolvedPath?: string;
+
+  /**
+   * Recorded response status code; 0 when no response was recorded.
+   */
+  responseCode?: number;
+
+  /**
+   * Effective delay in milliseconds when a delay was applied.
+   */
+  delay?: number;
 
   /**
    * Request body, when present.
@@ -155,14 +232,55 @@ export interface IRequestHistoryItem {
  */
 export interface IGetRequestHistoryOptions {
   /**
-   * Filter by request path.
+   * Filter by the exact recorded path.
    */
   path?: string;
 
   /**
-   * Filter by HTTP method.
+   * Filter by a glob against the resolved path (`*` matches any characters including `/`).
    */
-  method?: TMethod;
+  pathGlob?: string;
+
+  /**
+   * Filter by the resolved path prefix.
+   */
+  pathPrefix?: string;
+
+  /**
+   * Filter by HTTP method, or `async` for AsyncAPI exchanges.
+   */
+  method?: THistoryMethod;
+
+  /**
+   * Filter by transport protocol.
+   */
+  protocol?: TProtocol;
+
+  /**
+   * Filter by recorded response status code.
+   */
+  responseCode?: number;
+
+  /**
+   * Filter by a body field (JSON dotted path or form key after `body.`).
+   */
+  bodyFields?: Record<string, string | readonly string[]>;
+
+  /**
+   * Filter by a raw request query field value.
+   */
+  queryFields?: Record<string, string | readonly string[]>;
+
+  /**
+   * Sort by sequence; newest first when omitted.
+   */
+  order?: 'asc' | 'desc';
+
+  /**
+   * Exclusive sequence cursor. `order=asc` returns records with seq > fromSeq;
+   * `order=desc` returns records with seq < fromSeq.
+   */
+  fromSeq?: number;
 
   /**
    * Maximum number of records to return (server default 1000).
@@ -203,6 +321,58 @@ export type CookieRecord = Record<string, string>;
  * Header name to value (or values) mapping.
  */
 export type HeaderRecord = Record<string, string | string[]>;
+
+/**
+ * A state value operation understood by the management state API.
+ * Plain values replace, `null` deletes, and operator objects apply an operation.
+ */
+export type TStateOperator =
+  | { value: unknown }
+  | { increment: number }
+  | { append: unknown[] }
+  | { merge: Record<string, unknown> };
+
+/**
+ * A value entry accepted by `state.set()`.
+ */
+export type TStateWriteValue =
+  | TStateOperator
+  | null
+  | string
+  | number
+  | boolean
+  | unknown[]
+  | { [key: string]: unknown };
+
+/**
+ * Map of path-aware state keys to write operations.
+ */
+export type TStateValues = Record<string, TStateWriteValue>;
+
+/**
+ * One namespace's key-value state.
+ */
+export type TStateMap = Record<string, unknown>;
+
+/**
+ * Every state namespace keyed by namespace ('' is the empty namespace).
+ */
+export type TStateSnapshot = Record<string, TStateMap>;
+
+/**
+ * Management state API facade exposed as `sdk.state`.
+ */
+export interface IStateApi {
+  list(): Promise<TStateSnapshot>;
+  get(namespace?: string): Promise<TStateMap>;
+  set(values: TStateValues, namespace?: string): Promise<void>;
+  /**
+   * Removes all keys from the given namespace (or the empty namespace when
+   * omitted).
+   */
+  clear(namespace?: string): Promise<void>;
+  clearAll(): Promise<void>;
+}
 
 /**
  * Built-in event triggers and the wildcard sentinel for the async API.
@@ -282,12 +452,61 @@ export interface IAsyncEventExample extends IAsyncExample {
 }
 
 /**
+ * A dynamic AsyncAPI reply example builder. Created via IAsyncChannel.onReply().
+ * Conditions select a reply using reply contexts (request/message/channel),
+ * optionally combined with connection conditions on WS/SignalR targets.
+ * Omitting conditions registers an unconditional dynamic reply.
+ */
+export interface IAsyncReplyExample {
+  /**
+   * Adds reply match conditions (full runtime-expression keys).
+   */
+  withConditions(conditions: TAsyncConditions): this;
+  /**
+   * Delays the reply write after matching (milliseconds or duration string).
+   */
+  withDelay(timer: TDuration): this;
+  /**
+   * Drops the transport instead of writing a reply (reset or close).
+   */
+  withDrop(drop: TDropKind): this;
+  /**
+   * Registers the reply example and returns its ID.
+   */
+  respondWith(response: IAsyncReplyResponse): Promise<string>;
+  /**
+   * Registers a one-shot reply example (removed after first match).
+   */
+  respondWithOnce(response: IAsyncReplyResponse): Promise<string>;
+}
+
+/**
+ * Parameters for registering an async (AsyncAPI) example directly through
+ * `MockSDK.addAsyncExample()`.
+ */
+export interface IAsyncExampleRequest {
+  channel: string;
+  protocol?: TAsyncProtocol;
+  conditions?: TAsyncConditions;
+  interval?: number;
+  delay?: TDuration;
+  code?: number;
+  headers?: Record<string, string | string[]>;
+  drop?: TDropKind;
+  once?: boolean;
+  ttl?: TDuration;
+  validate?: boolean;
+  payload: unknown;
+}
+
+/**
  * Options for firing a named event.
  */
 export interface IFireEventOptions {
   payload?: Record<string, unknown>;
   /**
-   * Delivery delay in milliseconds (or duration string).
+   * Delivery delay in milliseconds (or duration string). The SDK applies the
+   * same 0..86400000 ms client-side bound used for example delays.
    */
   delay?: TDuration;
   /**
@@ -306,7 +525,8 @@ export interface IPushMessageOptions {
   connectionId?: string;
   payload?: unknown;
   /**
-   * Delivery delay in milliseconds (or duration string).
+   * Delivery delay in milliseconds (or duration string). The SDK applies the
+   * same 0..86400000 ms client-side bound used for example delays.
    */
   delay?: TDuration;
 }
@@ -330,7 +550,7 @@ export interface IDisconnectOptions {
 export interface IConsumer {
   connectionId: string;
   channel: string;
-  protocol: 'ws' | 'signalr';
+  protocol: TConsumerProtocol;
   streams?: Array<{ connectionId?: string; invocationId?: string; streamId?: string }>;
   /**
    * Concrete SignalR hub upgrade path (including per-account path-parameter
@@ -348,6 +568,7 @@ export interface IConsumer {
 export interface IAsyncChannel {
   onEvent(event: SDKEvent | string): IAsyncEventExample;
   onInterval(timer: TDuration): IAsyncExample;
+  onReply(): IAsyncReplyExample;
   /**
    * Instantly pushes a message to all consumers of this channel.
    */
@@ -359,10 +580,17 @@ export interface IAsyncChannel {
   getConsumerList(): Promise<IConsumer[]>;
 }
 
+/** Control frame acknowledging a management stream subscription (always first, no seq). */
+export interface ISubscribedEnvelope {
+  type: 'subscribed';
+  ts?: number;
+}
+
 /** Management stream notification envelopes (GET /_mock/stream). */
 export interface IEventEnvelope {
   type: 'event';
   ts?: number;
+  seq?: number;
   event: {
     name?: string;
     schema?: string;
@@ -374,6 +602,7 @@ export interface IEventEnvelope {
 export interface IPushEnvelope {
   type: 'push';
   ts?: number;
+  seq?: number;
   push: {
     channel?: string;
     connectionId?: string;
@@ -384,18 +613,25 @@ export interface IPushEnvelope {
 export interface IConsumerEnvelope {
   type: 'consumer';
   ts?: number;
+  seq?: number;
   consumer: {
     action?: 'connected' | 'disconnected';
     connectionId?: string;
     channel?: string;
-    protocol?: 'ws' | 'signalr';
+    protocol?: TConsumerProtocol;
+    path?: string;
+    query?: Record<string, string[]>;
+    headers?: Record<string, string[]>;
     streams?: Array<Record<string, unknown>>;
+    closeCode?: number;
+    closeReason?: string;
   };
 }
 
 export interface IScheduleEnvelope {
   type: 'schedule';
   ts?: number;
+  seq?: number;
   schedule: {
     action?: 'started' | 'stopped';
     exampleId?: string;
@@ -404,14 +640,107 @@ export interface IScheduleEnvelope {
   };
 }
 
+export interface IRequestEnvelope {
+  type: 'request';
+  ts?: number;
+  seq?: number;
+  request: {
+    action?: 'accepted';
+    requestId?: string;
+    connectionId?: string;
+    protocol?: TProtocol;
+    method?: string;
+    path?: string;
+    resolvedPath?: string;
+    query?: string;
+    headers?: Record<string, string>;
+    body?: unknown;
+    rawBody?: string;
+  };
+}
+
+export interface IResponseEnvelope {
+  type: 'response';
+  ts?: number;
+  seq?: number;
+  response: {
+    action?: 'sent';
+    requestId?: string;
+    statusCode?: number;
+    headers?: Record<string, string>;
+    body?: unknown;
+    rawBody?: string;
+    durationMs?: number;
+    delayMs?: number;
+  };
+}
+
+export interface IExampleEnvelope {
+  type: 'example';
+  ts?: number;
+  seq?: number;
+  example: {
+    action?: 'picked';
+    exampleId?: string;
+    route?: string;
+    channel?: string;
+    protocol?: TProtocol;
+    once?: boolean;
+    consumed?: boolean;
+    requestId?: string;
+    connectionId?: string;
+  };
+}
+
 export type IManageEnvelope =
+  | ISubscribedEnvelope
   | IEventEnvelope
   | IPushEnvelope
   | IConsumerEnvelope
-  | IScheduleEnvelope;
+  | IScheduleEnvelope
+  | IRequestEnvelope
+  | IResponseEnvelope
+  | IExampleEnvelope;
 
-/** Envelope types that are selected by type (event envelopes are selected by name). */
-export type TStreamHostType = 'push' | 'consumer' | 'schedule';
+/** Envelope shape for each selectable management-stream envelope type. */
+export interface IStreamEnvelopeMap {
+  push: IPushEnvelope;
+  consumer: IConsumerEnvelope;
+  schedule: IScheduleEnvelope;
+  request: IRequestEnvelope;
+  response: IResponseEnvelope;
+  example: IExampleEnvelope;
+  subscribed: ISubscribedEnvelope;
+}
+
+/** Domain envelope types that can be selected by type (event envelopes are selected by name). */
+export type TStreamHostType = (typeof STREAM_HOST_TYPES)[number];
+
+/** Connect-time and client-side management stream filters. */
+export interface IStreamFilters {
+  /** Event-name globs (omit for all events). */
+  events?: string | readonly string[];
+  /** Channel-address globs (omit for all channels). */
+  channels?: string | readonly string[];
+  /** Canonical event-name globs (`type.action` or `type`); includes domain types. */
+  types?: string | readonly string[];
+  /** Request methods (ORed within the parameter). */
+  methods?: string | readonly string[];
+  /** Exact recorded/resolved paths. */
+  paths?: string | readonly string[];
+  /** Resolved-path globs (`*` wildcard). */
+  pathGlobs?: string | readonly string[];
+  /** Resolved-path prefixes. */
+  pathPrefixes?: string | readonly string[];
+  /** Transport protocols; validated before connecting. */
+  protocols?: TProtocol | readonly TProtocol[];
+  /** Response status codes (gates response envelopes only); validated before connecting. */
+  responseCodes?: number | readonly number[];
+  /** Body field equality filters (JSON dotted path or form key). */
+  bodyFields?: Record<string, string | readonly string[]>;
+  /** Raw request query field equality filters. */
+  queryFields?: Record<string, string | readonly string[]>;
+}
 
 /** A WebSocket minimal surface used by the management stream (browser/Node compatible). */
 export interface WebSocketLike {
@@ -435,6 +764,13 @@ export interface IMockSDKOptions {
    * deleted or cleared; disable tracking for long-lived instances.
    */
   trackExamples?: boolean;
+
+  /**
+   * Called when the management stream fails (for example, a slow subscriber
+   * closed with WebSocket code 1013) or a subscriber handler throws. Optional
+   * diagnostic hook; exceptions thrown by the hook itself are ignored.
+   */
+  onStreamError?: (error: Error) => void;
 }
 
 /** Removes a stream subscription. */

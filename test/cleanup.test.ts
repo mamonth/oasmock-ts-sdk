@@ -9,8 +9,8 @@ Related spec scenarios: scope cleanup
 
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { MockSDK } from 'oasmock-sdk';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { MockSDK } from '../dist/oasmock-sdk.esm.js';
 import { DEFAULT_TIMEOUTS } from '../src/constants';
 import { connectAsyncConsumer, sleep } from './_shared/async';
 import { startOASMockServer } from './_shared/fixtures';

@@ -6,11 +6,15 @@ import type {
 } from '../client/generated/types.gen';
 import { DEFAULT_RESPONSE_CODE } from '../constants';
 import type {
+  IAsyncExampleRequest,
   IGetRequestHistoryOptions,
   IRequestConditions,
   IResponseData,
-  TAsyncConditions,
 } from '../types';
+import { normalizeAsyncExampleRequest, resolveDropKind } from './async-request';
+import { resolveDelayMs } from './duration';
+
+export { resolveDropKind } from './async-request';
 
 /**
  * Maps SDK response data into the wire-format example response object.
@@ -39,6 +43,8 @@ export function mapConditionsToAddExampleRequest(
     once: once ?? responseData.once,
     validate: validate ?? responseData.validate,
     ...(responseData.ttl !== undefined ? { ttl: responseData.ttl } : {}),
+    ...(responseData.delay !== undefined ? { delay: resolveDelayMs(responseData.delay) } : {}),
+    ...(responseData.drop !== undefined ? { drop: resolveDropKind(responseData.drop) } : {}),
     conditions:
       Object.keys(restConditions).length > 0
         ? (restConditions as AddExampleRequest['conditions'])
@@ -49,27 +55,23 @@ export function mapConditionsToAddExampleRequest(
 }
 
 /**
- * Parameters for the async (AsyncAPI) branch of AddExampleRequest.
- */
-export interface IAsyncExampleRequestParams {
-  channel: string;
-  protocol?: 'ws' | 'http' | 'signalr';
-  conditions?: TAsyncConditions;
-  interval?: number;
-  delay?: number;
-  once?: boolean;
-  ttl?: number;
-  validate?: boolean;
-  payload: unknown;
-}
-
-/**
  * Maps async example parameters into the AsyncAPI branch of AddExampleRequest.
  */
-export function mapAsyncExampleToRequest(
-  params: IAsyncExampleRequestParams
-): NewExampleRequestAsync {
-  const { channel, protocol, conditions, interval, delay, once, ttl, validate, payload } = params;
+export function mapAsyncExampleToRequest(params: IAsyncExampleRequest): NewExampleRequestAsync {
+  const {
+    channel,
+    protocol,
+    conditions,
+    interval,
+    delay,
+    code,
+    headers,
+    drop,
+    once,
+    ttl,
+    validate,
+    payload,
+  } = normalizeAsyncExampleRequest(params);
   return {
     channel,
     ...(protocol !== undefined ? { protocol } : {}),
@@ -79,11 +81,13 @@ export function mapAsyncExampleToRequest(
         : undefined,
     ...(interval !== undefined ? { interval } : {}),
     ...(delay !== undefined ? { delay } : {}),
+    ...(drop !== undefined ? { drop } : {}),
     ...(once !== undefined ? { once } : {}),
     ...(ttl !== undefined ? { ttl } : {}),
     ...(validate !== undefined ? { validate } : {}),
     response: {
-      code: DEFAULT_RESPONSE_CODE,
+      code: code ?? DEFAULT_RESPONSE_CODE,
+      ...(headers !== undefined ? { headers: headers as Record<string, string> } : {}),
       body: payload as ExampleResponse['body'],
     },
   };
@@ -97,12 +101,34 @@ export function mapHistoryOptionsToGetRequestsData(
 ): GetRequestsData['query'] {
   if (!options) return undefined;
 
-  const { since, till, ...rest } = options;
-  const query: GetRequestsData['query'] = {
+  const {
+    since,
+    till,
+    pathGlob,
+    pathPrefix,
+    responseCode,
+    bodyFields,
+    queryFields,
+    fromSeq,
+    ...rest
+  } = options;
+
+  const query: Record<string, unknown> = {
     ...rest,
+    ...(pathGlob !== undefined ? { path_glob: pathGlob } : {}),
+    ...(pathPrefix !== undefined ? { path_prefix: pathPrefix } : {}),
+    ...(responseCode !== undefined ? { response_code: responseCode } : {}),
+    ...(fromSeq !== undefined ? { from_seq: fromSeq } : {}),
     time_from: typeof since === 'string' ? parseRelativeTime(since) : since,
     time_till: typeof till === 'string' ? parseRelativeTime(till) : till,
   };
+
+  for (const [field, value] of Object.entries(bodyFields ?? {})) {
+    query[`body.${field}`] = Array.isArray(value) ? [...value] : value;
+  }
+  for (const [field, value] of Object.entries(queryFields ?? {})) {
+    query[`query.${field}`] = Array.isArray(value) ? [...value] : value;
+  }
 
   return Object.fromEntries(
     Object.entries(query).filter(([_, v]) => v !== undefined)

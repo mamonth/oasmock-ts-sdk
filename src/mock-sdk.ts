@@ -8,7 +8,7 @@ import {
   PREFIXED_CONDITION_TYPES,
   VALID_CONDITION_TYPES,
 } from './constants';
-import { parseDurationToMs } from './internal/duration';
+import { assertValidTtl, resolveDelayMs } from './internal/duration';
 import {
   cleanupExamples,
   deletionError,
@@ -17,43 +17,84 @@ import {
 } from './internal/example-cleanup';
 import { ExampleIdStore } from './internal/example-id-store';
 import {
-  type IAsyncExampleRequestParams,
   mapAsyncExampleToRequest,
   mapConditionsToAddExampleRequest,
   mapHistoryOptionsToGetRequestsData,
 } from './internal/mappers';
-import { normalizeBaseUrl } from './internal/url';
+import { normalizeBaseUrl, normalizeStateNamespace } from './internal/url';
 import { MockSDKAsyncChannel } from './mock-sdk-async-channel';
 import { MockSDKConsumer } from './mock-sdk-consumer';
 import { MockSDKRequest } from './mock-sdk-request';
 import { ManagementStream } from './mock-sdk-stream';
 import type {
   IAsyncChannel,
+  IAsyncExampleRequest,
   IClearExamplesOptions,
   IConsumer,
-  IConsumerEnvelope,
   IDisconnectOptions,
   IEventEnvelope,
   IExampleCleanupResult,
   IExampleIds,
   IFireEventOptions,
   IGetRequestHistoryOptions,
+  IManageEnvelope,
   IMockSDKOptions,
-  IPushEnvelope,
   IPushMessageOptions,
   IRequestConditions,
   IRequestHistoryItem,
   IResponseData,
-  IScheduleEnvelope,
+  IStateApi,
+  IStreamEnvelopeMap,
+  IStreamFilters,
   TAsyncProtocol,
+  THistoryMethod,
   TMethod,
-  TStreamHostType,
+  TProtocol,
+  TStateMap,
+  TStateSnapshot,
+  TStateValues,
   TWebSocketFactory,
   Unsubscribe,
   WebSocketLike,
 } from './types';
 
 const PREFIXED_CONDITION_KEY = new Set<string>(PREFIXED_CONDITION_TYPES);
+
+const LEGACY_STREAM_TYPES = [
+  'push',
+  'consumer',
+  'schedule',
+] as const satisfies readonly (keyof IStreamEnvelopeMap)[];
+type TLegacyStreamType = (typeof LEGACY_STREAM_TYPES)[number];
+const LEGACY_STREAM_TYPE_SET = new Set<string>(LEGACY_STREAM_TYPES);
+
+function isLegacyStreamType(value: string): value is TLegacyStreamType {
+  return LEGACY_STREAM_TYPE_SET.has(value);
+}
+
+function toStringList(value: string | readonly string[] | undefined): string[] {
+  if (value === undefined) return [];
+  return Array.isArray(value) ? [...value] : [value as string];
+}
+
+function mergeList(value: string | readonly string[] | undefined, extra: string): string[] {
+  return [...new Set([...toStringList(value), extra])];
+}
+
+function eventFilters(event: string, options?: IStreamFilters): IStreamFilters {
+  return {
+    ...options,
+    events: mergeList(options?.events, event),
+    types: options?.types !== undefined ? mergeList(options.types, 'event') : ['event'],
+  };
+}
+
+function typeFilters(kind: string, options?: IStreamFilters): IStreamFilters {
+  return {
+    ...options,
+    types: mergeList(options?.types, kind),
+  };
+}
 
 /**
  * Shared transport and defaults used by an SDK instance and its scopes.
@@ -63,6 +104,7 @@ interface IMockSDKContext {
   readonly client: HttpClient;
   readonly wsFactory: TWebSocketFactory;
   readonly trackExamples: boolean;
+  readonly onStreamError?: (error: Error) => void;
 }
 
 /**
@@ -82,6 +124,7 @@ function buildContext(baseUrl: string, options?: IMockSDKOptions): IMockSDKConte
     client: createHttpClient(baseUrl),
     wsFactory: options?.wsFactory ?? defaultWsFactory,
     trackExamples: options?.trackExamples !== false,
+    ...(options?.onStreamError ? { onStreamError: options.onStreamError } : {}),
   };
 }
 
@@ -97,15 +140,6 @@ function hasInternalContext(options: IMockSDKOptions | undefined): options is TC
  */
 function withInternalContext(context: IMockSDKContext): TContextOptions {
   return { [INTERNAL_CONTEXT]: context };
-}
-
-/**
- * Throws if the given TTL is defined but is not a non-negative integer.
- */
-function assertValidTtl(ttl: number | undefined): void {
-  if (ttl !== undefined && (!Number.isInteger(ttl) || ttl < 0)) {
-    throw new Error('ttl must be a non-negative integer');
-  }
 }
 
 /**
@@ -199,6 +233,9 @@ export class MockSDK {
       client: this.client,
       wsFactory: options?.wsFactory ?? this.wsFactory,
       trackExamples: options?.trackExamples ?? this.trackExamples,
+      ...((options?.onStreamError ?? this.context.onStreamError)
+        ? { onStreamError: options?.onStreamError ?? this.context.onStreamError }
+        : {}),
     };
 
     return new MockSDK(context.baseUrl, withInternalContext(context));
@@ -232,6 +269,70 @@ export class MockSDK {
   };
 
   /**
+   * Management state API facade: read/write/clear runtime-expression state,
+   * optionally scoped to a schema-prefix namespace.
+   */
+  readonly state: IStateApi = {
+    list: () => this.listState(),
+    get: (namespace) => this.getState(namespace),
+    set: (values, namespace) => this.setState(values, namespace),
+    clear: (namespace) => this.clearState(namespace),
+    clearAll: () => this.clearAllState(),
+  };
+
+  /**
+   * Lists every state namespace and its values.
+   */
+  private async listState(): Promise<TStateSnapshot> {
+    const response = await this.client.listState();
+    return (response?.data as TStateSnapshot | undefined) ?? {};
+  }
+
+  /**
+   * Reads one namespace's state. Omitted/empty namespace addresses the empty
+   * namespace; trailing slashes are trimmed while a leading slash is preserved
+   * as part of the raw schema prefix (e.g. `/v1`).
+   */
+  private async getState(namespace?: string): Promise<TStateMap> {
+    const normalized = normalizeStateNamespace(namespace);
+    const response = await this.client.getStateNamespace(normalized);
+    return (response?.data as TStateMap | undefined) ?? {};
+  }
+
+  /**
+   * Writes values to one namespace (or the empty namespace when omitted).
+   */
+  private async setState(values: TStateValues, namespace?: string): Promise<void> {
+    const normalized = normalizeStateNamespace(namespace);
+    const response = await this.client.setStateValues(normalized, values);
+    if (response?.success === false) {
+      throw new Error('Failed to set state');
+    }
+  }
+
+  /**
+   * Clears one namespace's state (or the empty namespace when omitted).
+   * Use clearAllState() to clear every namespace.
+   */
+  private async clearState(namespace?: string): Promise<void> {
+    const normalized = normalizeStateNamespace(namespace);
+    const response = await this.client.clearStateNamespace(normalized);
+    if (response?.success === false) {
+      throw new Error(`Failed to clear state namespace: ${namespace ?? ''}`);
+    }
+  }
+
+  /**
+   * Removes every state namespace and key.
+   */
+  private async clearAllState(): Promise<void> {
+    const response = await this.client.clearAllState();
+    if (response?.success === false) {
+      throw new Error('Failed to clear all state');
+    }
+  }
+
+  /**
    * Registers a mock example for the given request conditions and response data.
    * Returns the unique ID of the created example.
    */
@@ -243,7 +344,7 @@ export class MockSDK {
   /**
    * Registers an async (AsyncAPI) example from builder parameters.
    */
-  async addAsyncExample(params: IAsyncExampleRequestParams): Promise<string> {
+  async addAsyncExample(params: IAsyncExampleRequest): Promise<string> {
     return this.addExample(mapAsyncExampleToRequest(params));
   }
 
@@ -319,7 +420,7 @@ export class MockSDK {
     const response = await this.client.fireEvent({
       name,
       ...(options.payload !== undefined ? { payload: options.payload } : {}),
-      ...(options.delay !== undefined ? { delay: parseDurationToMs(options.delay) } : {}),
+      ...(options.delay !== undefined ? { delay: resolveDelayMs(options.delay) } : {}),
       ...(options.global !== undefined ? { global: options.global } : { global: true }),
     });
     if (!response?.success) {
@@ -340,7 +441,7 @@ export class MockSDK {
       ...(options.payload !== undefined
         ? { payload: options.payload as Parameters<HttpClient['postMessage']>[0]['payload'] }
         : {}),
-      ...(options.delay !== undefined ? { delay: parseDurationToMs(options.delay) } : {}),
+      ...(options.delay !== undefined ? { delay: resolveDelayMs(options.delay) } : {}),
     });
     if (!response?.success) {
       throw new Error('Failed to push message');
@@ -389,25 +490,75 @@ export class MockSDK {
   /**
    * Subscribes to `event` envelopes by event name. Returns an unsubscribe fn.
    */
-  on(event: string, handler: (envelope: IEventEnvelope) => void): Unsubscribe;
+  onEvent(
+    event: string,
+    handler: (envelope: IEventEnvelope) => void,
+    options?: IStreamFilters
+  ): Unsubscribe {
+    return this.getStream().subscribe(
+      eventFilters(event, options),
+      handler as Parameters<ManagementStream['subscribe']>[1]
+    );
+  }
+
   /**
-   * Subscribes to push/consumer/schedule envelopes. Returns an unsubscribe fn.
+   * Subscribes to envelopes of a domain or control type
+   * (`push`, `consumer`, `schedule`, `request`, `response`, `example`, `subscribed`).
+   * Returns an unsubscribe fn.
    */
-  on(
-    kind: TStreamHostType,
-    handler: (envelope: IPushEnvelope | IConsumerEnvelope | IScheduleEnvelope) => void
+  onType<K extends keyof IStreamEnvelopeMap>(
+    kind: K,
+    handler: (envelope: IStreamEnvelopeMap[K]) => void,
+    options?: IStreamFilters
+  ): Unsubscribe {
+    return this.getStream().subscribe(
+      typeFilters(kind, options),
+      handler as Parameters<ManagementStream['subscribe']>[1]
+    );
+  }
+
+  /**
+   * Legacy compatibility alias for `'push'`, `'consumer'`, and `'schedule'`.
+   */
+  on<K extends TLegacyStreamType>(
+    kind: K,
+    handler: (envelope: IStreamEnvelopeMap[K]) => void,
+    options?: IStreamFilters
   ): Unsubscribe;
-  on(selector: string, handler: (envelope: never) => void): Unsubscribe {
-    if (selector === 'push' || selector === 'consumer' || selector === 'schedule') {
-      return this.getStream().onEnvelopeType(
-        selector,
-        handler as Parameters<ManagementStream['onEnvelopeType']>[1]
+  /**
+   * Subscribes to `event` envelopes by event name. Any string outside the
+   * legacy aliases is an event name.
+   */
+  on<E extends string>(
+    event: E extends TLegacyStreamType ? never : E,
+    handler: (envelope: IEventEnvelope) => void,
+    options?: IStreamFilters
+  ): Unsubscribe;
+  /**
+   * Subscribes with a full filter object (e.g. `{ types: ['request', 'response'] }`).
+   */
+  on(filters: IStreamFilters, handler: (envelope: IManageEnvelope) => void): Unsubscribe;
+  on(
+    selectorOrFilters: string | IStreamFilters,
+    handler: (envelope: never) => void,
+    options?: IStreamFilters
+  ): Unsubscribe {
+    if (typeof selectorOrFilters !== 'string') {
+      return this.getStream().subscribe(
+        selectorOrFilters,
+        handler as Parameters<ManagementStream['subscribe']>[1]
       );
     }
-    return this.getStream().onEventName(
-      selector,
-      handler as Parameters<ManagementStream['onEventName']>[1]
-    );
+
+    if (isLegacyStreamType(selectorOrFilters)) {
+      return this.onType(
+        selectorOrFilters,
+        handler as (envelope: IStreamEnvelopeMap[TLegacyStreamType]) => void,
+        options
+      );
+    }
+
+    return this.onEvent(selectorOrFilters, handler as (envelope: IEventEnvelope) => void, options);
   }
 
   /**
@@ -415,7 +566,11 @@ export class MockSDK {
    */
   private getStream(): ManagementStream {
     if (!this.stream) {
-      this.stream = new ManagementStream(buildStreamUrl(this.baseUrl), this.wsFactory);
+      this.stream = new ManagementStream(
+        buildStreamUrl(this.baseUrl),
+        this.wsFactory,
+        this.context.onStreamError
+      );
     }
     return this.stream;
   }
@@ -450,24 +605,34 @@ export class MockSDK {
     const response = await this.client.getRequests(query);
     const items = response?.data ?? [];
 
-    return items.map(
-      (item: GeneratedRequestHistoryItem): IRequestHistoryItem => ({
+    return items.map((item: GeneratedRequestHistoryItem): IRequestHistoryItem => {
+      const historyItem: IRequestHistoryItem = {
         ts: item.ts ?? Date.now(),
         url: item.url ?? '',
-        method: (item.method as TMethod) ?? 'GET',
+        method: (item.method as THistoryMethod) ?? 'GET',
         body: item.body,
         headers: (item.headers as Record<string, string | string[]>) ?? {},
-      })
-    );
+      };
+      if (item.seq !== undefined) historyItem.seq = item.seq;
+      if (item.protocol !== undefined) historyItem.protocol = item.protocol as TProtocol;
+      if (item.direction !== undefined) {
+        historyItem.direction = item.direction as IRequestHistoryItem['direction'];
+      }
+      if (item.resolvedPath !== undefined) historyItem.resolvedPath = item.resolvedPath;
+      if (item.responseCode !== undefined) historyItem.responseCode = item.responseCode;
+      if (item.delay !== undefined) historyItem.delay = item.delay;
+      return historyItem;
+    });
   }
 
   /**
    * Returns the most recent request matching the given history options, if any.
+   * Always orders newest-first regardless of options.order.
    */
   async getLastRequest(
     options?: IGetRequestHistoryOptions
   ): Promise<IRequestHistoryItem | undefined> {
-    const requests = await this.getRequestList({ ...options, limit: 1 });
+    const requests = await this.getRequestList({ ...options, order: 'desc', limit: 1 });
     return requests[0];
   }
 

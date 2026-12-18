@@ -8,12 +8,21 @@ Then conditions are accumulated and sent to server
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MockSDK } from './mock-sdk';
 import { MockSDKRequest } from './mock-sdk-request';
+import type { IRequestConditions, IResponseData } from './types';
 
 describe('MockSDKRequest', () => {
-  const mockSetExample = vi.fn();
+  const mockSetExample = vi.fn<MockSDK['setExample']>();
   const mockSdk = {
     setExample: mockSetExample,
   } as unknown as MockSDK;
+
+  function firstSetExampleCall(): [IRequestConditions, IResponseData] {
+    const call = mockSetExample.mock.calls[0];
+    if (!call) {
+      throw new Error('Expected setExample to be called');
+    }
+    return call;
+  }
 
   beforeEach(() => {
     mockSetExample.mockClear();
@@ -235,7 +244,7 @@ describe('MockSDKRequest', () => {
       const result = await request.respondWith(responseData);
 
       expect(mockSetExample).toHaveBeenCalledOnce();
-      const [conditions, data] = mockSetExample.mock.calls[0];
+      const [conditions, data] = firstSetExampleCall();
       expect(conditions.path).toBe('/test');
       expect(conditions['{$request.header.authorization}']).toBe('Bearer token');
       expect(conditions['{$request.query.id}']).toBe('123');
@@ -257,7 +266,7 @@ describe('MockSDKRequest', () => {
       await request.respondWith(responseData);
 
       expect(mockSetExample).toHaveBeenCalledOnce();
-      const [conditions, data] = mockSetExample.mock.calls[0];
+      const [conditions, data] = firstSetExampleCall();
       expect(conditions.path).toBe('/test');
       expect(data).toEqual(responseData);
     });
@@ -278,7 +287,7 @@ describe('MockSDKRequest', () => {
       const result = await request.respondWithOnce(responseData);
 
       expect(mockSetExample).toHaveBeenCalledOnce();
-      const [_conditions, data] = mockSetExample.mock.calls[0];
+      const [_conditions, data] = firstSetExampleCall();
       expect(data.once).toBe(true);
       expect(result).toBe('example-id');
     });

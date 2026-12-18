@@ -36,7 +36,7 @@ class FakeSocket implements WebSocketLike {
 }
 
 describe('ManagementStream', () => {
-  const sockets: FakeSocket[] = [];
+  const sockets = [] as unknown as FakeSocket[] & { 0: FakeSocket; 1: FakeSocket };
   let stream: ManagementStream;
 
   beforeEach(() => {
@@ -63,7 +63,9 @@ describe('ManagementStream', () => {
 
     expect(sockets).toHaveLength(1);
     expect(sockets[0]).toBeDefined();
-    expect(sockets[0].url).toBe('ws://localhost:19191/_mock/stream?events=user.created');
+    expect(sockets[0].url).toBe(
+      'ws://localhost:19191/_mock/stream?events=user.created&types=event'
+    );
   });
 
   /*
@@ -111,7 +113,7 @@ describe('ManagementStream', () => {
     const handler = vi.fn();
     stream.onEventName('*', handler);
 
-    expect(sockets[0].url).toBe('ws://localhost:19191/_mock/stream');
+    expect(sockets[0].url).toBe('ws://localhost:19191/_mock/stream?types=event');
 
     sockets[0].emit('message', {
       data: JSON.stringify({ type: 'event', event: { name: 'anything' } }),
@@ -173,21 +175,21 @@ describe('ManagementStream', () => {
   });
 
   /*
-  Scenario: Reconnecting when event globs change
+  Scenario: Opening separate connections for different filter sets
   Given an open socket filtered to 'user.created'
   When a new event name is subscribed
-  Then the socket is reopened with the union glob
+  Then a second socket opens with its own filter and the first stays open
   */
-  it('should reconnect when globs change', () => {
+  it('should open separate connections for different filter sets', () => {
     stream.onEventName('user.created', () => {});
     const first = sockets[0];
 
     stream.onEventName('user.updated', () => {});
 
     expect(sockets).toHaveLength(2);
-    expect(first.closed).toBe(true);
+    expect(first.closed).toBe(false);
     expect(sockets[1].url).toBe(
-      'ws://localhost:19191/_mock/stream?events=user.created,user.updated'
+      'ws://localhost:19191/_mock/stream?events=user.updated&types=event'
     );
   });
 
@@ -225,5 +227,665 @@ describe('ManagementStream', () => {
     sockets[0].emit('message', { data: 'not-json' });
 
     expect(handler).not.toHaveBeenCalled();
+  });
+
+  /*
+  Scenario: Dispatching the subscribed control frame
+  Given a subscription to subscribed
+  When the server sends the subscribed control frame
+  Then only the subscribed handler is invoked
+  */
+  it('should dispatch subscribed control frames', () => {
+    const readyHandler = vi.fn();
+    const domainHandler = vi.fn();
+    stream.subscribe({ types: ['subscribed'] }, readyHandler);
+    stream.subscribe({ types: ['request'] }, domainHandler);
+
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: 'subscribed', ts: 1 }),
+    });
+    sockets[1].emit('message', {
+      data: JSON.stringify({ type: 'subscribed', ts: 1 }),
+    });
+
+    expect(readyHandler).toHaveBeenCalledTimes(1);
+    expect(domainHandler).not.toHaveBeenCalled();
+  });
+
+  /*
+  Scenario: Filtering request and response envelopes by methods and protocols
+  Given a filter object for request/response envelopes
+  When matching and non-matching envelopes arrive
+  Then only matching envelopes are dispatched
+  */
+  it('should filter request and response envelopes by method and protocol', () => {
+    const handler = vi.fn();
+    stream.subscribe(
+      { types: ['request', 'response'], methods: 'POST', protocols: 'http' },
+      handler
+    );
+
+    sockets[0].emit('message', {
+      data: JSON.stringify({
+        type: 'request',
+        seq: 1,
+        request: { action: 'accepted', requestId: 'r1', method: 'POST', protocol: 'http' },
+      }),
+    });
+    sockets[0].emit('message', {
+      data: JSON.stringify({
+        type: 'response',
+        seq: 2,
+        response: { action: 'sent', requestId: 'r1', statusCode: 201 },
+      }),
+    });
+    sockets[0].emit('message', {
+      data: JSON.stringify({
+        type: 'request',
+        seq: 3,
+        request: { action: 'accepted', requestId: 'r2', method: 'GET', protocol: 'http' },
+      }),
+    });
+
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(handler.mock.calls[0]?.[0].type).toBe('request');
+    expect(handler.mock.calls[1]?.[0].type).toBe('response');
+  });
+
+  /*
+  Scenario: Filtering channel-bearing envelopes by channel globs
+  Given a channel glob filter
+  When push envelopes on matching and non-matching channels arrive
+  Then only the matching channel is dispatched
+  */
+  it('should filter channel-bearing envelopes by channel glob', () => {
+    const handler = vi.fn();
+    stream.subscribe({ types: 'push', channels: '/schema/*' }, handler);
+
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: 'push', seq: 1, push: { channel: '/schema/a' } }),
+    });
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: 'push', seq: 2, push: { channel: '/other/a' } }),
+    });
+
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  /*
+  Scenario: Enforcing differing response methods across subscriptions
+  Given two response subscriptions filtered by GET and POST
+  When each opens its own exact-filter connection and correlated envelopes arrive
+  Then each handler sees only its method's response
+  */
+  it('should enforce differing response methods across subscriptions', () => {
+    const getHandler = vi.fn();
+    const postHandler = vi.fn();
+    stream.subscribe({ types: 'response', methods: 'GET' }, getHandler);
+    stream.subscribe({ types: 'response', methods: 'POST' }, postHandler);
+
+    const getSocket = sockets[0];
+    const postSocket = sockets[1];
+    expect(getSocket.url).toBe(
+      'ws://localhost:19191/_mock/stream?types=response.*,request.*&methods=GET'
+    );
+    expect(postSocket.url).toBe(
+      'ws://localhost:19191/_mock/stream?types=response.*,request.*&methods=POST'
+    );
+
+    getSocket.emit('message', {
+      data: JSON.stringify({
+        type: 'request',
+        seq: 1,
+        request: { action: 'accepted', requestId: 'r1', method: 'GET', path: '/a' },
+      }),
+    });
+    getSocket.emit('message', {
+      data: JSON.stringify({
+        type: 'response',
+        seq: 2,
+        response: { action: 'sent', requestId: 'r1' },
+      }),
+    });
+    postSocket.emit('message', {
+      data: JSON.stringify({
+        type: 'request',
+        seq: 3,
+        request: { action: 'accepted', requestId: 'r2', method: 'POST', path: '/b' },
+      }),
+    });
+    postSocket.emit('message', {
+      data: JSON.stringify({
+        type: 'response',
+        seq: 4,
+        response: { action: 'sent', requestId: 'r2' },
+      }),
+    });
+
+    expect(getHandler).toHaveBeenCalledTimes(1);
+    expect(getHandler.mock.calls[0]?.[0].response.requestId).toBe('r1');
+    expect(postHandler).toHaveBeenCalledTimes(1);
+    expect(postHandler.mock.calls[0]?.[0].response.requestId).toBe('r2');
+  });
+
+  /*
+  Scenario: Enforcing differing response paths and body fields across subscriptions
+  Given two response subscriptions filtered by method, path and body field
+  When each opens its own exact-filter connection and correlated envelopes arrive
+  Then each handler receives only responses matching its own filter
+  */
+  it('should enforce differing response paths and body fields across subscriptions', () => {
+    const firstHandler = vi.fn();
+    const secondHandler = vi.fn();
+    stream.subscribe(
+      { types: 'response', methods: 'GET', paths: '/a', bodyFields: { kind: 'x' } },
+      firstHandler
+    );
+    stream.subscribe(
+      { types: 'response', methods: 'POST', paths: '/b', bodyFields: { kind: 'y' } },
+      secondHandler
+    );
+
+    const firstSocket = sockets[0];
+    const secondSocket = sockets[1];
+    expect(firstSocket.url).toContain('types=response.*,request.*&methods=GET');
+    expect(firstSocket.url).toContain('paths=%2Fa');
+    expect(firstSocket.url).toContain('body.kind=x');
+    expect(secondSocket.url).toContain('types=response.*,request.*&methods=POST');
+    expect(secondSocket.url).toContain('paths=%2Fb');
+    expect(secondSocket.url).toContain('body.kind=y');
+
+    firstSocket.emit('message', {
+      data: JSON.stringify({
+        type: 'request',
+        seq: 1,
+        request: {
+          action: 'accepted',
+          requestId: 'r1',
+          method: 'GET',
+          path: '/a',
+          body: { kind: 'x' },
+        },
+      }),
+    });
+    firstSocket.emit('message', {
+      data: JSON.stringify({ type: 'response', response: { action: 'sent', requestId: 'r1' } }),
+    });
+    secondSocket.emit('message', {
+      data: JSON.stringify({
+        type: 'request',
+        seq: 2,
+        request: {
+          action: 'accepted',
+          requestId: 'r2',
+          method: 'POST',
+          path: '/b',
+          body: { kind: 'y' },
+        },
+      }),
+    });
+    secondSocket.emit('message', {
+      data: JSON.stringify({ type: 'response', response: { action: 'sent', requestId: 'r2' } }),
+    });
+
+    expect(firstHandler).toHaveBeenCalledTimes(1);
+    expect(firstHandler.mock.calls[0]?.[0].response.requestId).toBe('r1');
+    expect(secondHandler).toHaveBeenCalledTimes(1);
+    expect(secondHandler.mock.calls[0]?.[0].response.requestId).toBe('r2');
+  });
+
+  /*
+  Scenario: Enforcing differing response protocols across subscriptions
+  Given two response subscriptions filtered by http and ws protocols
+  When each opens its own exact-filter connection and correlated envelopes arrive
+  Then each handler receives only the matching protocol
+  */
+  it('should enforce differing response protocols across subscriptions', () => {
+    const httpHandler = vi.fn();
+    const wsHandler = vi.fn();
+    stream.subscribe({ types: 'response', methods: 'GET', protocols: 'http' }, httpHandler);
+    stream.subscribe({ types: 'response', methods: 'GET', protocols: 'ws' }, wsHandler);
+
+    const httpSocket = sockets[0];
+    const wsSocket = sockets[1];
+    expect(httpSocket.url).toContain('types=response.*,request.*&methods=GET&protocols=http');
+    expect(wsSocket.url).toContain('types=response.*,request.*&methods=GET&protocols=ws');
+
+    httpSocket.emit('message', {
+      data: JSON.stringify({
+        type: 'request',
+        request: { action: 'accepted', requestId: 'r1', method: 'GET', protocol: 'http' },
+      }),
+    });
+    httpSocket.emit('message', {
+      data: JSON.stringify({ type: 'response', response: { action: 'sent', requestId: 'r1' } }),
+    });
+    wsSocket.emit('message', {
+      data: JSON.stringify({
+        type: 'request',
+        request: { action: 'accepted', requestId: 'r2', method: 'GET', protocol: 'ws' },
+      }),
+    });
+    wsSocket.emit('message', {
+      data: JSON.stringify({ type: 'response', response: { action: 'sent', requestId: 'r2' } }),
+    });
+
+    expect(httpHandler).toHaveBeenCalledTimes(1);
+    expect(httpHandler.mock.calls[0]?.[0].response.requestId).toBe('r1');
+    expect(wsHandler).toHaveBeenCalledTimes(1);
+    expect(wsHandler.mock.calls[0]?.[0].response.requestId).toBe('r2');
+  });
+
+  /*
+  Scenario: Preserving request context through example and response ordering
+  Given an example and response subscription filtered by GET
+  When a request, then example, then response envelope arrive
+  Then both the example and response are dispatched using stored request context
+  */
+  it('should keep request context through example and response ordering', () => {
+    const handler = vi.fn();
+    stream.subscribe({ types: ['example', 'response'], methods: 'GET' }, handler);
+
+    const socket = sockets[0];
+    socket.emit('message', {
+      data: JSON.stringify({
+        type: 'request',
+        request: { action: 'accepted', requestId: 'r1', method: 'GET' },
+      }),
+    });
+    socket.emit('message', {
+      data: JSON.stringify({
+        type: 'example',
+        example: { action: 'picked', requestId: 'r1', exampleId: 'ex1' },
+      }),
+    });
+    socket.emit('message', {
+      data: JSON.stringify({ type: 'response', response: { action: 'sent', requestId: 'r1' } }),
+    });
+
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(handler.mock.calls[0]?.[0].type).toBe('example');
+    expect(handler.mock.calls[1]?.[0].type).toBe('response');
+  });
+
+  /*
+  Scenario: Reporting an abnormal close
+  Given a stream with an onStreamError callback
+  When the socket closes with an abnormal code and reason
+  Then the callback receives code and reason details and reconnect proceeds
+  */
+  it('should report abnormal closes with code and reason', () => {
+    vi.useFakeTimers();
+    const onError = vi.fn();
+    const errorStream = new ManagementStream(
+      'ws://localhost:19191/_mock/stream',
+      (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      onError
+    );
+    errorStream.subscribe({ types: 'request' }, () => {});
+
+    sockets[0].emit('close', { code: 1006, reason: 'abnormal closure' });
+
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringMatching(/code 1006.*reason: abnormal closure/),
+      })
+    );
+
+    vi.advanceTimersByTime(500);
+    expect(sockets).toHaveLength(2);
+  });
+
+  /*
+  Scenario: Ignoring normal closes in the error hook
+  Given a stream with an onStreamError callback
+  When the socket closes with code 1000
+  Then the callback is not invoked and reconnect still proceeds
+  */
+  it('should not report normal close code 1000', () => {
+    vi.useFakeTimers();
+    const onError = vi.fn();
+    const errorStream = new ManagementStream(
+      'ws://localhost:19191/_mock/stream',
+      (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      onError
+    );
+    errorStream.subscribe({ types: 'request' }, () => {});
+
+    sockets[0].emit('close', { code: 1000, reason: 'normal' });
+
+    expect(onError).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(500);
+    expect(sockets).toHaveLength(2);
+  });
+
+  /*
+  Scenario: Reporting WebSocket error events while handlers remain
+  Given a stream with an onStreamError callback and an active subscription
+  When the socket emits an error event before and after unsubscribe
+  Then the callback receives error details only while the handler remains
+  */
+  it('should report socket error events while handlers remain', () => {
+    const onError = vi.fn();
+    const errorStream = new ManagementStream(
+      'ws://localhost:19191/_mock/stream',
+      (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      onError
+    );
+    const off = errorStream.subscribe({ types: 'request' }, () => {});
+
+    sockets[0].emit('error', { message: 'socket failed', code: 1006 });
+
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringMatching(/socket failed.*code 1006/),
+      })
+    );
+
+    off();
+    sockets[0].emit('error', { message: 'after unsubscribe' });
+
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  /*
+  Scenario: Reporting a slow-subscriber close
+  Given a stream with an onStreamError callback
+  When the server closes the socket with code 1013
+  Then the callback receives an error and reconnect is delayed
+  */
+  it('should report 1013 slow-subscriber closes', () => {
+    vi.useFakeTimers();
+    const onError = vi.fn();
+    const errorStream = new ManagementStream(
+      'ws://localhost:19191/_mock/stream',
+      (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      onError
+    );
+    errorStream.subscribe({ types: 'request' }, () => {});
+
+    sockets[0].emit('close', { code: 1013, reason: 'slow subscriber' });
+
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining('slow subscriber') })
+    );
+
+    vi.advanceTimersByTime(1000);
+    expect(sockets).toHaveLength(1);
+    vi.advanceTimersByTime(4000);
+    expect(sockets).toHaveLength(2);
+  });
+
+  /*
+  Scenario: Keeping channel filters on their own connection
+  Given a channel-filtered request subscription and an unrelated push subscription
+  When both subscribe
+  Then each connection sends its own exact server filter query
+  */
+  it('should keep channel filters on their own connection', () => {
+    stream.subscribe({ types: 'request', channels: '/a' }, () => {});
+    stream.subscribe({ types: 'push' }, () => {});
+
+    expect(sockets).toHaveLength(2);
+    expect(sockets[0].url).toBe('ws://localhost:19191/_mock/stream?types=request.*&channels=%2Fa');
+    expect(sockets[1].url).toBe('ws://localhost:19191/_mock/stream?types=push');
+  });
+
+  /*
+  Scenario: Rolling back a subscription when the socket factory throws
+  Given a WebSocket factory that throws on the first connection
+  When the first subscribe call fails
+  Then no ghost subscription remains and a later subscription opens only its own socket
+  */
+  it('should roll back a subscription when the socket factory throws', () => {
+    let attempts = 0;
+    const flakyStream = new ManagementStream('ws://localhost:19191/_mock/stream', (url) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('factory boom');
+      const socket = new FakeSocket(url);
+      sockets.push(socket);
+      return socket;
+    });
+
+    expect(() => flakyStream.subscribe({ types: 'push' }, () => {})).toThrow('factory boom');
+
+    const off = flakyStream.subscribe({ types: 'event' }, () => {});
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0].url).toBe('ws://localhost:19191/_mock/stream?types=event');
+
+    off();
+    expect(sockets[0].closed).toBe(true);
+  });
+
+  /*
+  Scenario: Reporting and retrying a failed reconnect attempt
+  Given an open subscription and a factory that throws once during reconnect
+  When the socket closes unexpectedly
+  Then the hook receives the failure and a later retry reconnects
+  */
+  it('should report and retry a failed reconnect attempt', () => {
+    vi.useFakeTimers();
+    let attempts = 0;
+    const onError = vi.fn();
+    const flakyStream = new ManagementStream(
+      'ws://localhost:19191/_mock/stream',
+      (url) => {
+        attempts += 1;
+        if (attempts === 2) throw new Error('reconnect boom');
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      onError
+    );
+    flakyStream.subscribe({ types: 'request' }, () => {});
+
+    sockets[0].emit('close', { code: 1000 });
+    vi.advanceTimersByTime(500);
+
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'reconnect boom' }));
+    expect(sockets).toHaveLength(1);
+
+    vi.advanceTimersByTime(500);
+    expect(sockets).toHaveLength(2);
+  });
+
+  /*
+  Scenario: Isolating a throwing subscriber handler
+  Given two handlers sharing a filter connection and an onStreamError hook
+  When the first handler throws while processing an envelope
+  Then the second handler still receives it and the hook reports the error
+  */
+  it('should isolate subscriber handler errors and report them', () => {
+    const onError = vi.fn();
+    const errorStream = new ManagementStream(
+      'ws://localhost:19191/_mock/stream',
+      (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      onError
+    );
+    const throwingHandler = vi.fn(() => {
+      throw new Error('handler boom');
+    });
+    const secondHandler = vi.fn();
+    errorStream.subscribe({ types: 'push' }, throwingHandler);
+    errorStream.subscribe({ types: 'push' }, secondHandler);
+
+    expect(sockets).toHaveLength(1);
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: 'push', push: { channel: 'c' } }),
+    });
+
+    expect(secondHandler).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'handler boom' }));
+  });
+
+  /*
+  Scenario: Reconnecting despite a throwing onStreamError hook
+  Given an onStreamError hook that throws
+  When the socket closes unexpectedly
+  Then reconnect is still scheduled
+  */
+  it('should reconnect when the onStreamError hook throws', () => {
+    vi.useFakeTimers();
+    const onError = vi.fn(() => {
+      throw new Error('hook boom');
+    });
+    const errorStream = new ManagementStream(
+      'ws://localhost:19191/_mock/stream',
+      (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      onError
+    );
+    errorStream.subscribe({ types: 'request' }, () => {});
+
+    sockets[0].emit('close', { code: 1006 });
+    vi.advanceTimersByTime(500);
+
+    expect(sockets).toHaveLength(2);
+  });
+
+  /*
+  Scenario: Self-unsubscribing handler during dispatch
+  Given two push subscriptions sharing one filter connection
+  When the first handler unsubscribes itself as a push envelope arrives
+  Then the second handler still receives the envelope and the connection stays open
+  */
+  it('should keep dispatching when a handler unsubscribes itself', () => {
+    const secondHandler = vi.fn();
+    let offFirst: (() => void) | undefined;
+    offFirst = stream.subscribe({ types: 'push' }, () => {
+      offFirst?.();
+    });
+    stream.subscribe({ types: 'push' }, secondHandler);
+
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: 'push', push: { channel: 'c' } }),
+    });
+
+    expect(secondHandler).toHaveBeenCalledTimes(1);
+    expect(sockets[0].closed).toBe(false);
+  });
+
+  /*
+  Scenario: Subscribing from a handler during dispatch
+  Given a push subscription whose handler adds a second push subscription
+  When a push envelope arrives and then a second push envelope arrives
+  Then the late subscription skips the in-flight envelope and receives only the next one
+  */
+  it('should not deliver an in-flight envelope to a handler subscribed during dispatch', () => {
+    const lateHandler = vi.fn();
+    stream.subscribe({ types: 'push' }, () => {
+      stream.subscribe({ types: 'push' }, lateHandler);
+    });
+
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: 'push', seq: 1, push: { channel: 'c' } }),
+    });
+    expect(lateHandler).not.toHaveBeenCalled();
+
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: 'push', seq: 2, push: { channel: 'c' } }),
+    });
+    expect(lateHandler).toHaveBeenCalledTimes(1);
+  });
+
+  /*
+  Scenario: Replaying the stored subscribed frame to a late subscriber
+  Given a ready filter connection that has received its subscribed control frame
+  When a matching subscription including subscribed is added later
+  Then the handler receives the stored subscribed frame on the microtask
+  */
+  it('should replay the stored subscribed frame to a late subscriber', async () => {
+    stream.subscribe({ types: ['push', 'subscribed'] }, () => {});
+    const subscribedEnvelope = { type: 'subscribed', ts: 1 };
+    sockets[0].emit('message', { data: JSON.stringify(subscribedEnvelope) });
+
+    const lateHandler = vi.fn();
+    stream.subscribe({ types: ['push', 'subscribed'] }, lateHandler);
+
+    expect(lateHandler).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(lateHandler).toHaveBeenCalledTimes(1);
+    expect(lateHandler).toHaveBeenCalledWith(subscribedEnvelope);
+  });
+
+  /*
+  Scenario: Cancelling a late subscribed replay before the microtask
+  Given a ready filter connection that has received its subscribed control frame
+  When a matching subscription is added and unsubscribed before the microtask runs
+  Then the handler is never invoked
+  */
+  it('should cancel a pending subscribed replay after unsubscribe', async () => {
+    stream.subscribe({ types: ['push', 'subscribed'] }, () => {});
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: 'subscribed', ts: 1 }),
+    });
+
+    const lateHandler = vi.fn();
+    const offLate = stream.subscribe({ types: ['push', 'subscribed'] }, lateHandler);
+    offLate();
+    await Promise.resolve();
+
+    expect(lateHandler).not.toHaveBeenCalled();
+  });
+
+  /*
+  Scenario: Requiring a fresh subscribed frame after reconnect
+  Given a ready filter connection that closes unexpectedly and reconnects
+  When a late subscribed subscription is added before the fresh subscribed frame
+  Then the stale subscribed frame is not replayed and only the fresh frame is delivered
+  */
+  it('should require a fresh subscribed frame after reconnect', async () => {
+    vi.useFakeTimers();
+    const firstHandler = vi.fn();
+    stream.subscribe({ types: ['push', 'subscribed'] }, firstHandler);
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: 'subscribed', ts: 1 }),
+    });
+    expect(firstHandler).toHaveBeenCalledTimes(1);
+
+    sockets[0].emit('close', {});
+    vi.advanceTimersByTime(500);
+    expect(sockets).toHaveLength(2);
+
+    const lateHandler = vi.fn();
+    stream.subscribe({ types: ['push', 'subscribed'] }, lateHandler);
+
+    await Promise.resolve();
+    expect(lateHandler).not.toHaveBeenCalled();
+
+    sockets[1].emit('message', {
+      data: JSON.stringify({ type: 'subscribed', ts: 2 }),
+    });
+
+    expect(lateHandler).toHaveBeenCalledTimes(1);
+    expect(lateHandler).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'subscribed', ts: 2 })
+    );
+    expect(firstHandler).toHaveBeenCalledTimes(2);
   });
 });

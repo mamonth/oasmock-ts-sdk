@@ -28,3 +28,39 @@ paths:
               example:
                 id: "123"
                 name: "Test User"
+  /stateful:
+    get:
+      responses:
+        200:
+          description: Stateful response
+          content:
+            application/json:
+              examples:
+                hello:
+                  x-mock-match:
+                    '{$state.greeting}': hello
+                  value:
+                    message: state matched
+  /delayed:
+    get:
+      responses:
+        200:
+          description: Delayed response
+          content:
+            application/json:
+              example:
+                message: delayed
+  /echo:
+    post:
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {}
+      responses:
+        200:
+          description: Echo response
+          content:
+            application/json:
+              example:
+                ok: true

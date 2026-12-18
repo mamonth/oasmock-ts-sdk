@@ -1,0 +1,326 @@
+/*
+Scenario: Validating async event and reply conditions
+Given async example conditions and transport protocols
+When event, reply, and closed-template validation helpers run
+Then valid inputs pass and invalid contexts or identities throw clear errors
+*/
+
+import { describe, expect, it } from 'vitest';
+import type { TAsyncConditions, TAsyncProtocol } from '../types';
+import { SDKEvent } from '../types';
+import {
+  containsClosedTemplate,
+  validateEventConditions,
+  validateReplyConditions,
+} from './async-conditions';
+
+describe('validateEventConditions', () => {
+  /*
+  Scenario: Accepting a concrete event identity
+  Given an event identity name and a matching name condition plus a connection condition
+  When validateEventConditions runs
+  Then validation succeeds
+  */
+  it('should accept a concrete identity with additional context conditions', () => {
+    expect(() =>
+      validateEventConditions(
+        {
+          '{$event.name}': 'user.created',
+          '{$connection.id}': 'conn-1',
+        },
+        'user.created'
+      )
+    ).not.toThrow();
+  });
+
+  /*
+  Scenario: Accepting built-in event trigger names
+  Given a built-in event name and a matching identity condition
+  When validateEventConditions runs
+  Then validation succeeds
+  */
+  it.each([SDKEvent.CONNECT, SDKEvent.RECEIVE])('should accept built-in event name %s', (name) => {
+    expect(() => validateEventConditions({ '{$event.name}': name }, name)).not.toThrow();
+  });
+
+  /*
+  Scenario: Accepting wildcard event identities with event context
+  Given a wildcard or omitted identity name and an event context condition
+  When validateEventConditions runs
+  Then validation succeeds without an identity pin
+  */
+  it.each<[string, string | undefined]>([
+    ['wildcard identity', SDKEvent.ANY],
+    ['omitted identity', undefined],
+  ])('should accept %s with event context', (_name, identity) => {
+    expect(() =>
+      validateEventConditions({ '{$event.data}': { type: 'object' } }, identity)
+    ).not.toThrow();
+  });
+
+  /*
+  Scenario: Rejecting an empty event identity name
+  Given an empty identity name
+  When validateEventConditions runs
+  Then it throws because the event name is required
+  */
+  it('should reject an empty identity name', () => {
+    expect(() => validateEventConditions({ '{$event.name}': 'x' }, '')).toThrow(
+      'Event name is required'
+    );
+  });
+
+  /*
+  Scenario: Rejecting a templated event identity name
+  Given an identity name containing a closed template
+  When validateEventConditions runs
+  Then it throws because the event name must be a literal string
+  */
+  it('should reject a templated identity name', () => {
+    expect(() =>
+      validateEventConditions({ '{$event.data}': 'x' }, 'order-{$state.tenant}')
+    ).toThrow('Event name must be a literal string without {$...} templates');
+  });
+
+  /*
+  Scenario: Rejecting event conditions without an event context
+  Given missing conditions or conditions that only reference connection context
+  When validateEventConditions runs
+  Then it throws requiring an event-context condition
+  */
+  it.each<[string, TAsyncConditions | undefined]>([
+    ['undefined conditions', undefined],
+    ['connection-only conditions', { '{$connection.id}': 'conn-1' }],
+  ])('should reject %s without event context', (_name, conditions) => {
+    expect(() => validateEventConditions(conditions, 'user.created')).toThrow(
+      'Event examples require an event-context condition'
+    );
+  });
+
+  /*
+  Scenario: Rejecting reply contexts on event conditions
+  Given event conditions mixed with request, message, or channel contexts
+  When validateEventConditions runs
+  Then it throws because reply contexts belong to onReply()
+  */
+  it.each<[string, TAsyncConditions]>([
+    [
+      'request context key',
+      {
+        '{$request.body.id}': '1',
+        '{$event.data}': 'x',
+      },
+    ],
+    [
+      'message context value',
+      {
+        '{$event.data}': '{$message.payload.kind}',
+      },
+    ],
+    [
+      'channel context key',
+      {
+        '{$channel.name}': 'updates',
+        '{$event.data}': 'x',
+      },
+    ],
+  ])('should reject mixed %s', (_name, conditions) => {
+    expect(() => validateEventConditions(conditions, 'user.created')).toThrow(
+      'Event examples cannot mix reply contexts'
+    );
+  });
+
+  /*
+  Scenario: Rejecting connection conditions on HTTP event examples
+  Given event conditions combined with a connection condition
+  When validateEventConditions runs on the http protocol
+  Then it throws because connection conditions are unsupported on HTTP
+  */
+  it('should reject connection conditions on http event examples', () => {
+    expect(() =>
+      validateEventConditions(
+        {
+          '{$event.name}': 'user.created',
+          '{$connection.id}': 'conn-1',
+        },
+        'user.created',
+        'http'
+      )
+    ).toThrow('Connection conditions ({$connection.*}) are not supported on HTTP targets');
+  });
+
+  /*
+  Scenario: Rejecting invalid event identity condition values
+  Given an event identity condition with a non-string or empty value
+  When validateEventConditions runs
+  Then it throws requiring a non-empty literal string
+  */
+  it.each<[string, unknown]>([
+    ['non-string value', 123],
+    ['empty value', ''],
+  ])('should reject identity condition with %s', (_name, value) => {
+    expect(() => validateEventConditions({ '{$event.name}': value }, 'user.created')).toThrow(
+      'Event identity condition {$event.name} must be a non-empty literal string'
+    );
+  });
+
+  /*
+  Scenario: Rejecting a templated event identity condition value
+  Given an event identity condition whose value contains a closed template
+  When validateEventConditions runs
+  Then it throws requiring a literal string without templates
+  */
+  it('should reject a templated identity condition value', () => {
+    expect(() =>
+      validateEventConditions({ '{$event.name}': '{$connection.id}' }, 'user.created')
+    ).toThrow(
+      'Event identity condition {$event.name} must be a literal string without {$...} templates'
+    );
+  });
+});
+
+describe('validateReplyConditions', () => {
+  /*
+  Scenario: Accepting unconditional replies
+  Given undefined or empty conditions
+  When validateReplyConditions runs for any protocol
+  Then validation succeeds without requiring a reply context
+  */
+  it.each<[string, TAsyncConditions | undefined, TAsyncProtocol]>([
+    ['undefined conditions on ws', undefined, 'ws'],
+    ['empty conditions on http', {}, 'http'],
+    ['empty conditions on signalr', {}, 'signalr'],
+  ])('should accept %s', (_name, conditions, protocol) => {
+    expect(() => validateReplyConditions(conditions, protocol)).not.toThrow();
+  });
+
+  /*
+  Scenario: Accepting reply context conditions
+  Given conditions referencing request, message, or channel contexts
+  When validateReplyConditions runs
+  Then validation succeeds
+  */
+  it.each<[string, TAsyncConditions]>([
+    ['request', { '{$request.body.id}': '1' }],
+    ['message', { '{$message.payload.kind}': 'ping' }],
+    ['channel', { '{$channel.name}': 'updates' }],
+  ])('should accept %s reply context', (_name, conditions) => {
+    expect(() => validateReplyConditions(conditions, 'ws')).not.toThrow();
+  });
+
+  /*
+  Scenario: Allowing connection conditions on WS and SignalR replies
+  Given a message condition combined with a connection condition
+  When validateReplyConditions runs on ws or signalr
+  Then validation succeeds
+  */
+  it.each<TAsyncProtocol>([
+    'ws',
+    'signalr',
+  ])('should allow connection conditions on %s replies', (protocol) => {
+    expect(() =>
+      validateReplyConditions(
+        {
+          '{$message.payload.kind}': 'ping',
+          '{$connection.id}': 'conn-1',
+        },
+        protocol
+      )
+    ).not.toThrow();
+  });
+
+  /*
+  Scenario: Rejecting connection conditions on HTTP replies
+  Given a request condition combined with a connection condition
+  When validateReplyConditions runs on http
+  Then it throws because connection conditions are unsupported
+  */
+  it('should reject connection conditions on http replies', () => {
+    expect(() =>
+      validateReplyConditions(
+        {
+          '{$request.body.id}': '1',
+          '{$connection.id}': 'conn-1',
+        },
+        'http'
+      )
+    ).toThrow('Connection conditions ({$connection.*}) are not supported on HTTP targets');
+  });
+
+  /*
+  Scenario: Rejecting event contexts on replies
+  Given reply conditions that reference the event context
+  When validateReplyConditions runs
+  Then it throws because event contexts belong to onEvent()
+  */
+  it('should reject event contexts on replies', () => {
+    expect(() =>
+      validateReplyConditions(
+        {
+          '{$event.name}': 'x',
+          '{$message.payload.kind}': 'ping',
+        },
+        'ws'
+      )
+    ).toThrow('Reply examples cannot use the event context');
+  });
+
+  /*
+  Scenario: Rejecting conditions without a reply context
+  Given literal-only, connection-only, or malformed template conditions
+  When validateReplyConditions runs
+  Then it throws requiring a reply context
+  */
+  it.each<[string, TAsyncConditions, TAsyncProtocol]>([
+    ['literal-only conditions', { static: 'value' }, 'ws'],
+    ['connection-only conditions', { '{$connection.id}': 'conn-1' }, 'ws'],
+    ['malformed template conditions', { '{$-}': 'value' }, 'http'],
+  ])('should reject %s without a reply context', (_name, conditions, protocol) => {
+    expect(() => validateReplyConditions(conditions, protocol)).toThrow(
+      'Reply conditions must reference a reply context'
+    );
+  });
+
+  /*
+  Scenario: Recognizing embedded reply template contexts
+  Given conditions where a reply context template is embedded in a key or value
+  When validateReplyConditions runs
+  Then the embedded context is recognized and validation succeeds
+  */
+  it.each<[string, TAsyncConditions, TAsyncProtocol]>([
+    ['embedded key template', { 'prefix-{$message.payload.kind}-suffix': 'ping' }, 'ws'],
+    ['embedded value template', { 'request-id': 'prefix-{$request.body.id}-suffix' }, 'http'],
+    ['embedded channel template', { 'headers.{$channel.name}': 'updates' }, 'signalr'],
+  ])('should accept %s', (_name, conditions, protocol) => {
+    expect(() => validateReplyConditions(conditions, protocol)).not.toThrow();
+  });
+});
+
+describe('containsClosedTemplate', () => {
+  /*
+  Scenario: Detecting closed templates
+  Given a closed template, an embedded closed template, an unclosed marker, or a plain literal
+  When containsClosedTemplate runs
+  Then it returns true only for closed templates
+  */
+  it.each<[string, string, boolean]>([
+    ['a closed template', '{$event.name}', true],
+    ['an embedded closed template', 'prefix-{$event.name}-suffix', true],
+    ['an unclosed template', 'prefix-{$event.name', false],
+    ['a plain literal', 'user.created', false],
+  ])('should detect %s', (_name, value, expected) => {
+    expect(containsClosedTemplate(value)).toBe(expected);
+  });
+
+  /*
+  Scenario: Reusing the template matcher across calls
+  Given a value containing a closed template
+  When containsClosedTemplate is called repeatedly
+  Then every call returns true
+  */
+  it('should return a stable result across repeated calls', () => {
+    const value = 'prefix-{$event.name}-suffix';
+    expect(containsClosedTemplate(value)).toBe(true);
+    expect(containsClosedTemplate(value)).toBe(true);
+  });
+});

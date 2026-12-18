@@ -1,8 +1,10 @@
-import { parseDurationToMs } from './internal/duration';
+import { resolveIntervalMs } from './internal/duration';
 import type { MockSDK } from './mock-sdk';
 import { MockSDKAsyncEventExample, MockSDKAsyncExample } from './mock-sdk-async-example';
+import { MockSDKAsyncReplyExample } from './mock-sdk-async-reply';
 import type {
   IAsyncChannel,
+  IAsyncReplyExample,
   IConsumer,
   IFireEventOptions,
   TAsyncProtocol,
@@ -37,8 +39,17 @@ export class MockSDKAsyncChannel implements IAsyncChannel {
   onInterval(timer: TDuration): MockSDKAsyncExample {
     return new MockSDKAsyncExample(this.sdk, this.channel, this.protocol, {
       kind: 'interval',
-      interval: parseDurationToMs(timer),
+      interval: resolveIntervalMs(timer),
     });
+  }
+
+  /**
+   * Starts a dynamic reply example for this channel. Add reply-context
+   * conditions (optional for an unconditional reply) and finish with
+   * respondWith/respondWithOnce.
+   */
+  onReply(): IAsyncReplyExample {
+    return new MockSDKAsyncReplyExample(this.sdk, this.channel, this.protocol);
   }
 
   /**
