@@ -19,6 +19,7 @@ function requestEnvelope(
     resolvedPath: string;
     protocol: TProtocol;
     query: string;
+    headers: Record<string, string>;
     body: unknown;
     rawBody: string;
   }>
@@ -226,6 +227,130 @@ describe('stream filter matching', () => {
   });
 
   /*
+  Scenario: Allowing missing or empty method and protocol context values
+  Given method and protocol filters and request contexts without or with empty values
+  When matchesStreamFilters evaluates the requests
+  Then the missing or empty values pass like the server's matchesStringAny behavior
+  */
+  it('should pass method and protocol filters when context values are missing or empty', () => {
+    const filters: INormalizedStreamFilters = {
+      types: ['request'],
+      methods: ['POST'],
+      protocols: ['http'],
+    };
+
+    expect(matchesStreamFilters(filters, requestEnvelope('r1', {}), () => undefined)).toBe(true);
+    expect(
+      matchesStreamFilters(
+        filters,
+        requestEnvelope('r2', { method: '', protocol: '' as TProtocol }),
+        () => undefined
+      )
+    ).toBe(true);
+    expect(
+      matchesStreamFilters(
+        filters,
+        requestEnvelope('r3', { method: 'GET', protocol: 'http' }),
+        () => undefined
+      )
+    ).toBe(false);
+  });
+
+  /*
+  Scenario: Falling back to the request path when resolvedPath is empty
+  Given path glob and path prefix filters and a request with an empty resolvedPath
+  When matchesStreamFilters evaluates the request
+  Then the raw path is used for glob and prefix matching
+  */
+  it('should use the raw path when resolvedPath is empty', () => {
+    const filters: INormalizedStreamFilters = {
+      types: ['request'],
+      pathGlobs: ['/users/*'],
+      pathPrefixes: ['/users'],
+    };
+    const envelope = requestEnvelope('r1', {
+      path: '/users/42',
+      resolvedPath: '',
+    });
+
+    expect(matchesStreamFilters(filters, envelope, () => undefined)).toBe(true);
+    expect(
+      matchesStreamFilters({ ...filters, pathGlobs: ['/orders/*'] }, envelope, () => undefined)
+    ).toBe(false);
+  });
+
+  /*
+  Scenario: Matching form-encoded bodies by content type
+  Given a form content-type header and request bodies
+  When matchesStreamFilters evaluates body field filters
+  Then form parsing is used and JSON syntax is not treated as a JSON body
+  */
+  it('should use form parsing for urlencoded content types', () => {
+    const filters: INormalizedStreamFilters = {
+      types: ['request'],
+      bodyFields: { kind: ['form'] },
+    };
+    const formEnvelope = requestEnvelope('r1', {
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      rawBody: 'kind=form',
+    });
+    const jsonLookingEnvelope = requestEnvelope('r2', {
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      rawBody: '{"kind":"form"}',
+    });
+
+    expect(matchesStreamFilters(filters, formEnvelope, () => undefined)).toBe(true);
+    expect(matchesStreamFilters(filters, jsonLookingEnvelope, () => undefined)).toBe(false);
+  });
+
+  /*
+  Scenario: Matching JSON bodies and falling back to form parsing
+  Given a non-form content type or an absent content type
+  When matchesStreamFilters evaluates body field filters
+  Then JSON bodies use nested dotted lookup and non-JSON bodies fall back to form keys
+  */
+  it('should parse JSON bodies and fall back to form parsing', () => {
+    const jsonFilters: INormalizedStreamFilters = {
+      types: ['request'],
+      bodyFields: { 'user.name': ['Ada'] },
+    };
+    const jsonEnvelope = requestEnvelope('r1', {
+      headers: { 'content-type': 'application/json' },
+      body: undefined,
+      rawBody: '{"user":{"name":"Ada"}}',
+    });
+    const formFallbackFilters: INormalizedStreamFilters = {
+      types: ['request'],
+      bodyFields: { kind: ['fallback'] },
+    };
+    const formFallbackEnvelope = requestEnvelope('r2', {
+      rawBody: 'kind=fallback',
+    });
+
+    expect(matchesStreamFilters(jsonFilters, jsonEnvelope, () => undefined)).toBe(true);
+    expect(matchesStreamFilters(formFallbackFilters, formFallbackEnvelope, () => undefined)).toBe(
+      true
+    );
+  });
+
+  /*
+  Scenario: Not dropping envelopes whose channel is absent or empty
+  Given a channel filter and push envelopes with empty or non-matching channels
+  When matchesStreamFilters evaluates the envelopes
+  Then absent or empty channels pass while populated non-matching channels are rejected
+  */
+  it('should not drop envelopes with absent or empty channels', () => {
+    const filters: INormalizedStreamFilters = { types: ['push'], channels: ['/schema/*'] };
+    const absentChannel: IManageEnvelope = { type: 'push', push: {} };
+    const emptyChannel: IManageEnvelope = { type: 'push', push: { channel: '' } };
+    const otherChannel: IManageEnvelope = { type: 'push', push: { channel: '/other/a' } };
+
+    expect(matchesStreamFilters(filters, absentChannel, () => undefined)).toBe(true);
+    expect(matchesStreamFilters(filters, emptyChannel, () => undefined)).toBe(true);
+    expect(matchesStreamFilters(filters, otherChannel, () => undefined)).toBe(false);
+  });
+
+  /*
   Scenario: Extracting a request id
   Given a request envelope
   When extractEnvelopeRequestId is called
@@ -262,6 +387,30 @@ describe('stream filter matching', () => {
       query: 'page=1',
       body: '{"name":"a"}',
       rawBody: '{"name":"a"}',
+    });
+  });
+
+  /*
+  Scenario: Extracting request headers into request context
+  Given a request envelope carrying headers
+  When extractEnvelopeOwnRequestContext is called
+  Then the extracted context includes those headers
+  */
+  it('should extract request headers into context', () => {
+    const envelope = requestEnvelope('r1', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    });
+
+    expect(extractEnvelopeOwnRequestContext(envelope)).toEqual({
+      method: 'POST',
+      path: undefined,
+      resolvedPath: undefined,
+      protocol: undefined,
+      query: undefined,
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: undefined,
+      rawBody: undefined,
     });
   });
 });

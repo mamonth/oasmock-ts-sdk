@@ -1,4 +1,4 @@
-import { DEFAULT_ASYNC_PROTOCOL, VALID_DROP_KINDS } from '../constants';
+import { DEFAULT_ASYNC_PROTOCOL, VALID_DROP_KIND_SET, VALID_DROP_KINDS } from '../constants';
 import { OASMockValidationError } from '../errors';
 import type {
   IAsyncExampleRequest,
@@ -28,7 +28,7 @@ export interface INormalizedAsyncExampleRequest
  * Validates a drop kind against the values accepted by the server.
  */
 export function resolveDropKind(drop: TDropKind): TDropKind {
-  if (!VALID_DROP_KINDS.includes(drop as (typeof VALID_DROP_KINDS)[number])) {
+  if (!VALID_DROP_KIND_SET.has(drop)) {
     throw new OASMockValidationError(
       `Invalid drop kind: ${String(drop)}. Must be one of: ${VALID_DROP_KINDS.join(', ')}`
     );
@@ -36,8 +36,16 @@ export function resolveDropKind(drop: TDropKind): TDropKind {
   return drop;
 }
 
-function hasConditions(conditions: TAsyncConditions | undefined): conditions is TAsyncConditions {
-  return conditions !== undefined && Object.keys(conditions).length > 0;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function normalizeConditions(value: unknown): TAsyncConditions | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw new OASMockValidationError('Async example conditions must be an object');
+  }
+  return Object.keys(value).length > 0 ? value : undefined;
 }
 
 function resolveRequestIntervalMs(value: unknown): number {
@@ -100,6 +108,9 @@ function resolveDuration(
 export function normalizeAsyncExampleRequest(
   params: IAsyncExampleRequest
 ): INormalizedAsyncExampleRequest {
+  if (!isRecord(params)) {
+    throw new OASMockValidationError('Async example request must be an object');
+  }
   const {
     conditions: rawConditions,
     interval: rawInterval,
@@ -110,7 +121,7 @@ export function normalizeAsyncExampleRequest(
     ...rest
   } = params;
   const protocol = rawProtocol ?? DEFAULT_ASYNC_PROTOCOL;
-  const conditions = hasConditions(rawConditions) ? rawConditions : undefined;
+  const conditions = normalizeConditions(rawConditions);
   const interval = resolveDuration(resolveRequestIntervalMs, rawInterval);
 
   if (interval !== undefined && conditions !== undefined) {

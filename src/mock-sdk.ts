@@ -7,7 +7,13 @@ import type {
 } from './client/generated/types.gen';
 import type { HttpClient } from './client/http';
 import { createHttpClient } from './client/http';
-import { DEFAULT_ASYNC_PROTOCOL, VALID_PROTOCOLS } from './constants';
+import {
+  CONSUMER_PROTOCOL_SET,
+  DEFAULT_ASYNC_PROTOCOL,
+  HISTORY_DIRECTION_SET,
+  HISTORY_METHOD_SET,
+  VALID_PROTOCOL_SET,
+} from './constants';
 import {
   errorMessage,
   extractErrorReason,
@@ -68,23 +74,6 @@ const LEGACY_STREAM_TYPES = [
 ] as const satisfies readonly (keyof IStreamEnvelopeMap)[];
 type TLegacyStreamType = (typeof LEGACY_STREAM_TYPES)[number];
 const LEGACY_STREAM_TYPE_SET = new Set<string>(LEGACY_STREAM_TYPES);
-
-const HISTORY_METHODS = [
-  'GET',
-  'POST',
-  'PATCH',
-  'PUT',
-  'DELETE',
-  'HEAD',
-  'OPTIONS',
-  'async',
-] as const satisfies readonly THistoryMethod[];
-const HISTORY_METHOD_SET = new Set<string>(HISTORY_METHODS);
-const HISTORY_PROTOCOL_SET = new Set<string>(VALID_PROTOCOLS);
-const HISTORY_DIRECTIONS = ['in', 'out'] as const satisfies readonly THistoryDirection[];
-const HISTORY_DIRECTION_SET = new Set<string>(HISTORY_DIRECTIONS);
-const CONSUMER_PROTOCOLS = ['ws', 'signalr'] as const satisfies readonly TConsumerProtocol[];
-const CONSUMER_PROTOCOL_SET = new Set<string>(CONSUMER_PROTOCOLS);
 
 type TServerConsumer = NonNullable<ConsumersResponse['consumers']>[number];
 
@@ -158,8 +147,12 @@ function buildContext(baseUrl: string, options?: IMockSDKOptions): IMockSDKConte
   };
 }
 
+function isOptionsObject(options: IMockSDKOptions | undefined): options is IMockSDKOptions {
+  return typeof options === 'object' && options !== null && !Array.isArray(options);
+}
+
 function hasOwnOption(options: IMockSDKOptions | undefined, key: keyof IMockSDKOptions): boolean {
-  return options !== undefined && Object.hasOwn(options, key);
+  return isOptionsObject(options) && Object.hasOwn(options, key);
 }
 
 function buildScopeClient(
@@ -199,7 +192,7 @@ function buildScopeContext(parent: IMockSDKContext, options?: IMockSDKOptions): 
  * Narrows options to the internal context carrier when a scope supplies one.
  */
 function hasInternalContext(options: IMockSDKOptions | undefined): options is TContextOptions {
-  return options !== undefined && INTERNAL_CONTEXT in options;
+  return isOptionsObject(options) && INTERNAL_CONTEXT in options;
 }
 
 /**
@@ -249,7 +242,7 @@ function parseHistoryMethod(value: unknown, item: GeneratedRequestHistoryItem): 
 }
 
 function parseHistoryProtocol(value: unknown, item: GeneratedRequestHistoryItem): TProtocol {
-  if (typeof value !== 'string' || !HISTORY_PROTOCOL_SET.has(value)) {
+  if (typeof value !== 'string' || !VALID_PROTOCOL_SET.has(value)) {
     throw new OASMockApiError(
       `Invalid request history protocol: ${String(value)}`,
       undefined,
@@ -431,6 +424,51 @@ export class MockSDK {
   }
 
   /**
+   * Runs a scenario inside a fresh scope, always clearing scoped examples and
+   * closing scoped management streams afterwards. Returns the scenario result.
+   * When both the scenario and cleanup fail, rejects with an `AggregateError`
+   * containing both errors.
+   */
+  async runInScope<T>(scenario: (scope: MockSDK) => Promise<T> | T): Promise<T> {
+    const scope = this.createScope();
+    let result: T | undefined;
+    let scenarioError: unknown;
+    let hasScenarioError = false;
+
+    try {
+      result = await scenario(scope);
+    } catch (error) {
+      scenarioError = error;
+      hasScenarioError = true;
+    }
+
+    const cleanupErrors: unknown[] = [];
+    try {
+      await scope.clearExamples();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+    try {
+      scope.close();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+
+    if (hasScenarioError && cleanupErrors.length > 0) {
+      throw new AggregateError(
+        [scenarioError, ...cleanupErrors],
+        'runInScope failed: scenario and cleanup errors'
+      );
+    }
+    if (hasScenarioError) throw scenarioError;
+    if (cleanupErrors.length === 1) throw cleanupErrors[0];
+    if (cleanupErrors.length > 1) {
+      throw new AggregateError(cleanupErrors, 'runInScope cleanup failed');
+    }
+    return result as T;
+  }
+
+  /**
    * Builds a scope client of the given class over a context inherited from
    * this instance. External subclasses override `createScopeInstance()` and
    * call this helper to preserve their scope type while sharing transport and
@@ -570,7 +608,8 @@ export class MockSDK {
    * the ledger; failed IDs stay tracked for a later retry, as do IDs added while
    * cleanup is in flight. If any explicit deletion error occurs (neither 2xx nor
    * 404), the returned promise rejects with an AggregateError after the remaining
-   * attempts settle; every entry names the example it belongs to.
+   * attempts settle; every entry is an OASMockApiError naming the example it
+   * belongs to and carrying its `exampleId`.
    */
   async clearExamples(options: IClearExamplesOptions = {}): Promise<IExampleCleanupResult> {
     const plan = resolveCleanupPlan(options);

@@ -6,8 +6,17 @@ import {
 } from './envelope-metadata';
 import { type INormalizedStreamFilters, matchGlob } from './filter-normalize';
 
-function includesWildcard(values: string[] | undefined): boolean {
-  return values?.includes('*') ?? false;
+interface IQueryParamSpec {
+  readonly name: string;
+  readonly values: (filters: INormalizedStreamFilters) => string[] | undefined;
+}
+
+function includesWildcard(values: string[]): boolean {
+  return values.includes('*');
+}
+
+function nonEmpty(values: string[] | undefined): string[] | undefined {
+  return values && values.length > 0 ? values : undefined;
 }
 
 function couldMatchEvent(filters: INormalizedStreamFilters): boolean {
@@ -43,76 +52,72 @@ function onlyControlTypes(filters: INormalizedStreamFilters): boolean {
   return filters.types?.every((type) => type === 'subscribed') ?? false;
 }
 
+function projectEvents(filters: INormalizedStreamFilters): string[] | undefined {
+  const events = nonEmpty(filters.events ?? []);
+  if (!couldMatchEvent(filters) || !events || includesWildcard(events)) return undefined;
+  return events;
+}
+
+function projectTypes(filters: INormalizedStreamFilters): string[] | undefined {
+  const rawTypes = nonEmpty(filters.types ?? []);
+  if (!rawTypes) return undefined;
+  const types = rawTypes.filter((type) => type !== 'subscribed').map(expandQueryTypePattern);
+  if (types.length === 0 || includesWildcard(types)) return undefined;
+  // Response/example filters are matched against correlated request context,
+  // so keep request envelopes flowing even when no handler subscribes to them.
+  if (needsRequestContext(filters) && !coversRequestEnvelopes(types)) {
+    types.push(REQUEST_CAPTURE_TYPE);
+  }
+  return types;
+}
+
+function projectChannels(filters: INormalizedStreamFilters): string[] | undefined {
+  const channels = nonEmpty(filters.channels ?? []);
+  return channels && !includesWildcard(channels) ? channels : undefined;
+}
+
+const QUERY_PARAM_SPECS: readonly IQueryParamSpec[] = [
+  { name: 'events', values: projectEvents },
+  { name: 'types', values: projectTypes },
+  { name: 'channels', values: projectChannels },
+  { name: 'methods', values: (filters) => nonEmpty(filters.methods ?? []) },
+  { name: 'paths', values: (filters) => nonEmpty(filters.paths ?? []) },
+  { name: 'path_globs', values: (filters) => nonEmpty(filters.pathGlobs ?? []) },
+  { name: 'path_prefixes', values: (filters) => nonEmpty(filters.pathPrefixes ?? []) },
+  { name: 'protocols', values: (filters) => nonEmpty(filters.protocols ?? []) },
+  {
+    name: 'response_codes',
+    values: (filters) => filters.responseCodes?.map(String),
+  },
+];
+
+const FIELD_MAP_PARAM_SPECS: ReadonlyArray<{
+  prefix: string;
+  pick: (filters: INormalizedStreamFilters) => Record<string, string[]> | undefined;
+}> = [
+  { prefix: 'body', pick: (filters) => filters.bodyFields },
+  { prefix: 'query', pick: (filters) => filters.queryFields },
+];
+
 interface QueryEntry {
   name: string;
   values: string[];
 }
 
+function buildFieldMapEntries(filters: INormalizedStreamFilters): QueryEntry[] {
+  return FIELD_MAP_PARAM_SPECS.flatMap(({ prefix, pick }) =>
+    Object.entries(pick(filters) ?? {}).flatMap(([field, values]) =>
+      values.length > 0 ? [{ name: `${prefix}.${field}`, values }] : []
+    )
+  );
+}
+
 function buildQueryEntries(filters: INormalizedStreamFilters): QueryEntry[] {
-  const entries: QueryEntry[] = [];
-
-  const events = filters.events;
-  if (couldMatchEvent(filters) && events && events.length > 0 && !includesWildcard(events)) {
-    entries.push({ name: 'events', values: events });
-  }
-
-  const rawTypes = filters.types ?? [];
-  if (rawTypes.length > 0) {
-    const types = rawTypes.filter((type) => type !== 'subscribed').map(expandQueryTypePattern);
-    if (types.length > 0 && !includesWildcard(types)) {
-      // Response/example filters are matched against correlated request context,
-      // so keep request envelopes flowing even when no handler subscribes to them.
-      if (needsRequestContext(filters) && !coversRequestEnvelopes(types)) {
-        types.push(REQUEST_CAPTURE_TYPE);
-      }
-      entries.push({ name: 'types', values: types });
-    }
-  }
-
-  const channels = filters.channels;
-  if (channels && channels.length > 0 && !includesWildcard(channels)) {
-    entries.push({ name: 'channels', values: channels });
-  }
-
-  const listParams: Array<{
-    name: string;
-    pick: (f: INormalizedStreamFilters) => string[] | undefined;
-  }> = [
-    { name: 'methods', pick: (f) => f.methods },
-    { name: 'paths', pick: (f) => f.paths },
-    { name: 'path_globs', pick: (f) => f.pathGlobs },
-    { name: 'path_prefixes', pick: (f) => f.pathPrefixes },
-    { name: 'protocols', pick: (f) => f.protocols },
-  ];
-  for (const param of listParams) {
-    const values = param.pick(filters);
-    if (values && values.length > 0) {
-      entries.push({ name: param.name, values });
-    }
-  }
-
-  const responseCodes = filters.responseCodes;
-  if (responseCodes && responseCodes.length > 0) {
-    entries.push({
-      name: 'response_codes',
-      values: responseCodes.map(String),
-    });
-  }
-
-  for (const [prefix, pick] of [
-    ['body', (f: INormalizedStreamFilters) => f.bodyFields],
-    ['query', (f: INormalizedStreamFilters) => f.queryFields],
-  ] as const) {
-    const fields = pick(filters);
-    for (const field of Object.keys(fields ?? {})) {
-      const values = fields?.[field];
-      if (values && values.length > 0) {
-        entries.push({ name: `${prefix}.${field}`, values });
-      }
-    }
-  }
-
-  return entries;
+  const paramEntries = QUERY_PARAM_SPECS.flatMap(({ name, values }) => {
+    const resolved = values(filters);
+    return resolved && resolved.length > 0 ? [{ name, values: resolved }] : [];
+  });
+  return [...paramEntries, ...buildFieldMapEntries(filters)];
 }
 
 /**
@@ -126,10 +131,9 @@ export function buildStreamQuery(filters: INormalizedStreamFilters): string | un
   if (entries.length === 0) return undefined;
 
   return entries
-    .map(({ name, values }) => {
-      const encodedName = encodeURIComponent(name);
-      const encodedValues = values.map((value) => encodeURIComponent(value)).join(',');
-      return `${encodedName}=${encodedValues}`;
-    })
+    .map(
+      ({ name, values }) =>
+        `${encodeURIComponent(name)}=${values.map((value) => encodeURIComponent(value)).join(',')}`
+    )
     .join('&');
 }

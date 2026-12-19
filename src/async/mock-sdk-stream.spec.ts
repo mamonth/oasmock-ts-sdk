@@ -6,7 +6,8 @@ Then the socket connects lazily, dispatches to matching handlers, and closes whe
 */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { WebSocketLike } from '../types';
+import { OASMockValidationError } from '../errors';
+import type { IStreamFilters, WebSocketLike } from '../types';
 import { ManagementStream } from './mock-sdk-stream';
 
 class FakeSocket implements WebSocketLike {
@@ -445,6 +446,151 @@ describe('ManagementStream', () => {
 
     expect(readyHandler).toHaveBeenCalledTimes(1);
     expect(domainHandler).not.toHaveBeenCalled();
+  });
+
+  /*
+  Scenario: Dispatching subscribed control frames to wildcard type filters
+  Given subscriptions using '*' and ['*'] type wildcards
+  When the server sends the subscribed control frame
+  Then both wildcard handlers receive it
+  */
+  it('should dispatch subscribed control frames to wildcard type filters', () => {
+    const scalarWildcardHandler = vi.fn();
+    const arrayWildcardHandler = vi.fn();
+    stream.subscribe({ types: '*' }, scalarWildcardHandler);
+    stream.subscribe({ types: ['*'] }, arrayWildcardHandler);
+
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: 'subscribed', ts: 1 }),
+    });
+
+    expect(scalarWildcardHandler).toHaveBeenCalledTimes(1);
+    expect(arrayWildcardHandler).toHaveBeenCalledTimes(1);
+  });
+
+  /*
+  Scenario: Dispatching subscribed control frames when subscribed is combined with another type
+  Given a subscription whose type filter includes subscribed and request
+  When the subscribed control frame and a request envelope arrive
+  Then the handler receives both frames
+  */
+  it('should dispatch subscribed control frames when combined with domain types', () => {
+    const handler = vi.fn();
+    stream.subscribe({ types: ['subscribed', 'request'] }, handler);
+
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: 'subscribed', ts: 1 }),
+    });
+    sockets[0].emit('message', {
+      data: JSON.stringify({
+        type: 'request',
+        request: { action: 'accepted', requestId: 'r1', method: 'GET' },
+      }),
+    });
+
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  /*
+  Scenario: Not dispatching subscribed control frames when types are omitted
+  Given a subscription filter without a types field
+  When the server sends the subscribed control frame
+  Then the handler is not invoked
+  */
+  it('should not dispatch subscribed control frames when types are omitted', () => {
+    const handler = vi.fn();
+    stream.subscribe({ methods: 'GET' }, handler);
+
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: 'subscribed', ts: 1 }),
+    });
+
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  /*
+  Scenario: Replaying the stored subscribed frame to a late wildcard subscriber
+  Given a wildcard connection that has received its subscribed control frame
+  When another wildcard subscription is added later
+  Then the late handler receives the stored subscribed frame on the microtask
+  */
+  it('should replay the stored subscribed frame to a late wildcard subscriber', async () => {
+    stream.subscribe({ types: '*' }, () => {});
+    const subscribedEnvelope = { type: 'subscribed', ts: 1 };
+    sockets[0].emit('message', { data: JSON.stringify(subscribedEnvelope) });
+
+    const lateHandler = vi.fn();
+    stream.subscribe({ types: ['*'] }, lateHandler);
+
+    expect(lateHandler).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(lateHandler).toHaveBeenCalledTimes(1);
+    expect(lateHandler).toHaveBeenCalledWith(subscribedEnvelope);
+  });
+
+  /*
+  Scenario: Isolating a subscription matching exception during dispatch
+  Given two subscriptions sharing one connection and one filter whose matching throws
+  When an envelope arrives
+  Then the matching error is reported and the remaining subscription still receives the envelope
+  */
+  it('should isolate subscription matching errors and keep dispatching', () => {
+    const onError = vi.fn();
+    const errorStream = new ManagementStream(
+      'ws://localhost:19191/_mock/stream',
+      (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      onError
+    );
+    const firstHandler = vi.fn();
+    const secondHandler = vi.fn();
+    errorStream.subscribe({ types: 'push' }, firstHandler);
+    errorStream.subscribe({ types: 'push' }, secondHandler);
+
+    const connections = (
+      errorStream as unknown as {
+        connections: Map<string, { subscriptions: Array<{ filters: Record<string, unknown> }> }>;
+      }
+    ).connections;
+    const connection = [...connections.values()][0];
+    const firstFilters = connection?.subscriptions[0]?.filters;
+    if (!firstFilters) throw new Error('expected shared subscription filters');
+    Object.defineProperty(firstFilters, 'types', {
+      get() {
+        throw new Error('match boom');
+      },
+    });
+
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: 'push', push: { channel: 'c' } }),
+    });
+
+    expect(firstHandler).not.toHaveBeenCalled();
+    expect(secondHandler).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'match boom' }));
+  });
+
+  /*
+  Scenario: Rejecting invalid or malformed stream filters before connecting
+  Given a ManagementStream and invalid runtime filter inputs
+  When subscribe is called
+  Then OASMockValidationError is thrown and no socket is opened
+  */
+  it.each([
+    ['null', null],
+    ['non-object', 'push'],
+    ['non-string type entry', { types: [1] }],
+    ['invalid field-map value', { bodyFields: { kind: 1 } }],
+    ['non-integer response code', { responseCodes: [200.5] }],
+    ['unknown protocol', { protocols: ['ftp'] }],
+  ])('should reject %s filters before connecting', (_name, filters) => {
+    const subscribe = () => stream.subscribe(filters as unknown as IStreamFilters, vi.fn());
+
+    expect(subscribe).toThrow(OASMockValidationError);
+    expect(sockets).toHaveLength(0);
   });
 
   /*

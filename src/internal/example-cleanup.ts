@@ -1,4 +1,4 @@
-import { EXAMPLE_CLEANUP_DEFAULTS } from '../constants';
+import { EXAMPLE_CLEANUP_DEFAULTS, MAX_TIMER_MS } from '../constants';
 import { OASMockApiError, OASMockValidationError, toError } from '../errors';
 import type { IClearExamplesOptions, TDuration } from '../types';
 import { parseDurationToMs } from './duration';
@@ -43,7 +43,14 @@ export function deletionError(
   details?: unknown
 ): OASMockApiError {
   const message = `Failed to delete example: ${exampleId}${detail}`;
-  return new OASMockApiError(message, status, details, cause);
+  return new OASMockApiError(message, status, details, cause, exampleId);
+}
+
+/**
+ * Checks whether a runtime value is a non-null, non-array object.
+ */
+function isRecord(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -73,6 +80,10 @@ function resolveTimeout(value: TDuration | undefined): number {
     throw new OASMockValidationError('timeout must be a positive integer number of milliseconds');
   }
 
+  if (timeoutMs > MAX_TIMER_MS) {
+    throw new OASMockValidationError(`timeout must not exceed ${MAX_TIMER_MS} ms`);
+  }
+
   return timeoutMs;
 }
 
@@ -80,6 +91,9 @@ function resolveTimeout(value: TDuration | undefined): number {
  * Resolves and validates cleanup options once per cleanup run.
  */
 export function resolveCleanupPlan(options: IClearExamplesOptions = {}): ICleanupPlan {
+  if (!isRecord(options)) {
+    throw new OASMockValidationError('Cleanup options must be an object');
+  }
   return {
     concurrency: resolvePositiveInteger(
       options.concurrency,

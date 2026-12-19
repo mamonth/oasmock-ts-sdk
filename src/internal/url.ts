@@ -23,7 +23,13 @@ function assertNoDotSegments(namespace: string): void {
  * rejected because they would resolve outside the state route.
  */
 export function normalizeStateNamespace(namespace?: string): string {
-  const normalized = (namespace ?? '').replace(/\/+$/g, '');
+  if (namespace === undefined) return '';
+  if (typeof namespace !== 'string') {
+    throw new OASMockValidationError(
+      `Invalid state namespace: expected a string, got ${String(namespace)}`
+    );
+  }
+  const normalized = namespace.replace(/\/+$/g, '');
   assertNoDotSegments(normalized);
   return normalized;
 }

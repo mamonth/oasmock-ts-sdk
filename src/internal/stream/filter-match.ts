@@ -1,3 +1,4 @@
+import { STREAM_CONTROL_TYPE } from '../../constants';
 import type { IManageEnvelope } from '../../types';
 import {
   extractEnvelopeChannel,
@@ -10,9 +11,22 @@ import { type INormalizedStreamFilters, matchGlob } from './filter-normalize';
 import type { IStreamRequestContext } from './request-context-cache';
 
 type ContextLookup = (requestId: string | undefined) => IStreamRequestContext | undefined;
+type RequestFilterPredicate = (
+  filters: INormalizedStreamFilters,
+  context: IStreamRequestContext
+) => boolean;
+type EnvelopeFilterPredicate = (
+  filters: INormalizedStreamFilters,
+  envelope: IManageEnvelope
+) => boolean;
 
 function matchesAnyValue(patterns: string[], value: string, glob: boolean): boolean {
   return patterns.some((pattern) => (glob ? matchGlob(pattern, value) : pattern === value));
+}
+
+function matchesStringAny(filter: string[] | undefined, value: string | undefined): boolean {
+  if (!filter || filter.length === 0 || !value) return true;
+  return filter.includes(value);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -38,32 +52,55 @@ function parseFieldPath(field: string): string[] {
   return segments;
 }
 
-function readNestedField(body: Record<string, unknown>, segments: string[]): unknown {
+function readNestedField(
+  body: Record<string, unknown>,
+  segments: string[]
+): { found: boolean; value: unknown } {
   let current: unknown = body;
   for (const segment of segments) {
-    if (!current || typeof current !== 'object') return undefined;
-    current = (current as Record<string, unknown>)[segment];
+    if (!isRecord(current) || !Object.hasOwn(current, segment)) {
+      return { found: false, value: undefined };
+    }
+    current = current[segment];
   }
-  return current;
+  return { found: true, value: current };
 }
 
-function bodyFieldValue(body: unknown, rawBody: string | undefined, field: string): unknown {
-  const path = parseFieldPath(field);
-  if (isRecord(body)) {
-    const nested = readNestedField(body, path);
-    if (nested !== undefined) return nested;
+function readHeader(headers: Record<string, string | string[]> | undefined, name: string): string {
+  if (!headers) return '';
+  const wanted = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== wanted) continue;
+    return Array.isArray(value) ? (value[0] ?? '') : value;
   }
+  return '';
+}
 
-  const literalKey = path.join('.');
-  const candidate = typeof body === 'string' ? body : rawBody;
-  if (typeof candidate === 'string' && candidate.length > 0) {
-    const params = new URLSearchParams(candidate);
-    if (params.has(literalKey)) return params.get(literalKey) ?? undefined;
-  }
-  if (isRecord(body)) {
-    return body[literalKey];
-  }
+function isFormContentType(context: IStreamRequestContext): boolean {
+  const contentType = context.contentType ?? readHeader(context.headers, 'content-type');
+  return contentType.toLowerCase().includes('application/x-www-form-urlencoded');
+}
+
+function rawBodyText(context: IStreamRequestContext): string | undefined {
+  if (typeof context.rawBody === 'string' && context.rawBody.length > 0) return context.rawBody;
+  if (typeof context.body === 'string' && context.body.length > 0) return context.body;
   return undefined;
+}
+
+function parseJsonBody(context: IStreamRequestContext): unknown {
+  if (isRecord(context.body)) return context.body;
+  const raw = rawBodyText(context);
+  if (raw === undefined) return undefined;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+function formFieldMatches(raw: string | undefined, field: string, want: string): boolean {
+  if (!raw) return false;
+  return new URLSearchParams(raw).getAll(field).some((value) => value === want);
 }
 
 function comparable(value: unknown): string {
@@ -76,66 +113,174 @@ function comparable(value: unknown): string {
   }
 }
 
+function bodyFieldMatches(context: IStreamRequestContext, field: string, want: string): boolean {
+  const path = parseFieldPath(field);
+  const literalKey = path.join('.');
+  if (isFormContentType(context)) {
+    return formFieldMatches(rawBodyText(context), literalKey, want);
+  }
+
+  const json = parseJsonBody(context);
+  if (isRecord(json)) {
+    const nested = readNestedField(json, path);
+    if (nested.found) return comparable(nested.value) === want;
+  }
+  if (formFieldMatches(rawBodyText(context), literalKey, want)) return true;
+  if (isRecord(context.body) && Object.hasOwn(context.body, literalKey)) {
+    return comparable(context.body[literalKey]) === want;
+  }
+  return false;
+}
+
+function resolvePaths(context: IStreamRequestContext): { path: string; resolvedPath: string } {
+  const path = context.path ?? '';
+  return { path, resolvedPath: context.resolvedPath || path };
+}
+
+function matchesMethodsFilter(
+  filters: INormalizedStreamFilters,
+  context: IStreamRequestContext
+): boolean {
+  return matchesStringAny(filters.methods, context.method);
+}
+
+function matchesExactPathsFilter(
+  filters: INormalizedStreamFilters,
+  context: IStreamRequestContext
+): boolean {
+  const paths = filters.paths;
+  if (!paths) return true;
+  const { path, resolvedPath } = resolvePaths(context);
+  return paths.includes(path) || paths.includes(resolvedPath);
+}
+
+function matchesPathGlobsFilter(
+  filters: INormalizedStreamFilters,
+  context: IStreamRequestContext
+): boolean {
+  if (!filters.pathGlobs) return true;
+  const { resolvedPath } = resolvePaths(context);
+  return matchesAnyValue(filters.pathGlobs, resolvedPath, true);
+}
+
+function matchesPathPrefixesFilter(
+  filters: INormalizedStreamFilters,
+  context: IStreamRequestContext
+): boolean {
+  if (!filters.pathPrefixes) return true;
+  const { resolvedPath } = resolvePaths(context);
+  return filters.pathPrefixes.some((prefix) => resolvedPath.startsWith(prefix));
+}
+
+function matchesBodyFieldsFilter(
+  filters: INormalizedStreamFilters,
+  context: IStreamRequestContext
+): boolean {
+  if (!filters.bodyFields) return true;
+  return Object.entries(filters.bodyFields).every(([field, expected]) =>
+    expected.some((want) => bodyFieldMatches(context, field, want))
+  );
+}
+
+function matchesQueryFieldsFilter(
+  filters: INormalizedStreamFilters,
+  context: IStreamRequestContext
+): boolean {
+  if (!filters.queryFields) return true;
+  const query = new URLSearchParams(context.query ?? '');
+  return Object.entries(filters.queryFields).every(([field, expected]) => {
+    const values = query.getAll(field);
+    return values.some((value) => expected.includes(value));
+  });
+}
+
+const REQUEST_FILTER_SPECS: ReadonlyArray<{
+  fields: ReadonlyArray<keyof INormalizedStreamFilters>;
+  matches: RequestFilterPredicate;
+}> = [
+  { fields: ['methods'], matches: matchesMethodsFilter },
+  { fields: ['paths'], matches: matchesExactPathsFilter },
+  { fields: ['pathGlobs'], matches: matchesPathGlobsFilter },
+  { fields: ['pathPrefixes'], matches: matchesPathPrefixesFilter },
+  { fields: ['bodyFields'], matches: matchesBodyFieldsFilter },
+  { fields: ['queryFields'], matches: matchesQueryFieldsFilter },
+];
+
+function hasRequestFilters(filters: INormalizedStreamFilters): boolean {
+  return REQUEST_FILTER_SPECS.some((spec) =>
+    spec.fields.some((field) => filters[field] !== undefined)
+  );
+}
+
 function matchesRequestFilters(
   filters: INormalizedStreamFilters,
   context: IStreamRequestContext | undefined
 ): boolean {
-  const hasRequestFilters = Boolean(
-    filters.methods ||
-      filters.paths ||
-      filters.pathGlobs ||
-      filters.pathPrefixes ||
-      filters.bodyFields ||
-      filters.queryFields
+  if (!hasRequestFilters(filters) || !context) return true;
+  return REQUEST_FILTER_SPECS.every((spec) => spec.matches(filters, context));
+}
+
+function matchesTypeFilter(filters: INormalizedStreamFilters, envelope: IManageEnvelope): boolean {
+  if (!filters.types) return true;
+  const canonical = resolveCanonicalEnvelopeType(envelope);
+  return filters.types.some(
+    (pattern) =>
+      pattern === envelope.type ||
+      pattern === canonical ||
+      matchGlob(pattern, envelope.type) ||
+      matchGlob(pattern, canonical)
   );
-  if (!hasRequestFilters) return true;
-  if (!context) return true;
+}
 
-  if (filters.methods && !matchesAnyValue(filters.methods, context.method ?? '', false)) {
-    return false;
-  }
+function matchesEventsFilter(
+  filters: INormalizedStreamFilters,
+  envelope: IManageEnvelope
+): boolean {
+  if (!filters.events || envelope.type !== 'event') return true;
+  return matchesAnyValue(filters.events, envelope.event.name ?? '', true);
+}
 
-  const path = context.path ?? '';
-  const resolvedPath = context.resolvedPath ?? path;
+function matchesChannelsFilter(
+  filters: INormalizedStreamFilters,
+  envelope: IManageEnvelope
+): boolean {
+  if (!filters.channels) return true;
+  const channel = extractEnvelopeChannel(envelope);
+  return !channel || matchesAnyValue(filters.channels, channel, true);
+}
 
-  if (
-    filters.paths &&
-    !(
-      matchesAnyValue(filters.paths, path, false) ||
-      matchesAnyValue(filters.paths, resolvedPath, false)
-    )
-  ) {
-    return false;
-  }
-  if (filters.pathGlobs && !matchesAnyValue(filters.pathGlobs, resolvedPath, true)) {
-    return false;
-  }
-  if (
-    filters.pathPrefixes &&
-    !filters.pathPrefixes.some((prefix) => resolvedPath.startsWith(prefix))
-  ) {
-    return false;
-  }
+const ENVELOPE_FILTER_SPECS: readonly EnvelopeFilterPredicate[] = [
+  matchesTypeFilter,
+  matchesEventsFilter,
+  matchesChannelsFilter,
+];
 
-  if (filters.bodyFields) {
-    for (const [field, expected] of Object.entries(filters.bodyFields)) {
-      const actual = bodyFieldValue(context.body, context.rawBody, field);
-      if (actual === undefined) return false;
-      const actualString = comparable(actual);
-      if (!expected.some((value) => value === actualString)) return false;
-    }
-  }
+function matchesProtocolFilter(
+  filters: INormalizedStreamFilters,
+  protocol: string | undefined
+): boolean {
+  return matchesStringAny(filters.protocols, protocol);
+}
 
-  if (filters.queryFields) {
-    const query = new URLSearchParams(context.query ?? '');
-    for (const [field, expected] of Object.entries(filters.queryFields)) {
-      const values = query.getAll(field);
-      if (values.length === 0) return false;
-      if (!values.some((value) => expected.includes(value))) return false;
-    }
-  }
+function matchesResponseCodeFilter(
+  filters: INormalizedStreamFilters,
+  envelope: IManageEnvelope
+): boolean {
+  if (!filters.responseCodes || envelope.type !== 'response') return true;
+  const status = envelope.response.statusCode;
+  return status === undefined || filters.responseCodes.includes(status);
+}
 
-  return true;
+/**
+ * Returns whether a normalized filter set subscribes to the `subscribed`
+ * control frame. Omitted `types` never opts in; exact and glob type patterns
+ * that match `subscribed` do.
+ */
+export function matchesSubscribedFilter(filters: INormalizedStreamFilters): boolean {
+  if (!filters.types) return false;
+  return filters.types.some(
+    (pattern) => pattern === STREAM_CONTROL_TYPE || matchGlob(pattern, STREAM_CONTROL_TYPE)
+  );
 }
 
 /**
@@ -148,44 +293,12 @@ export function matchesStreamFilters(
   envelope: IManageEnvelope,
   lookup: ContextLookup
 ): boolean {
-  if (filters.types) {
-    const canonical = resolveCanonicalEnvelopeType(envelope);
-    const matched = filters.types.some(
-      (pattern) =>
-        pattern === envelope.type ||
-        pattern === canonical ||
-        matchGlob(pattern, envelope.type) ||
-        matchGlob(pattern, canonical)
-    );
-    if (!matched) return false;
-  }
-
-  if (filters.events && envelope.type === 'event') {
-    const name = envelope.event.name ?? '';
-    if (!matchesAnyValue(filters.events, name, true)) return false;
-  }
-
-  if (filters.channels) {
-    const channel = extractEnvelopeChannel(envelope);
-    if (channel !== undefined && !matchesAnyValue(filters.channels, channel, true)) {
-      return false;
-    }
-  }
+  if (!ENVELOPE_FILTER_SPECS.every((matches) => matches(filters, envelope))) return false;
 
   const context = resolveEnvelopeRequestContext(envelope, lookup);
   if (supportsEnvelopeRequestFilters(envelope) && !matchesRequestFilters(filters, context)) {
     return false;
   }
-
-  if (filters.protocols) {
-    const protocol = resolveEnvelopeProtocol(envelope, context);
-    if (protocol !== undefined && !filters.protocols.includes(protocol)) return false;
-  }
-
-  if (filters.responseCodes && envelope.type === 'response') {
-    const status = envelope.response.statusCode;
-    if (status !== undefined && !filters.responseCodes.includes(status)) return false;
-  }
-
-  return true;
+  if (!matchesProtocolFilter(filters, resolveEnvelopeProtocol(envelope, context))) return false;
+  return matchesResponseCodeFilter(filters, envelope);
 }

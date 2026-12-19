@@ -1,16 +1,25 @@
 /**
  * Error thrown when the OASMock control API responds with an error payload or
  * returns a malformed response that cannot be represented by the SDK types.
+ * Deletion-related errors also carry the failing `exampleId` when available.
  */
 export class OASMockApiError extends Error {
   readonly status?: number;
   readonly details?: unknown;
+  readonly exampleId?: string;
 
-  constructor(message: string, status?: number, details?: unknown, cause?: unknown) {
+  constructor(
+    message: string,
+    status?: number,
+    details?: unknown,
+    cause?: unknown,
+    exampleId?: string
+  ) {
     super(message, cause === undefined ? undefined : { cause });
     this.name = 'OASMockApiError';
     this.status = status;
     this.details = details;
+    this.exampleId = exampleId;
   }
 }
 

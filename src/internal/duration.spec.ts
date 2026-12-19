@@ -6,6 +6,7 @@ Then convert with correct units or throw for invalid input
 */
 
 import { describe, expect, it } from 'vitest';
+import { OASMockValidationError } from '../errors';
 import {
   parseDurationToMs,
   parseDurationToSeconds,
@@ -77,6 +78,23 @@ describe('parseDurationToMs', () => {
   it('should throw for negative numbers', () => {
     expect(() => parseDurationToMs(-1)).toThrow('Invalid duration: -1');
   });
+
+  /*
+  Scenario: Rejecting non-string non-number millisecond durations
+  Given null, undefined, boolean, object, array, or symbol values
+  When parseDurationToMs is called
+  Then throws OASMockValidationError instead of a raw TypeError
+  */
+  it.each([
+    ['null', null],
+    ['undefined', undefined],
+    ['boolean', true],
+    ['object', {}],
+    ['array', []],
+    ['symbol', Symbol('duration')],
+  ])('should reject %s duration values', (_name, value) => {
+    expect(() => parseDurationToMs(value as unknown as number)).toThrow(OASMockValidationError);
+  });
 });
 
 describe('parseDurationToSeconds', () => {
@@ -98,6 +116,25 @@ describe('parseDurationToSeconds', () => {
   */
   it('should treat numbers as seconds', () => {
     expect(parseDurationToSeconds(60)).toBe(60);
+  });
+
+  /*
+  Scenario: Rejecting non-string non-number second durations
+  Given null, undefined, boolean, object, array, or symbol values
+  When parseDurationToSeconds is called
+  Then throws OASMockValidationError instead of a raw TypeError
+  */
+  it.each([
+    ['null', null],
+    ['undefined', undefined],
+    ['boolean', false],
+    ['object', {}],
+    ['array', []],
+    ['symbol', Symbol('duration')],
+  ])('should reject %s duration values', (_name, value) => {
+    expect(() => parseDurationToSeconds(value as unknown as number)).toThrow(
+      OASMockValidationError
+    );
   });
 });
 

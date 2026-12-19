@@ -1,23 +1,11 @@
-import type { IManageEnvelope } from '../../types';
+import type { STREAM_SELECTOR_TYPES } from '../../constants';
+import type { IManageEnvelope, IStreamEnvelopeMap } from '../../types';
 import type { IStreamRequestContext } from './request-context-cache';
 
 export type TEnvelopeType = IManageEnvelope['type'];
 
 type EnvelopeByType<T extends TEnvelopeType> = Extract<IManageEnvelope, { type: T }>;
 type ContextLookup = (requestId: string | undefined) => IStreamRequestContext | undefined;
-
-export const STREAM_HOST_TYPES = [
-  'push',
-  'consumer',
-  'schedule',
-  'request',
-  'response',
-  'example',
-] as const;
-
-export const STREAM_CONTROL_TYPE = 'subscribed' as const;
-
-export const STREAM_SELECTOR_TYPES = [...STREAM_HOST_TYPES, STREAM_CONTROL_TYPE] as const;
 
 interface IEnvelopeMetadata<T extends TEnvelopeType> {
   readonly action?: (envelope: EnvelopeByType<T>) => string | undefined;
@@ -36,9 +24,15 @@ interface IEnvelopeMetadata<T extends TEnvelopeType> {
   readonly requestContextActions?: readonly string[];
 }
 
+type TSelectorEnvelopeKey = (typeof STREAM_SELECTOR_TYPES)[number];
+type TMetadataEnvelopeKey = Exclude<TEnvelopeType, 'event'>;
+type TAligned<A, B> = [A] extends [B] ? ([B] extends [A] ? unknown : never) : never;
+type EnvelopeMapAlignment = TAligned<keyof IStreamEnvelopeMap, TMetadataEnvelopeKey> &
+  TAligned<TSelectorEnvelopeKey, TMetadataEnvelopeKey>;
+
 type EnvelopeMetadataMap = {
   [K in TEnvelopeType]: IEnvelopeMetadata<K>;
-};
+} & EnvelopeMapAlignment;
 
 const ENVELOPE_METADATA: EnvelopeMetadataMap = {
   subscribed: {},
@@ -67,6 +61,7 @@ const ENVELOPE_METADATA: EnvelopeMetadataMap = {
       resolvedPath: envelope.request.resolvedPath,
       protocol: envelope.request.protocol,
       query: envelope.request.query,
+      ...(envelope.request.headers !== undefined ? { headers: envelope.request.headers } : {}),
       body: envelope.request.body,
       rawBody: envelope.request.rawBody,
     }),

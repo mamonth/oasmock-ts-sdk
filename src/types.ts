@@ -1,24 +1,32 @@
-import type { STREAM_HOST_TYPES } from './internal/stream/envelope-metadata';
+import type {
+  CONSUMER_PROTOCOLS,
+  HISTORY_DIRECTIONS,
+  HISTORY_METHODS,
+  HTTP_METHODS,
+  STREAM_HOST_TYPES,
+  VALID_DROP_KINDS,
+  VALID_PROTOCOLS,
+} from './constants';
 
 /**
  * HTTP method used to match a mocked request.
  */
-export type TMethod = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE' | 'HEAD' | 'OPTIONS';
+export type TMethod = (typeof HTTP_METHODS)[number];
 
 /**
  * Transport protocol used by the server (requests, consumer listings, stream filters).
  */
-export type TProtocol = 'http' | 'ws' | 'signalr';
+export type TProtocol = (typeof VALID_PROTOCOLS)[number];
 
 /**
  * Transport protocol used by a connected async consumer.
  */
-export type TConsumerProtocol = 'ws' | 'signalr';
+export type TConsumerProtocol = (typeof CONSUMER_PROTOCOLS)[number];
 
 /**
  * Drop behavior for a reply/response example: abort or cleanly close the transport.
  */
-export type TDropKind = 'reset' | 'close';
+export type TDropKind = (typeof VALID_DROP_KINDS)[number];
 
 /**
  * Describes a mock response the server should return for matching requests.
@@ -153,7 +161,7 @@ export interface IClearExamplesOptions {
 
   /**
    * Per-delete timeout in milliseconds or as a duration string (e.g. '30s').
-   * Default 30000 ms.
+   * Default 30000 ms; maximum 2147483647 ms (the setTimeout-safe limit).
    */
   timeout?: TDuration;
 }
@@ -164,12 +172,12 @@ export interface IClearExamplesOptions {
  * Intentionally wider than {@link TMethod} since v0.1.3; narrow or handle
  * `'async'` before using a history record as HTTP-only.
  */
-export type THistoryMethod = TMethod | 'async';
+export type THistoryMethod = (typeof HISTORY_METHODS)[number];
 
 /**
  * Direction of an async exchange recorded in request history.
  */
-export type THistoryDirection = 'in' | 'out';
+export type THistoryDirection = (typeof HISTORY_DIRECTIONS)[number];
 
 /**
  * A single request recorded by the mock server.
@@ -403,7 +411,7 @@ export type TDuration = number | string;
  * AsyncAPI transport protocol used when targeting a channel.
  * 'signalr' targets a channel served by a SignalR hub.
  */
-export type TAsyncProtocol = 'ws' | 'http' | 'signalr';
+export type TAsyncProtocol = (typeof VALID_PROTOCOLS)[number];
 
 /**
  * Conditions for an async example. Keys are full runtime-expression keys

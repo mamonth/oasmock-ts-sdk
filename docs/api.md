@@ -63,6 +63,17 @@ await scope.onRequest('/ping').respondWith({ body: { ok: true } })
 await scope.clearExamples() // only removes examples created through this scope
 ```
 
+##### `runInScope<T>(scenario: (scope: MockSDK) => Promise<T> | T): Promise<T>`
+
+Creates a fresh scope via `createScope()`, awaits `scenario(scope)`, and then always runs `scope.clearExamples()` and `scope.close()` (closing management streams even when `clearExamples()` fails). Returns the scenario result. If only the scenario throws, its error is rethrown; if only cleanup fails, the cleanup error is thrown; if both fail, the promise rejects with an `AggregateError` containing both errors. Prefer this helper for scoped scenarios; when managing a scope manually, call `clearExamples()` and `close()` in `finally`.
+
+```typescript
+const result = await sdk.runInScope(async (scope) => {
+  await scope.onRequest('/ping').respondWith({ body: { message: 'scoped' } })
+  return exerciseSystemUnderTest()
+})
+```
+
 ##### `close(): void` / `dispose(): void`
 
 Closes every management-stream WebSocket and clears reconnect timers for this client. Safe to call repeatedly; subscribing again after closing opens fresh connections. `dispose()` is an alias for `close()`.
@@ -86,12 +97,12 @@ examples; use `clearExamples()` (or `deleteExample()`) for that.
 
 ##### `clearExamples(options?: IClearExamplesOptions): Promise<IExampleCleanupResult>`
 
-Snapshots the client-based ledger and deletes every example in it via bounded batches of `DELETE /_mock/examples/{id}` (oasmock has no bulk-delete endpoint). Each request has a hard timeout: the timeout aborts the request and fails that attempt even if the transport ignores the abort signal. Successfully deleted IDs (including `404`, already absent) are removed from the ledger; failed IDs stay tracked so a later `clearExamples()` can retry them. IDs added while cleanup is in flight are not part of the snapshot and stay tracked. If any explicit deletion error occurs (neither 2xx nor 404), the returned promise rejects with an `AggregateError` after the remaining attempts settle; each error entry is an `OASMockApiError` naming the example it belongs to (with HTTP `status`/`details` when available).
+Snapshots the client-based ledger and deletes every example in it via bounded batches of `DELETE /_mock/examples/{id}` (oasmock has no bulk-delete endpoint). Each request has a hard timeout bounded to the `setTimeout`-safe maximum (`2147483647` ms): the timeout aborts the request and fails that attempt even if the transport ignores the abort signal. Successfully deleted IDs (including `404`, already absent) are removed from the ledger; failed IDs stay tracked so a later `clearExamples()` can retry them. IDs added while cleanup is in flight are not part of the snapshot and stay tracked. If any explicit deletion error occurs (neither 2xx nor 404), the returned promise rejects with an `AggregateError` after the remaining attempts settle; each error entry is an `OASMockApiError` whose message names the example and whose `exampleId` carries its ID (with HTTP `status`/`details` when available). Non-object options, invalid concurrency, non-positive/non-integer timeouts, and timeouts above `2147483647` ms reject locally with `OASMockValidationError`.
 
 ```typescript
 interface IClearExamplesOptions {
   concurrency?: number  // max in-flight DELETEs per batch, default 8
-  timeout?: TDuration   // per-delete timeout (ms or e.g. '30s'), default 30000
+  timeout?: TDuration   // per-delete timeout (ms or e.g. '30s'), default 30000, max 2147483647
 }
 
 interface IExampleCleanupResult {
@@ -192,7 +203,7 @@ const exampleId = await sdk.addAsyncExample({
 
 ##### `deleteExample(exampleId: string): Promise<void>`
 
-Removes a dynamically added example and its `once` marker, cancelling any recurring (interval) delivery registered under that ID. Success is decided by the HTTP status: `2xx` and `404` (already removed) are treated as success and the ID is untracked from `exampleIds`; any other status rejects with an `OASMockApiError` carrying the example ID, HTTP `status`, and raw `details` where available. This replaces the earlier body-based `success` check.
+Removes a dynamically added example and its `once` marker, cancelling any recurring (interval) delivery registered under that ID. Success is decided by the HTTP status: `2xx` and `404` (already removed) are treated as success and the ID is untracked from `exampleIds`; any other status rejects with an `OASMockApiError` carrying the example ID in `exampleId`, HTTP `status`, and raw `details` where available. This replaces the earlier body-based `success` check.
 
 ##### `fireEvent(name: string, options?: IFireEventOptions): Promise<void>`
 
@@ -277,13 +288,13 @@ sdk.on('user.created', (envelope) => { ... });
 
 `onEvent(event, handler, options?)` selects event envelopes by event name, merging `options.events` with `event` and forcing `types` to `['event']`. `onType(kind, handler, options?)` selects exactly one domain or control envelope type (`'push'`, `'consumer'`, `'schedule'`, `'request'`, `'response'`, `'example'`, `'subscribed'`) and forces `types` to `[kind]`. For both, `options` accepts the other `IStreamFilters` fields but omits `types`; any `types` supplied from JavaScript is ignored. `on(filters, handler)` subscribes with a full filter object and may include `types`.
 
-Supported `IStreamFilters` fields mirror the server connect-time filters: `events`, `channels`, `types`, `methods`, `paths`, `pathGlobs`, `pathPrefixes`, `protocols`, `responseCodes`, `bodyFields`, `queryFields`. Values within one filter are ORed and different filters are ANDed; a filter whose field is inapplicable to an envelope does not exclude it. `protocols` and integer `responseCodes` are validated before connecting. The first frame is always a `subscribed` control frame (no `seq`, no replay); domain envelopes (`event`, `push`, `consumer`, `schedule`, `request`, `response`, `example`) declare an optional `seq?: number` and carry a sparse global monotonic sequence when one is assigned. Readiness is per filter connection: `sdk.onType('subscribed', ...)` opens its own filter-set socket and does not guarantee that other filter sockets are ready; include `'subscribed'` in the same filter set's `types` to observe readiness for that connection. A `subscribed` subscriber added to an already-ready shared connection receives the stored control frame. Slow subscribers closed with code `1013` schedule a delayed reconnect and notify `onStreamError`; subscriber handler exceptions are isolated and reported to the same hook without interrupting delivery to other subscribers or reconnection.
+Supported `IStreamFilters` fields mirror the server connect-time filters: `events`, `channels`, `types`, `methods`, `paths`, `pathGlobs`, `pathPrefixes`, `protocols`, `responseCodes`, `bodyFields`, `queryFields`. Values within one filter are ORed and different filters are ANDed; a filter whose field is inapplicable to an envelope does not exclude it. Filter normalization mirrors the server query parser: plural string fields (`types`, `methods`, `paths`, `pathGlobs`, `pathPrefixes`, `protocols`) and `bodyFields`/`queryFields` values are trimmed with empty entries dropped; `channels` keep raw values with empty entries dropped; `events` keep raw values and map `''` to the `*` wildcard. During client-side matching, missing or empty method/protocol values pass those filters (as do absent/empty channels). `protocols` and integer `responseCodes` are validated before connecting. Glob patterns are compiled through a bounded LRU regex cache (512 entries), and correlated request contexts are retained in a bounded cache (1000 entries). The first frame is always a `subscribed` control frame (no `seq`, no replay); domain envelopes (`event`, `push`, `consumer`, `schedule`, `request`, `response`, `example`) declare an optional `seq?: number` and carry a sparse global monotonic sequence when one is assigned. Readiness is per filter connection: `sdk.onType('subscribed', ...)` opens its own filter-set socket and does not guarantee that other filter sockets are ready; include `'subscribed'` (or a glob matching it) in the same filter set's `types` to observe readiness for that connection. A `subscribed` subscriber added to an already-ready shared connection receives the stored control frame. Slow subscribers closed with code `1013` schedule a delayed reconnect and notify `onStreamError`; subscriber handler exceptions are isolated and reported to the same hook without interrupting delivery to other subscribers or reconnection.
 
 `SDKEvent.CONNECT`/`SDKEvent.RECEIVE` are the built‑in trigger names sent as `event` envelopes, but the server only emits them while a matching event-driven subscriber exists (e.g. an `onEvent(SDKEvent.CONNECT)` example). For connection lifecycle use `sdk.onType('consumer', ...)`, which always emits `connected`/`disconnected` envelopes.
 
 ##### `getRequestList(options?: IGetRequestHistoryOptions): Promise<IRequestHistoryItem[]>`
 
-Retrieves the request history, optionally filtered by the provided options. v0.1.3 returns newest-first by default (`order: 'asc'` for oldest-first) and includes `protocol`, `direction`, `resolvedPath`, `responseCode`, and `delay` metadata. History items carry an optional, sparse `seq` (`seq?: number`, drawn from the global live-event sequence), which is the cursor used by the exclusive, direction-aware `fromSeq` option. Fields the server schema marks optional are returned only when present — the SDK no longer fabricates `ts`/`url`/`method`/`headers` defaults. Malformed parameters or malformed server records reject with `OASMockApiError`. Management calls under `/_mock/*` are not recorded.
+Retrieves the request history, optionally filtered by the provided options. v0.1.3 returns newest-first by default (`order: 'asc'` for oldest-first) and includes `protocol`, `direction`, `resolvedPath`, `responseCode`, and `delay` metadata. History items carry an optional, sparse `seq` (`seq?: number`, drawn from the global live-event sequence), which is the cursor used by the exclusive, direction-aware `fromSeq` option. Fields the server schema marks optional are returned only when present — the SDK no longer fabricates `ts`/`url`/`method`/`headers` defaults. Malformed request-history options (non-object options, invalid relative time strings, or non-string `bodyFields`/`queryFields` entries) are locally validated and reject with `OASMockValidationError`; malformed server records and API errors reject with `OASMockApiError`. Management calls under `/_mock/*` are not recorded.
 
 AsyncAPI exchanges are returned with `method: 'async'`. This is an intentional v0.1.3
 widening of `IRequestHistoryItem.method` from `TMethod` to `THistoryMethod`; see
@@ -291,7 +302,7 @@ widening of `IRequestHistoryItem.method` from `TMethod` to `THistoryMethod`; see
 
 ##### `getLastRequest(options?: IGetRequestHistoryOptions): Promise<IRequestHistoryItem | undefined>`
 
-Retrieves the most recent matching request from the history (always requests `order: 'desc'`, `limit: 1`). Its result uses the same `THistoryMethod` union as `getRequestList()`.
+Retrieves the most recent matching request from the history (always requests `order: 'desc'`, `limit: 1`, ignoring caller-supplied `order`/`limit`/`offset`). Its result uses the same `THistoryMethod` union as `getRequestList()`.
 
 ##### History method migration
 
@@ -402,7 +413,7 @@ interface IConsumer {
 }
 ```
 
-`getList()`/`getConsumerList()` return a point‑in‑time snapshot; `disconnect()`/`push()` issue fresh server calls each time. Malformed consumer records (missing `connectionId`/`channel` or invalid `protocol`) reject with `OASMockApiError` instead of being coerced to empty values. The optional `path` field is present on SignalR consumers and carries the concrete hub upgrade path (including captured path‑parameter values such as a per‑account `accountId` segment), enabling a targeted push to select one logical account's connections on a shared hub channel.
+`getList()`/`getConsumerList()` return a point‑in‑time snapshot; `disconnect()`/`push()` issue fresh server calls each time. Malformed consumer records — missing or empty `connectionId`/`channel` or invalid `protocol` — reject with `OASMockApiError` instead of being coerced to empty values, even where the generated API schema marks fields optional. The optional `path` field is present on SignalR consumers and carries the concrete hub upgrade path (including captured path‑parameter values such as a per‑account `accountId` segment), enabling a targeted push to select one logical account's connections on a shared hub channel.
 
 ### Management stream envelopes
 
@@ -418,7 +429,7 @@ type IManageEnvelope =
   | IExampleEnvelope;   // { type: 'example',  seq?, example: { action: 'picked', exampleId, ... } }
 ```
 
-Stream filters (`IStreamFilters`): `events`, `channels`, `types`, `methods`, `paths`, `pathGlobs`, `pathPrefixes`, `protocols`, and `responseCodes` accept a single value or an array; `bodyFields` and `queryFields` map each field name to a single value or an array of values. The SDK history option type (`IGetRequestHistoryOptions.bodyFields`/`queryFields`) accepts a single string per field only, matching the OpenAPI history schema; array values are rejected locally with `OASMockValidationError`.
+Stream filters (`IStreamFilters`): `events`, `channels`, `types`, `methods`, `paths`, `pathGlobs`, `pathPrefixes`, `protocols`, and `responseCodes` accept a single value or an array; `bodyFields` and `queryFields` map each field name to a single value or an array of values. Filter normalization mirrors server parity (trim plural/field-map values and drop empties; map `events` `''` to `*`; drop empty channels; empty method/protocol values pass matching), and glob matching uses a bounded LRU regex cache. The SDK history option type (`IGetRequestHistoryOptions.bodyFields`/`queryFields`) accepts a single string per field only, matching the OpenAPI history schema; array values are rejected locally with `OASMockValidationError`.
 
 Shapes follow the [AsyncAPI control spec](https://github.com/mamonth/oasmock/blob/main/api/asyncapi.yaml).
 
@@ -530,8 +541,8 @@ The semantics of `once`, `validate`, `ttl`, `code`, and conditions mirror the se
 
 SDK methods reject with typed errors:
 
-- `OASMockApiError` — HTTP/API failures and malformed server responses. Server validation errors (`400`/`413`, etc.) carry the server message in `error.message`, the HTTP `status`, and the raw `details` payload. `deleteExample()` and `clearExamples()` failures are also `OASMockApiError` instances naming the example, with `status`/`details` when available; both continue to treat `404` as already-removed success.
-- `OASMockValidationError` — local input validation failures before any network request (invalid durations/ttl/delay, namespaces, conditions, async options, state operator shapes, history field filters, empty IDs/names).
-- `AggregateError` — `clearExamples()` partial failures; its `errors` entries are `OASMockApiError` instances naming failed example IDs. Successfully deleted IDs are already removed from the ledger; failed IDs remain tracked.
+- `OASMockApiError` — HTTP/API failures and malformed server responses. Server validation errors (`400`/`413`, etc.) carry the server message in `error.message`, the HTTP `status`, and the raw `details` payload. `deleteExample()` and `clearExamples()` failures are also `OASMockApiError` instances naming the example, with `exampleId` set to the failed example ID and `status`/`details` when available; both continue to treat `404` as already-removed success. Malformed server records (e.g. history/consumer records) also reject with `OASMockApiError`.
+- `OASMockValidationError` — local input validation failures before any network request (invalid durations/ttl/delay, non-string namespaces, malformed conditions/options/field maps, async options, state operator shapes, history field filters, timeouts above `2147483647` ms, empty IDs/names).
+- `AggregateError` — `clearExamples()` partial failures (and `runInScope()` when both the scenario and cleanup fail); `clearExamples()` entries are `OASMockApiError` instances with `exampleId` set to the failed example ID. Successfully deleted IDs are already removed from the ledger; failed IDs remain tracked.
 
 `OASMockApiError` and `OASMockValidationError` are exported from the package root.

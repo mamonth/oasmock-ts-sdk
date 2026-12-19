@@ -6,6 +6,7 @@ Then defaults, validation, batching, timeout, and failure reporting are honored
 */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { MAX_TIMER_MS } from '../constants';
 import { OASMockApiError, OASMockValidationError } from '../errors';
 import type { IClearExamplesOptions } from '../types';
 import { cleanupExamples, deletionError, resolveCleanupPlan } from './example-cleanup';
@@ -30,6 +31,12 @@ describe('resolveCleanupPlan', () => {
       }
       if (value === '1s') {
         return 1000;
+      }
+      if (value === `${MAX_TIMER_MS}ms`) {
+        return MAX_TIMER_MS;
+      }
+      if (value === `${MAX_TIMER_MS + 1}ms`) {
+        return MAX_TIMER_MS + 1;
       }
       return typeof value === 'number' ? value : Number(value);
     });
@@ -75,8 +82,24 @@ describe('resolveCleanupPlan', () => {
   });
 
   /*
+  Scenario: Accepting the maximum setTimeout-safe timeout
+  Given numeric and duration-string timeouts equal to MAX_TIMER_MS
+  When resolveCleanupPlan runs
+  Then the timeout is accepted unchanged
+  */
+  it.each([
+    MAX_TIMER_MS,
+    `${MAX_TIMER_MS}ms`,
+  ] as const)('should accept the maximum timeout %s', (timeout) => {
+    expect(resolveCleanupPlan({ timeout })).toEqual({
+      concurrency: 8,
+      timeoutMs: MAX_TIMER_MS,
+    });
+  });
+
+  /*
   Scenario: Rejecting invalid cleanup options
-  Given non-positive, fractional, or malformed values
+  Given non-positive, fractional, over-maximum, or malformed values
   When resolveCleanupPlan runs
   Then it throws a descriptive error
   */
@@ -86,9 +109,36 @@ describe('resolveCleanupPlan', () => {
     ['zero timeout', { timeout: 0 }, 'timeout must be a positive integer'],
     ['zero duration', { timeout: '0ms' }, 'timeout must be a positive integer'],
     ['malformed duration', { timeout: 'soon' }, 'Invalid duration: soon'],
+    [
+      'numeric timeout over max',
+      { timeout: MAX_TIMER_MS + 1 },
+      `timeout must not exceed ${MAX_TIMER_MS} ms`,
+    ],
+    [
+      'string timeout over max',
+      { timeout: `${MAX_TIMER_MS + 1}ms` },
+      `timeout must not exceed ${MAX_TIMER_MS} ms`,
+    ],
   ])('should reject %s', (_name, options, message) => {
     expect(() => resolveCleanupPlan(options)).toThrow(OASMockValidationError);
     expect(() => resolveCleanupPlan(options)).toThrow(message);
+  });
+
+  /*
+  Scenario: Rejecting non-object cleanup options
+  Given null, array, primitive string, and number options
+  When resolveCleanupPlan runs
+  Then it throws OASMockValidationError instead of a raw TypeError
+  */
+  it.each([
+    ['null', null],
+    ['array', []],
+    ['string', 'options'],
+    ['number', 1],
+  ])('should reject %s cleanup options', (_name, options) => {
+    expect(() => resolveCleanupPlan(options as unknown as IClearExamplesOptions)).toThrow(
+      OASMockValidationError
+    );
   });
 });
 
@@ -110,6 +160,7 @@ describe('deletionError', () => {
       status: 500,
       details,
       cause,
+      exampleId: 'ex-1',
     });
   });
 });
@@ -156,6 +207,7 @@ describe('cleanupExamples', () => {
     expect(outcome.deleted).toEqual([]);
     expect(outcome.failures[0]?.id).toBe('hung');
     expect(outcome.failures[0]?.error).toBeInstanceOf(OASMockApiError);
+    expect(outcome.failures[0]?.error).toMatchObject({ exampleId: 'hung' });
     expect(outcome.failures[0]?.error.message).toBe(
       'Failed to delete example: hung (timed out after 10ms)'
     );

@@ -731,6 +731,46 @@ describe('Mappers', () => {
     });
 
     /*
+    Scenario: Rejecting non-object history options
+    Given null, string, number, or array options
+    When mapHistoryOptionsToGetRequestsData is called
+    Then throws OASMockValidationError instead of a raw TypeError
+    */
+    it.each([
+      ['null', null],
+      ['string', 'options'],
+      ['number', 1],
+      ['array', []],
+    ])('should reject %s history options', (_name, options) => {
+      expect(() =>
+        mapHistoryOptionsToGetRequestsData(
+          options as unknown as Parameters<typeof mapHistoryOptionsToGetRequestsData>[0]
+        )
+      ).toThrow(OASMockValidationError);
+    });
+
+    /*
+    Scenario: Rejecting non-object history field filter maps
+    Given non-object bodyFields or queryFields values
+    When mapHistoryOptionsToGetRequestsData is called
+    Then throws OASMockValidationError instead of a raw TypeError
+    */
+    it.each([
+      ['null bodyFields', { bodyFields: null }],
+      ['array bodyFields', { bodyFields: [] }],
+      ['string bodyFields', { bodyFields: 'kind' }],
+      ['number queryFields', { queryFields: 1 }],
+      ['null queryFields', { queryFields: null }],
+      ['array queryFields', { queryFields: [] }],
+    ])('should reject %s', (_name, options) => {
+      expect(() =>
+        mapHistoryOptionsToGetRequestsData(
+          options as unknown as Parameters<typeof mapHistoryOptionsToGetRequestsData>[0]
+        )
+      ).toThrow(OASMockValidationError);
+    });
+
+    /*
     Scenario: Rejecting array values in history field filters
     Given bodyFields or queryFields containing an array value
     When mapHistoryOptionsToGetRequestsData is called

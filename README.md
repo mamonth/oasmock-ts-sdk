@@ -12,6 +12,12 @@ npm install oasmock-sdk
 
 - Requires OASMock server `oasmock >= 0.1.3`; older OASMock versions are unsupported.
 - This SDK release is v2.0.0 and includes breaking SDK API and behavior changes relative to the v0.1.x baseline, including the `THistoryMethod` widening, server-optional history item fields, stream type and behavior changes, stricter client-side validation (`OASMockValidationError` for local validation; state operators are validated locally), and HTTP error behavior (`OASMockApiError` for server validation/API errors; `deleteExample`/`clearExamples` continue to treat `404` as already removed).
+- Additional migration and compatibility notes from the v0.1.x baseline:
+  - `getLastRequest()` now always requests `order: 'desc'`, `limit: 1` and ignores caller-supplied `offset`, `order`, and `limit` (previously forwarded).
+  - Consumer records with a missing/empty `connectionId` or `channel`, or an invalid/missing `protocol`, now reject with `OASMockApiError` even where the generated schema marks some of those fields optional.
+  - Response header arrays in sync and async examples are normalized to a single comma-separated string (`', '` join) on the wire.
+  - Local validation is stricter and rejects malformed inputs with `OASMockValidationError` instead of raw `TypeError`s (e.g. non-object options/conditions/field maps, non-string durations/namespaces, timeouts above `2147483647` ms).
+  - `ManagementStream.onEnvelopeType()` is now generic over the envelope type and infers the handler's envelope shape; existing handlers annotated with a wider envelope union remain assignable.
 
 ## Basic Usage
 
@@ -46,7 +52,11 @@ const lastRequest = await mockSDK.getLastRequest({
 Each SDK instance keeps a client-based ledger of the examples it created.
 `createScope()` returns a client that shares the same HTTP transport but has its
 own ledger, providing client-based ledger isolation so concurrent tests can
-clean up only their own examples. Server-side mock state is still shared:
+clean up only their own examples. Server-side mock state is still shared.
+
+`runInScope()` is the recommended helper: it creates a scope, awaits your
+scenario, always runs `scope.clearExamples()` and closes scoped management
+streams (even when cleanup fails), and returns the scenario result:
 
 ```typescript
 import { MockSDK } from 'oasmock-sdk'
@@ -54,17 +64,29 @@ import { MockSDK } from 'oasmock-sdk'
 const root = new MockSDK('http://localhost:19191')
 
 async function runScenario() {
-  const scope = root.createScope()
-  try {
+  return root.runInScope(async (scope) => {
     await scope.onRequest('/ping').respondWith({ body: { message: 'scoped' } })
     // ... exercise the system under test
+    return 'scenario result'
+  })
+}
+```
+
+`runInScope()` rethrows a scenario error unchanged, throws a cleanup error when
+the scenario succeeded, and rejects with an `AggregateError` containing both
+errors when both fail. When managing a scope manually, call `clearExamples()`
+and `close()` in `finally`:
+
+```typescript
+const scope = root.createScope()
+try {
+  await scope.onRequest('/ping').respondWith({ body: { message: 'scoped' } })
+  // ... exercise the system under test
+} finally {
+  try {
+    await scope.clearExamples()
   } finally {
-    // Surface cleanup failures without masking a scenario error.
-    try {
-      await scope.clearExamples()
-    } catch (cleanupError) {
-      console.error('Failed to clear scoped examples', cleanupError)
-    }
+    scope.close()
   }
 }
 ```
@@ -73,10 +95,12 @@ async function runScenario() {
 `add`/`remove`/`reset`). `clearExamples()` snapshots that ledger, issues bounded,
 timed-out `DELETE` requests (8 in flight and 30s per request by default; override
 with `{ concurrency, timeout }`, where `timeout` accepts milliseconds or a
-duration string like `'10s'`), and removes successfully deleted IDs; already-absent
-examples (404) count as deleted, while failed IDs stay tracked for a later retry.
-Explicit deletion errors reject with an `AggregateError` after the remaining
-attempts settle, and each entry names the example it belongs to.
+duration string like `'10s'` up to `2147483647` ms), and removes successfully
+deleted IDs; already-absent examples (404) count as deleted, while failed IDs
+stay tracked for a later retry. Non-object options and invalid timeout values
+reject locally with `OASMockValidationError`. Explicit deletion errors reject
+with an `AggregateError` after the remaining attempts settle; each entry is an
+`OASMockApiError` naming the example and carrying its `exampleId`.
 
 ### Async (AsyncAPI) management
 
@@ -244,9 +268,14 @@ The stream sends a `subscribed` control frame first (no `seq`), has no replay, a
 domain envelopes carry an optional, sparse global `seq` when one is assigned
 (`IEventEnvelope`, `IPushEnvelope`, and the other domain envelopes declare `seq?: number`).
 Malformed inbound frames are ignored without throwing or interrupting delivery; configure
-`onStreamDebug` to observe ignored-frame diagnostic records. Readiness is per filter-set connection:
+`onStreamDebug` to observe ignored-frame diagnostic records. Filter normalization mirrors
+the server query parser: plural string filters and field-map values are trimmed with empty
+entries dropped, `channels` drop empty entries, and `events: ''` maps to the `*` wildcard;
+missing/empty method or protocol values pass those filters during matching. Glob patterns
+use a bounded LRU regex cache (512 entries) and correlated request contexts use a bounded
+cache (1000 entries). Readiness is per filter-set connection:
 `sdk.onType('subscribed', ...)` does not imply that other filter sockets are ready;
-include `'subscribed'` in the same filter set's `types` to await that connection.
+include `'subscribed'` (or a glob matching it) in the same filter set's `types` to await that connection.
 Server rejection of malformed examples (`400`/`413`) now surfaces the server
 error message through `OASMockApiError`. Call `mockSDK.close()` (or `dispose()`) to close
 all management-stream sockets opened by the instance.
@@ -277,8 +306,10 @@ for self-signed certificates.
   `fireEvent()` and `pushToChannel()` accept any non-negative whole-millisecond
   delivery delay (no 24h cap).
 - Local input validation rejects with `OASMockValidationError`; server/API
-  failures reject with `OASMockApiError` (including delete failures), and
-  `clearExamples()` reports per-example failures in an `AggregateError`.
+  failures reject with `OASMockApiError` (including delete failures, which carry
+  the failed example in `exampleId`), and `clearExamples()` reports per-example
+  failures in an `AggregateError` whose entries are `OASMockApiError` instances
+  with `exampleId`.
 - `IMockSDKOptions` accepts a custom `fetch` for HTTP transport and an
   `onStreamDebug` hook for ignored malformed stream frames. Async example
   builders validate delay/drop at terminal `push`/`respondWith` calls.

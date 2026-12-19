@@ -1,6 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { OASMockValidationError } from '../../errors';
-import { matchGlob, normalizeStreamFilters, validateStreamFilters } from './filter-normalize';
+import type { IStreamFilters } from '../../types';
+import type { INormalizedStreamFilters } from './filter-normalize';
+import {
+  clearGlobRegexCache,
+  GLOB_REGEX_CACHE_MAX_ENTRIES,
+  getGlobRegexCacheSize,
+  hasGlobRegexCacheEntry,
+  matchGlob,
+  normalizeStreamFilters,
+  validateStreamFilters,
+} from './filter-normalize';
 
 describe('stream filter normalization', () => {
   /*
@@ -79,6 +89,170 @@ describe('stream filter normalization', () => {
 
     expect(validate).toThrow(OASMockValidationError);
     expect(validate).toThrow('Invalid responseCode filter: 200.5');
+  });
+
+  /*
+  Scenario: Normalizing plural filters and field maps like the server parser
+  Given a filter object with padded plural values, blank entries, and raw events
+  When normalizeStreamFilters is called
+  Then plural and field-map values are trimmed, blanks are dropped, channels drop only blanks,
+  and events keep raw values with an empty event mapped to wildcard
+  */
+  it('should trim plural filters and field values while preserving event and channel raw values', () => {
+    const normalized = normalizeStreamFilters({
+      events: ['', ' user.created '],
+      channels: ['/a', '', ' /b '],
+      types: [' request.* ', '', '   '],
+      methods: ' POST ',
+      paths: [' /a ', ''],
+      pathGlobs: [' /a/* '],
+      pathPrefixes: [' /a ', ''],
+      protocols: [' http ', ''],
+      bodyFields: { kind: [' x ', '', 'y '] },
+      queryFields: { page: ' 1 ' },
+    } as unknown as IStreamFilters);
+
+    expect(normalized).toEqual({
+      events: ['*', ' user.created '],
+      channels: ['/a', ' /b '],
+      types: ['request.*'],
+      methods: ['POST'],
+      paths: ['/a'],
+      pathGlobs: ['/a/*'],
+      pathPrefixes: ['/a'],
+      protocols: ['http'],
+      bodyFields: { kind: ['x', 'y'] },
+      queryFields: { page: ['1'] },
+    });
+  });
+
+  /*
+  Scenario: Rejecting null and non-object stream filter inputs
+  Given null, undefined, primitive, and array filter inputs
+  When normalizeStreamFilters is called
+  Then each input throws OASMockValidationError
+  */
+  it.each([
+    ['null', null],
+    ['undefined', undefined],
+    ['string', 'request'],
+    ['array', []],
+  ])('should reject %s filter input', (_name, value) => {
+    const normalize = () => normalizeStreamFilters(value as unknown as IStreamFilters);
+
+    expect(normalize).toThrow(OASMockValidationError);
+  });
+
+  /*
+  Scenario: Rejecting structurally invalid filter fields during normalization
+  Given filter objects whose fields have non-string or non-object shapes
+  When normalizeStreamFilters is called
+  Then each input throws OASMockValidationError
+  */
+  it.each([
+    ['non-array types', { types: 123 }],
+    ['non-string type entry', { types: ['request', 1] }],
+    ['non-number response code entry', { responseCodes: [200, '500'] }],
+    ['array bodyFields', { bodyFields: [] }],
+    ['non-string queryFields value', { queryFields: { page: 1 } }],
+    ['object methods', { methods: {} }],
+    ['non-string channel entry', { channels: [1] }],
+  ])('should reject %s during normalization', (_name, filters) => {
+    const normalize = () => normalizeStreamFilters(filters as unknown as IStreamFilters);
+
+    expect(normalize).toThrow(OASMockValidationError);
+  });
+
+  /*
+  Scenario: Validating all normalized string-list filter fields at runtime
+  Given filter objects where a string-list field is not a string array
+  When validateStreamFilters is called
+  Then each invalid field throws OASMockValidationError
+  */
+  it.each([
+    ['events', { events: 'user.created' }],
+    ['channels', { channels: [1] }],
+    ['types', { types: 'request' }],
+    ['methods', { methods: [null] }],
+    ['paths', { paths: {} }],
+    ['pathGlobs', { pathGlobs: [true] }],
+    ['pathPrefixes', { pathPrefixes: '/users' }],
+    ['protocols', { protocols: [123] }],
+  ])('should reject invalid %s field shape', (_name, filters) => {
+    const validate = () => validateStreamFilters(filters as unknown as INormalizedStreamFilters);
+
+    expect(validate).toThrow(OASMockValidationError);
+  });
+
+  /*
+  Scenario: Validating response code and field-map filter shapes at runtime
+  Given filter objects with invalid response code or body/query field values
+  When validateStreamFilters is called
+  Then each invalid shape throws OASMockValidationError
+  */
+  it.each([
+    ['non-array responseCodes', { responseCodes: '200' }],
+    ['non-number responseCodes entry', { responseCodes: [200, '500'] }],
+    ['array bodyFields', { bodyFields: [] }],
+    ['non-string bodyFields value', { bodyFields: { kind: 1 } }],
+    ['array queryFields', { queryFields: [] }],
+    ['non-string queryFields entry', { queryFields: { page: [1] } }],
+  ])('should reject invalid %s shape', (_name, filters) => {
+    const validate = () => validateStreamFilters(filters as unknown as INormalizedStreamFilters);
+
+    expect(validate).toThrow(OASMockValidationError);
+  });
+
+  /*
+  Scenario: Accepting string scalar and string-array field-map values in validation
+  Given body and query field maps using scalar and array string values
+  When validateStreamFilters is called
+  Then validation passes
+  */
+  it('should accept string and string-array field-map values', () => {
+    const validate = () =>
+      validateStreamFilters({
+        bodyFields: { kind: 'checkout' },
+        queryFields: { page: ['1', '2'] },
+      } as unknown as INormalizedStreamFilters);
+
+    expect(validate).not.toThrow();
+  });
+
+  /*
+  Scenario: Bounding the glob regex cache at its configured limit
+  Given more distinct glob patterns than the cache limit
+  When matchGlob is called for each pattern
+  Then the cache size never exceeds the configured maximum
+  */
+  it('should bound the glob regex cache size', () => {
+    clearGlobRegexCache();
+    const total = GLOB_REGEX_CACHE_MAX_ENTRIES + 10;
+    for (let index = 0; index < total; index += 1) {
+      matchGlob(`pattern-${index}*`, `pattern-${index}x`);
+    }
+
+    expect(getGlobRegexCacheSize()).toBe(GLOB_REGEX_CACHE_MAX_ENTRIES);
+  });
+
+  /*
+  Scenario: Evicting the least recently used glob regex
+  Given a full glob regex cache with one pattern refreshed by a cache hit
+  When one more distinct pattern is matched
+  Then the refreshed pattern remains cached while the least recently used entry is evicted
+  */
+  it('should evict the least recently used glob regex after refresh', () => {
+    clearGlobRegexCache();
+    for (let index = 0; index < GLOB_REGEX_CACHE_MAX_ENTRIES; index += 1) {
+      matchGlob(`lru-${index}*`, `lru-${index}x`);
+    }
+    matchGlob(`lru-0*`, 'lru-0x');
+    matchGlob('lru-new*', 'lru-newx');
+
+    expect(getGlobRegexCacheSize()).toBe(GLOB_REGEX_CACHE_MAX_ENTRIES);
+    expect(hasGlobRegexCacheEntry('lru-0*')).toBe(true);
+    expect(hasGlobRegexCacheEntry('lru-1*')).toBe(false);
+    expect(hasGlobRegexCacheEntry('lru-new*')).toBe(true);
   });
 
   /*

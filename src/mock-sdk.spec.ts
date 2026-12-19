@@ -280,6 +280,19 @@ describe('MockSDK', () => {
         fetch: customFetch,
       });
     });
+
+    /*
+    Scenario: Constructing with null options
+    Given null passed as the options argument from JavaScript
+    When MockSDK is constructed
+    Then no raw TypeError is thrown and defaults are used
+    */
+    it('should safely ignore null options', () => {
+      expect(
+        () => new MockSDK('http://localhost:19191', null as unknown as IMockSDKOptions)
+      ).not.toThrow();
+      expect(createHttpClient).toHaveBeenCalledWith('http://localhost:19191');
+    });
   });
 
   describe('onRequest', () => {
@@ -936,6 +949,7 @@ describe('MockSDK', () => {
         status: 400,
         details: error,
         cause: error,
+        exampleId: 'example-1',
       });
       expect(store.remove).not.toHaveBeenCalled();
     });
@@ -1006,6 +1020,7 @@ describe('MockSDK', () => {
       expect(failure).toMatchObject({
         message: 'Failed to delete example: example-1: offline',
         cause: error,
+        exampleId: 'example-1',
       });
       expect(store.remove).not.toHaveBeenCalled();
     });
@@ -1621,6 +1636,18 @@ describe('MockSDK', () => {
 
       expect(createHttpClient).toHaveBeenCalledTimes(1);
     });
+
+    /*
+    Scenario: Creating a scope with null options
+    Given null passed as scope options from JavaScript
+    When createScope is called
+    Then no raw TypeError is thrown and the scope inherits defaults
+    */
+    it('should safely ignore null scope options', () => {
+      const sdk = new MockSDK('http://localhost:19191');
+
+      expect(() => sdk.createScope(null as unknown as IMockSDKOptions)).not.toThrow();
+    });
   });
 
   describe('clearExamples', () => {
@@ -1670,6 +1697,7 @@ describe('MockSDK', () => {
       expect(failure).toMatchObject({
         message: 'Failed to delete example: bad: network',
         cause: error,
+        exampleId: 'bad',
       });
       expect(store.remove).not.toHaveBeenCalled();
     });
@@ -1860,6 +1888,8 @@ describe('MockSDK', () => {
       ['zero timeout', { timeout: 0 }, 'timeout must be a positive integer'],
       ['zero duration', { timeout: '0ms' }, 'timeout must be a positive integer'],
       ['malformed duration', { timeout: 'soon' }, 'Invalid duration: soon'],
+      ['numeric timeout over max', { timeout: 2_147_483_648 }, 'timeout must not exceed'],
+      ['string timeout over max', { timeout: '2147483648ms' }, 'timeout must not exceed'],
     ])('should reject %s', async (_name, options, message) => {
       const sdk = new MockSDK('http://localhost:19191');
       const store = storeOf(sdk);
@@ -1870,6 +1900,163 @@ describe('MockSDK', () => {
       expect((error as Error).message).toContain(message);
       expect(mockHttpClient.deleteExample).not.toHaveBeenCalled();
       expect(store.remove).not.toHaveBeenCalled();
+    });
+
+    /*
+    Scenario: Accepting the maximum setTimeout-safe timeout
+    Given numeric and duration-string timeouts equal to MAX_TIMER_MS
+    When clearExamples runs
+    Then the delete succeeds with the maximum timeout accepted
+    */
+    it.each([
+      2_147_483_647,
+      '2147483647ms',
+    ] as const)('should accept timeout %s', async (timeout) => {
+      const sdk = new MockSDK('http://localhost:19191');
+      storeOf(sdk).snapshot.push('a');
+      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
+        status: 200,
+        error: undefined,
+      });
+
+      const result = await sdk.clearExamples({ timeout });
+
+      expect(result).toEqual({ deleted: ['a'] });
+    });
+
+    /*
+    Scenario: Rejecting non-object clearExamples options
+    Given null, array, string, or number options from JavaScript
+    When clearExamples runs
+    Then it rejects with OASMockValidationError instead of a raw TypeError
+    */
+    it.each([
+      ['null', null],
+      ['array', []],
+      ['string', 'options'],
+      ['number', 1],
+    ])('should reject %s options', async (_name, options) => {
+      const sdk = new MockSDK('http://localhost:19191');
+
+      const error = await sdk
+        .clearExamples(options as unknown as IClearExamplesOptions)
+        .catch((reason: unknown) => reason);
+
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      expect(mockHttpClient.deleteExample).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('runInScope', () => {
+    class CleanupErrorMockSDK extends MockSDK {
+      constructor(
+        baseUrl: string,
+        readonly cleanupError: unknown,
+        options?: IMockSDKOptions
+      ) {
+        super(baseUrl, options);
+      }
+
+      override createScope(options?: IMockSDKOptions): MockSDK {
+        const scope = super.createScope(options);
+        vi.spyOn(scope, 'clearExamples').mockRejectedValue(this.cleanupError);
+        return scope;
+      }
+    }
+
+    /*
+    Scenario: Running a successful scenario in a scope
+    Given a scenario that tracks an example and opens a management stream
+    When runInScope completes
+    Then it returns the result, clears scoped examples, and closes scoped streams
+    */
+    it('should run the scenario, clear examples, close streams, and return the result', async () => {
+      const { sockets, wsFactory } = createStreamSocketFactory();
+      const sdk = new MockSDK('http://localhost:19191', { wsFactory });
+      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
+        status: 200,
+        error: undefined,
+      });
+
+      const result = await sdk.runInScope(async (scope) => {
+        storeOf(scope).snapshot.push('scoped');
+        scope.onType('push', () => {});
+        return 42;
+      });
+
+      expect(result).toBe(42);
+      expect(mockHttpClient.deleteExample).toHaveBeenCalledWith('scoped', expect.any(AbortSignal));
+      expect(sockets).toHaveLength(1);
+      expect(sockets[0]?.closed).toBe(true);
+    });
+
+    /*
+    Scenario: Rethrowing a scenario error after cleanup
+    Given a scenario that throws after tracking an example
+    When runInScope runs
+    Then cleanup still deletes the example and the original scenario error is rethrown
+    */
+    it('should rethrow the scenario error after running cleanup', async () => {
+      const sdk = new MockSDK('http://localhost:19191');
+      const scenarioError = new Error('scenario failed');
+      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
+        status: 200,
+        error: undefined,
+      });
+
+      const outcome = await sdk
+        .runInScope((scope) => {
+          storeOf(scope).snapshot.push('tracked');
+          throw scenarioError;
+        })
+        .catch((reason: unknown) => reason);
+
+      expect(outcome).toBe(scenarioError);
+      expect(mockHttpClient.deleteExample).toHaveBeenCalledWith('tracked', expect.any(AbortSignal));
+    });
+
+    /*
+    Scenario: Throwing a cleanup error when the scenario succeeds
+    Given a scope whose clearExamples rejects and a scenario that opens a stream
+    When runInScope runs
+    Then the cleanup error is thrown and the scoped stream is still closed
+    */
+    it('should throw the cleanup error and still close streams', async () => {
+      const { sockets, wsFactory } = createStreamSocketFactory();
+      const cleanupError = new Error('cleanup failed');
+      const sdk = new CleanupErrorMockSDK('http://localhost:19191', cleanupError, { wsFactory });
+
+      const outcome = await sdk
+        .runInScope((scope) => {
+          scope.onType('push', () => {});
+          return 'ok';
+        })
+        .catch((reason: unknown) => reason);
+
+      expect(outcome).toBe(cleanupError);
+      expect(sockets).toHaveLength(1);
+      expect(sockets[0]?.closed).toBe(true);
+    });
+
+    /*
+    Scenario: Combining scenario and cleanup errors
+    Given a scenario that throws and a scope whose clearExamples rejects
+    When runInScope runs
+    Then it rejects with an AggregateError containing both errors
+    */
+    it('should throw an AggregateError containing scenario and cleanup errors', async () => {
+      const scenarioError = new Error('scenario failed');
+      const cleanupError = new Error('cleanup failed');
+      const sdk = new CleanupErrorMockSDK('http://localhost:19191', cleanupError);
+
+      const outcome = await sdk
+        .runInScope(() => {
+          throw scenarioError;
+        })
+        .catch((reason: unknown) => reason);
+
+      expect(outcome).toBeInstanceOf(AggregateError);
+      expect((outcome as AggregateError).errors).toEqual([scenarioError, cleanupError]);
     });
   });
   describe('fireEvent', () => {

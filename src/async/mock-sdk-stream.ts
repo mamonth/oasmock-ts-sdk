@@ -4,7 +4,7 @@ import {
   extractEnvelopeRequestId,
   STREAM_ENVELOPE_TYPES,
 } from '../internal/stream/envelope-metadata';
-import { matchesStreamFilters } from '../internal/stream/filter-match';
+import { matchesStreamFilters, matchesSubscribedFilter } from '../internal/stream/filter-match';
 import {
   type INormalizedStreamFilters,
   normalizeStreamFilters,
@@ -19,9 +19,9 @@ import type {
   IEventEnvelope,
   IManageEnvelope,
   IStreamDebugRecord,
+  IStreamEnvelopeMap,
   IStreamFilters,
   TStreamDebugLogger,
-  TStreamHostType,
   TWebSocketFactory,
   Unsubscribe,
   WebSocketLike,
@@ -152,7 +152,7 @@ class StreamConnection {
   private scheduleSubscribedReplay(subscription: IStreamSubscription): void {
     const envelope = this.latestSubscribed;
     if (!envelope) return;
-    if (!subscription.filters.types?.includes('subscribed')) return;
+    if (!matchesSubscribedFilter(subscription.filters)) return;
 
     const token = Symbol('subscribed-replay');
     subscription.pendingReplay = token;
@@ -329,23 +329,43 @@ class StreamConnection {
         this.latestSubscribed = envelope;
         for (const subscription of subscriptions) {
           if (!subscription.active) continue;
-          if (!subscription.filters.types?.includes('subscribed')) continue;
-          subscription.pendingReplay = undefined;
-          this.invokeHandler(subscription, envelope);
+          this.dispatchControl(subscription, envelope);
         }
         return;
       }
 
       for (const subscription of subscriptions) {
         if (!subscription.active) continue;
-        if (matchesStreamFilters(subscription.filters, envelope, lookup)) {
-          this.invokeHandler(subscription, envelope);
-        }
+        this.dispatchMatched(subscription, envelope, lookup);
       }
     } finally {
       if (envelope.type === 'response' && requestId !== undefined) {
         this.requestContexts.delete(requestId);
       }
+    }
+  }
+
+  private dispatchControl(subscription: IStreamSubscription, envelope: IManageEnvelope): void {
+    try {
+      if (!matchesSubscribedFilter(subscription.filters)) return;
+      subscription.pendingReplay = undefined;
+      this.invokeHandler(subscription, envelope);
+    } catch (error) {
+      this.notifyError(toError(error));
+    }
+  }
+
+  private dispatchMatched(
+    subscription: IStreamSubscription,
+    envelope: IManageEnvelope,
+    lookup: (requestId: string | undefined) => IStreamRequestContext | undefined
+  ): void {
+    try {
+      if (matchesStreamFilters(subscription.filters, envelope, lookup)) {
+        this.invokeHandler(subscription, envelope);
+      }
+    } catch (error) {
+      this.notifyError(toError(error));
     }
   }
 
@@ -442,9 +462,13 @@ export class ManagementStream {
   }
 
   /**
-   * Subscribes to push/consumer/schedule/request/response/example envelopes.
+   * Subscribes to push/consumer/schedule/request/response/example envelopes
+   * (and the subscribed control frame), inferring the envelope shape from type.
    */
-  onEnvelopeType(type: TStreamHostType, handler: Handler): Unsubscribe {
-    return this.subscribe({ types: [type] }, handler);
+  onEnvelopeType<K extends keyof IStreamEnvelopeMap>(
+    type: K,
+    handler: (envelope: IStreamEnvelopeMap[K]) => void
+  ): Unsubscribe {
+    return this.subscribe({ types: [type] }, handler as Handler);
   }
 }

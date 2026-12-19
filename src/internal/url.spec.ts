@@ -76,6 +76,25 @@ describe('normalizeStateNamespace', () => {
   });
 
   /*
+  Scenario: Rejecting non-string state namespaces
+  Given null, number, boolean, object, array, or symbol namespace values
+  When normalizeStateNamespace is called
+  Then throws OASMockValidationError instead of a raw TypeError
+  */
+  it.each([
+    ['null', null],
+    ['number', 123],
+    ['boolean', true],
+    ['object', {}],
+    ['array', []],
+    ['symbol', Symbol('namespace')],
+  ])('should reject %s namespace', (_name, namespace) => {
+    expect(() => normalizeStateNamespace(namespace as unknown as string)).toThrow(
+      OASMockValidationError
+    );
+  });
+
+  /*
   Scenario: Rejecting URL dot-segment namespaces
   Given a namespace that normalizes to "." or ".."
   When normalizeStateNamespace is called

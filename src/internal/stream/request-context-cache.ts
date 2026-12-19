@@ -4,6 +4,8 @@ export interface IStreamRequestContext {
   resolvedPath?: string;
   protocol?: string;
   query?: string;
+  headers?: Record<string, string | string[]>;
+  contentType?: string;
   body?: unknown;
   rawBody?: string;
 }

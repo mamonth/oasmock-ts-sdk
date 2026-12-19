@@ -118,7 +118,10 @@ export function mapAsyncExampleToRequest(params: IAsyncExampleRequest): NewExamp
 export function mapHistoryOptionsToGetRequestsData(
   options?: IGetRequestHistoryOptions
 ): GetRequestsData['query'] {
-  if (!options) return undefined;
+  if (options === undefined) return undefined;
+  if (!isRecord(options)) {
+    throw new OASMockValidationError('Request history options must be an object');
+  }
 
   const {
     since,
@@ -150,12 +153,22 @@ export function mapHistoryOptionsToGetRequestsData(
   ) as GetRequestsData['query'];
 }
 
+function isRecord(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function assignFieldFilters(
   query: Record<string, unknown>,
   prefix: 'body' | 'query',
   fields?: Record<string, string>
 ): void {
-  for (const [field, value] of Object.entries(fields ?? {})) {
+  if (fields === undefined) return;
+  if (!isRecord(fields)) {
+    throw new OASMockValidationError(
+      `Invalid ${prefix} field filters: expected an object of string values`
+    );
+  }
+  for (const [field, value] of Object.entries(fields)) {
     if (typeof value !== 'string') {
       throw new OASMockValidationError(
         `Invalid ${prefix} field filter "${field}": filters must be string values`

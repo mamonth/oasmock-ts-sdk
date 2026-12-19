@@ -35,6 +35,12 @@ export function parseDurationToMs(value: TDuration): number {
     return value;
   }
 
+  if (typeof value !== 'string') {
+    throw new OASMockValidationError(
+      `Invalid duration: ${String(value)}. Expected a number of milliseconds or a duration string like '500ms', '1s', '2m', '1h'`
+    );
+  }
+
   const match = value.match(DURATION_PATTERN);
   if (!match) {
     throw new OASMockValidationError(
@@ -124,6 +130,12 @@ export function parseDurationToSeconds(value: TDuration): number {
       );
     }
     return value;
+  }
+
+  if (typeof value !== 'string') {
+    throw new OASMockValidationError(
+      `Invalid duration: ${String(value)}. Expected a number of seconds or a duration string like '500ms', '1s', '2m', '1h'`
+    );
   }
 
   return parseDurationToMs(value) / 1000;

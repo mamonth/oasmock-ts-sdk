@@ -5,17 +5,23 @@ import {
   type IAsyncReplyExample,
   type IAsyncReplyResponse,
   type IConsumer,
+  type IConsumerEnvelope,
   type IEventEnvelope,
+  type IExampleEnvelope,
   type IGetRequestHistoryOptions,
+  type IManageEnvelope,
   type IMockSDKOptions,
   type IPushEnvelope,
   type IPushMessageOptions,
   type IRequestEnvelope,
   type IRequestHistoryItem,
+  type IResponseEnvelope,
+  type IScheduleEnvelope,
   type IStateApi,
   type IStreamDebugRecord,
   type IStreamEnvelopeMap,
   type IStreamFilters,
+  type ISubscribedEnvelope,
   ManagementStream,
   MockSDK,
   MockSDKAsyncChannel,
@@ -27,12 +33,17 @@ import {
   OASMockApiError,
   OASMockValidationError,
   SDKEvent,
+  type TAsyncProtocol,
+  type TConsumerProtocol,
+  type TDropKind,
+  type THistoryDirection,
   type THistoryMethod,
   type TMethod,
   type TProtocol,
   type TStateMap,
   type TStateSnapshot,
   type TStateValues,
+  type TStreamHostType,
   type Unsubscribe,
 } from 'oasmock-sdk';
 
@@ -66,7 +77,48 @@ export type AsyncReplyResponseExcludesDelayAndDrop = Assert<
   Equal<Extract<keyof IAsyncReplyResponse, 'delay' | 'drop'>, never>
 >;
 
+export type PublicUnionTypesPreserved = Assert<
+  Equal<
+    [TMethod, TProtocol, TConsumerProtocol, TAsyncProtocol, TDropKind, THistoryDirection],
+    [
+      'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE' | 'HEAD' | 'OPTIONS',
+      'http' | 'ws' | 'signalr',
+      'ws' | 'signalr',
+      'ws' | 'http' | 'signalr',
+      'reset' | 'close',
+      'in' | 'out',
+    ]
+  >
+>;
+
 export type HistoryMethodIncludesAsync = Assert<Equal<THistoryMethod, TMethod | 'async'>>;
+
+export type StreamHostTypePreserved = Assert<
+  Equal<TStreamHostType, 'push' | 'consumer' | 'schedule' | 'request' | 'response' | 'example'>
+>;
+
+export type StreamEnvelopeMapValuesPreserved = Assert<
+  Equal<
+    [
+      IStreamEnvelopeMap['push'],
+      IStreamEnvelopeMap['consumer'],
+      IStreamEnvelopeMap['schedule'],
+      IStreamEnvelopeMap['request'],
+      IStreamEnvelopeMap['response'],
+      IStreamEnvelopeMap['example'],
+      IStreamEnvelopeMap['subscribed'],
+    ],
+    [
+      IPushEnvelope,
+      IConsumerEnvelope,
+      IScheduleEnvelope,
+      IRequestEnvelope,
+      IResponseEnvelope,
+      IExampleEnvelope,
+      ISubscribedEnvelope,
+    ]
+  >
+>;
 
 export type HistoryItemMethodUsesHistoryMethod = Assert<
   Equal<IRequestHistoryItem['method'], THistoryMethod | undefined>
@@ -112,6 +164,14 @@ export type GetLastRequestAcceptsHistoryOptions = Assert<
 
 export type GetLastRequestReturnsOptionalHistoryItem = Assert<
   Equal<ReturnType<MockSDK['getLastRequest']>, Promise<IRequestHistoryItem | undefined>>
+>;
+
+export type ApiErrorExposesExampleId = Assert<
+  Equal<OASMockApiError['exampleId'], string | undefined>
+>;
+
+export type ApiErrorConstructorAcceptsExampleId = Assert<
+  Equal<ConstructorParameters<typeof OASMockApiError>[4], string | undefined>
 >;
 
 export type GetRequestListAcceptsHistoryOptions = Assert<
@@ -227,6 +287,25 @@ export function onTypeRequestInfersRequestEnvelope(): void {
   });
 }
 
+export function onTypeAcceptsLegacyWideUnionHandler(): void {
+  const legacyHandler: (envelope: IManageEnvelope) => void = () => {};
+  sdk.onType('request', legacyHandler);
+}
+
+export function managementStreamOnEnvelopeTypeInfersEnvelope(): void {
+  const stream = null as unknown as ManagementStream;
+  stream.onEnvelopeType('request', (envelope) => {
+    void (true as Assert<Equal<typeof envelope, IRequestEnvelope>>);
+    const requestId: string | undefined = envelope.request.requestId;
+    void requestId;
+  });
+  stream.onEnvelopeType('subscribed', (envelope) => {
+    void (true as Assert<Equal<typeof envelope, ISubscribedEnvelope>>);
+  });
+  const legacyHandler: (envelope: IManageEnvelope) => void = () => {};
+  stream.onEnvelopeType('request', legacyHandler);
+}
+
 export function onEventInfersEventEnvelope(): void {
   sdk.onEvent('request', (envelope) => {
     void (true as Assert<Equal<typeof envelope, IEventEnvelope>>);
@@ -330,6 +409,20 @@ export function getLastRequestAcceptsHistoryOptions(): Promise<IRequestHistoryIt
     fromSeq: 10,
     offset: 2,
     limit: 1,
+  });
+}
+
+export async function runInScopeInfersResult(): Promise<number> {
+  return sdk.runInScope(async (scope) => {
+    void (true as Assert<Equal<typeof scope, MockSDK>>);
+    return 42;
+  });
+}
+
+export async function runInScopeAcceptsSyncScenario(): Promise<string> {
+  return sdk.runInScope((scope) => {
+    void (true as Assert<Equal<typeof scope, MockSDK>>);
+    return 'ok';
   });
 }
 

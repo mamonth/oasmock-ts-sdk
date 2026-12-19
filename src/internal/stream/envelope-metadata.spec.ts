@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { STREAM_HOST_TYPES, STREAM_SELECTOR_TYPES } from '../../constants';
 import type { IManageEnvelope } from '../../types';
 import {
   expandQueryTypePattern,
@@ -13,8 +14,6 @@ import {
   resolveEnvelopeProtocol,
   resolveEnvelopeRequestContext,
   STREAM_ENVELOPE_TYPES,
-  STREAM_HOST_TYPES,
-  STREAM_SELECTOR_TYPES,
   supportsEnvelopeRequestFilters,
 } from './envelope-metadata';
 
