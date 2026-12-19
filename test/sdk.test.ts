@@ -10,7 +10,8 @@ Related spec scenarios: RS.SDK.1, RS.SDK.2, RS.SDK.3
 
 import { MockSDK } from 'oasmock-sdk';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { DEFAULT_TIMEOUTS } from '../src/constants.js';
+import { waitFor } from './_shared/async.js';
+import { DEFAULT_TIMEOUTS } from './_shared/constants';
 import { startOASMockServer } from './_shared/fixtures.js';
 
 describe('SDK Integration', () => {
@@ -202,7 +203,7 @@ describe('SDK Integration', () => {
       message: 'state matched',
     });
 
-    await sdk.state.clear('');
+    await sdk.state.clearNamespace('');
     expect(await sdk.state.get()).toEqual({});
     expect(await fetch(`${server.baseUrl}/stateful`).then((r) => r.json())).toEqual({
       error: 'No example available',
@@ -227,7 +228,7 @@ describe('SDK Integration', () => {
       'api/v2': { orders: { count: 2 } },
     });
 
-    await sdk.state.clear('/v1');
+    await sdk.state.clearNamespace('/v1');
     expect(await sdk.state.get('/v1')).toEqual({});
     expect(await sdk.state.get('api/v2')).toEqual({ orders: { count: 2 } });
 
@@ -254,7 +255,7 @@ describe('SDK Integration', () => {
       message: 'state matched',
     });
 
-    await sdk.state.clear('/v1');
+    await sdk.state.clearNamespace('/v1');
     expect(await sdk.state.get('/v1')).toEqual({});
     expect(await fetch(`${server.baseUrl}/v1/stateful`).then((r) => r.json())).toEqual({
       error: 'No example available',
@@ -410,5 +411,174 @@ describe('SDK Integration', () => {
 
     offLifecycle();
     offExample();
+  });
+
+  /*
+  Scenario: Filtering request envelopes by correlated request fields
+  Given a stream subscribed to POST /echo requests with a body and query field
+  When a non-matching POST and then a matching POST are sent
+  Then only the matching request envelope is delivered
+  */
+  it('should filter request envelopes by method, path, body, and query', async () => {
+    const requests: Array<{
+      method?: string;
+      resolvedPath?: string;
+      query?: string;
+      body?: unknown;
+    }> = [];
+    let resolveReady: (() => void) | undefined;
+    const ready = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
+    const off = sdk.on(
+      {
+        types: ['request', 'subscribed'],
+        methods: ['POST'],
+        pathGlobs: ['/echo'],
+        bodyFields: { kind: 'checkout' },
+        queryFields: { page: '2' },
+      },
+      (envelope) => {
+        if (envelope.type === 'subscribed') {
+          resolveReady?.();
+        } else if (envelope.type === 'request') {
+          requests.push(envelope.request);
+        }
+      }
+    );
+    await ready;
+
+    await fetch(`${server.baseUrl}/echo?page=2`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'other' }),
+    });
+    await fetch(`${server.baseUrl}/echo?page=2`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'checkout' }),
+    });
+
+    const request = await waitFor(() => requests[0]);
+    expect(request.method).toBe('POST');
+    expect(request.resolvedPath).toBe('/echo');
+    expect(request.query).toBe('page=2');
+    expect(request.body).toEqual({ kind: 'checkout' });
+    expect(requests).toHaveLength(1);
+    off();
+  });
+
+  /*
+  Scenario: Filtering response envelopes by correlated method, path prefix, and status code
+  Given a stream subscribed to GET /ping responses with status 201
+  When responses with 200 and 201 statuses are sent for /ping
+  Then only the 201 response envelope is delivered
+  */
+  it('should filter response envelopes by method, path prefix, and response code', async () => {
+    await sdk
+      .onRequest('/ping')
+      .withSearchParams({ variant: 'ok' })
+      .respondWith({
+        code: 200,
+        body: { variant: 'ok' },
+      });
+    await sdk
+      .onRequest('/ping')
+      .withSearchParams({ variant: 'created' })
+      .respondWith({
+        code: 201,
+        body: { variant: 'created' },
+      });
+
+    const responses: Array<{ statusCode?: number; requestId?: string }> = [];
+    let resolveReady: (() => void) | undefined;
+    const ready = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
+    const off = sdk.on(
+      {
+        types: ['response', 'subscribed'],
+        methods: ['GET'],
+        pathPrefixes: ['/ping'],
+        responseCodes: [201],
+      },
+      (envelope) => {
+        if (envelope.type === 'subscribed') {
+          resolveReady?.();
+        } else if (envelope.type === 'response') {
+          responses.push(envelope.response);
+        }
+      }
+    );
+    await ready;
+
+    expect((await fetch(`${server.baseUrl}/ping?variant=ok`)).status).toBe(200);
+    expect((await fetch(`${server.baseUrl}/ping?variant=created`)).status).toBe(201);
+
+    const response = await waitFor(() => responses.find((item) => item.statusCode === 201));
+    expect(response.statusCode).toBe(201);
+    expect(typeof response.requestId).toBe('string');
+    expect(responses).toHaveLength(1);
+    off();
+  });
+
+  /*
+  Scenario: Retrieving the newest request while ignoring offset
+  Given multiple recorded requests for the same endpoint
+  When getLastRequest is called with an offset and ascending order
+  Then offset and order are ignored and the newest request is returned
+  */
+  it('should return the newest request from getLastRequest regardless of offset', async () => {
+    await sdk.onRequest('/ping').respondWith({ code: 200 });
+
+    await fetch(`${server.baseUrl}/ping?marker=first`);
+    await fetch(`${server.baseUrl}/ping?marker=second`);
+
+    const last = await sdk.getLastRequest({
+      pathPrefix: '/ping',
+      offset: 10,
+      order: 'asc',
+      limit: 10,
+    });
+
+    expect(last).toBeDefined();
+    expect(last?.url).toContain('marker=second');
+    expect(last?.method).toBe('GET');
+  });
+
+  /*
+  Scenario: Paging request history with fromSeq
+  Given several recorded requests for an endpoint
+  When getRequestList requests an ascending page and then continues after its last seq
+  Then only records with newer sequence numbers are returned
+  */
+  it('should page request history with fromSeq', async () => {
+    await sdk.onRequest('/ping').respondWith({ code: 200 });
+
+    await fetch(`${server.baseUrl}/ping?page=1`);
+    await fetch(`${server.baseUrl}/ping?page=2`);
+    await fetch(`${server.baseUrl}/ping?page=3`);
+
+    const firstPage = await sdk.getRequestList({
+      pathPrefix: '/ping',
+      order: 'asc',
+      limit: 2,
+    });
+    expect(firstPage).toHaveLength(2);
+    const cursor = firstPage[1]?.seq;
+    if (cursor === undefined) throw new Error('Expected a seq cursor');
+
+    const nextPage = await sdk.getRequestList({
+      pathPrefix: '/ping',
+      order: 'asc',
+      fromSeq: cursor,
+      limit: 10,
+    });
+
+    expect(nextPage.length).toBeGreaterThanOrEqual(1);
+    for (const item of nextPage) {
+      expect(item.seq).toBeGreaterThan(cursor);
+      expect(item.url).toContain('page=3');
+    }
   });
 });

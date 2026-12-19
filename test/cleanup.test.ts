@@ -11,8 +11,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MockSDK } from 'oasmock-sdk';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { DEFAULT_TIMEOUTS } from '../src/constants';
-import { connectAsyncConsumer, sleep } from './_shared/async';
+import { connectAsyncConsumer, expectNoViolation } from './_shared/async';
+import { DEFAULT_TIMEOUTS } from './_shared/constants';
 import { startOASMockServer } from './_shared/fixtures';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
@@ -183,7 +183,11 @@ describe('Scope cleanup of async examples', () => {
 
       expect(result).toEqual({ deleted: [id] });
       expect(scope.exampleIds.size).toBe(0);
-      await sleep(400);
+      await expectNoViolation(
+        () => consumer.messages().length > before + 1,
+        'Interval delivery continued after clearExamples',
+        400
+      );
       expect(consumer.messages().length).toBeLessThanOrEqual(before + 1);
     } finally {
       await scope.clearExamples();

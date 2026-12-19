@@ -15,8 +15,24 @@ channels:
     bindings:
       ws:
         method: GET
+  notifications:
+    address: user/notifications
+    messages:
+      update:
+        payload:
+          type: object
+          properties:
+            kind:
+              type: string
+    bindings:
+      ws:
+        method: GET
 operations:
   receiveUpdates:
     action: receive
     channel:
       $ref: '#/channels/updates'
+  receiveNotifications:
+    action: receive
+    channel:
+      $ref: '#/channels/notifications'

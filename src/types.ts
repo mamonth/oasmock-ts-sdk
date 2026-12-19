@@ -35,9 +35,10 @@ export interface IResponseData {
   validate?: boolean;
 
   /**
-   * Time-to-live in seconds; 0 or omitted means no expiration.
+   * Time-to-live: number of seconds (server-native) or a duration string.
+   * 0 or omitted means no expiration.
    */
-  ttl?: number;
+  ttl?: TDuration;
 
   /**
    * HTTP status code of the mocked response (default 200).
@@ -159,6 +160,9 @@ export interface IClearExamplesOptions {
 
 /**
  * Method shown in request history: an HTTP verb or `async` for AsyncAPI exchanges.
+ *
+ * Intentionally wider than {@link TMethod} since v0.1.3; narrow or handle
+ * `'async'` before using a history record as HTTP-only.
  */
 export type THistoryMethod = TMethod | 'async';
 
@@ -179,17 +183,17 @@ export interface IRequestHistoryItem {
   /**
    * Timestamp of the request, milliseconds since epoch.
    */
-  ts: number;
+  ts?: number;
 
   /**
    * Full request URL.
    */
-  url: string;
+  url?: string;
 
   /**
    * HTTP method used for the request, or `async` for AsyncAPI exchanges.
    */
-  method: THistoryMethod;
+  method?: THistoryMethod;
 
   /**
    * Transport protocol (http, ws, or signalr).
@@ -224,7 +228,7 @@ export interface IRequestHistoryItem {
   /**
    * Request headers.
    */
-  headers: Record<string, string | string[]>;
+  headers?: Record<string, string | string[]>;
 }
 
 /**
@@ -264,12 +268,12 @@ export interface IGetRequestHistoryOptions {
   /**
    * Filter by a body field (JSON dotted path or form key after `body.`).
    */
-  bodyFields?: Record<string, string | readonly string[]>;
+  bodyFields?: Record<string, string>;
 
   /**
    * Filter by a raw request query field value.
    */
-  queryFields?: Record<string, string | readonly string[]>;
+  queryFields?: Record<string, string>;
 
   /**
    * Sort by sequence; newest first when omitted.
@@ -325,6 +329,7 @@ export type HeaderRecord = Record<string, string | string[]>;
 /**
  * A state value operation understood by the management state API.
  * Plain values replace, `null` deletes, and operator objects apply an operation.
+ * Operator shapes are validated locally before the request is sent.
  */
 export type TStateOperator =
   | { value: unknown }
@@ -334,6 +339,8 @@ export type TStateOperator =
 
 /**
  * A value entry accepted by `state.set()`.
+ * Operator objects are checked at runtime so malformed operator shapes fail
+ * before any network request is made.
  */
 export type TStateWriteValue =
   | TStateOperator
@@ -368,9 +375,9 @@ export interface IStateApi {
   set(values: TStateValues, namespace?: string): Promise<void>;
   /**
    * Removes all keys from the given namespace (or the empty namespace when
-   * omitted).
+   * omitted). Use clearAll() to clear every namespace.
    */
-  clear(namespace?: string): Promise<void>;
+  clearNamespace(namespace?: string): Promise<void>;
   clearAll(): Promise<void>;
 }
 
@@ -444,7 +451,7 @@ export interface IAsyncEventExample extends IAsyncExample {
   /**
    * Delays emission after the event fires (milliseconds or duration string).
    */
-  withDelay(timer: TDuration): IAsyncEventExample;
+  withDelay(timer: TDuration): this;
   /**
    * Registers a one-shot event-driven example (removed after first delivery).
    */
@@ -505,8 +512,8 @@ export interface IAsyncExampleRequest {
 export interface IFireEventOptions {
   payload?: Record<string, unknown>;
   /**
-   * Delivery delay in milliseconds (or duration string). The SDK applies the
-   * same 0..86400000 ms client-side bound used for example delays.
+   * Delivery delay in whole milliseconds (integer) or a duration string
+   * (rounded to whole ms). Any non-negative delay is accepted (no 24h cap).
    */
   delay?: TDuration;
   /**
@@ -525,8 +532,8 @@ export interface IPushMessageOptions {
   connectionId?: string;
   payload?: unknown;
   /**
-   * Delivery delay in milliseconds (or duration string). The SDK applies the
-   * same 0..86400000 ms client-side bound used for example delays.
+   * Delivery delay in whole milliseconds (integer) or a duration string
+   * (rounded to whole ms). Any non-negative delay is accepted (no 24h cap).
    */
   delay?: TDuration;
 }
@@ -544,6 +551,15 @@ export interface IDisconnectOptions {
 }
 
 /**
+ * Stream registration metadata for a connected SignalR/WebSocket consumer.
+ */
+export interface IConsumerStream {
+  connectionId?: string;
+  invocationId?: string;
+  streamId?: string;
+}
+
+/**
  * A connected channel consumer with convenience actions backed by the SDK.
  * Returned by getList()/getConsumerList(); a point-in-time snapshot.
  */
@@ -551,7 +567,7 @@ export interface IConsumer {
   connectionId: string;
   channel: string;
   protocol: TConsumerProtocol;
-  streams?: Array<{ connectionId?: string; invocationId?: string; streamId?: string }>;
+  streams?: IConsumerStream[];
   /**
    * Concrete SignalR hub upgrade path (including per-account path-parameter
    * values such as an accountId segment). Present on signalr consumers,
@@ -570,9 +586,10 @@ export interface IAsyncChannel {
   onInterval(timer: TDuration): IAsyncExample;
   onReply(): IAsyncReplyExample;
   /**
-   * Instantly pushes a message to all consumers of this channel.
+   * Instantly pushes a message to consumers of this channel. Options accept a
+   * target connection and delivery delay; payload is the message to deliver.
    */
-  push(payload: unknown): Promise<void>;
+  push(payload: unknown, options?: Omit<IPushMessageOptions, 'payload'>): Promise<void>;
   /**
    * Fires a named event (same as MockSDK.fireEvent).
    */
@@ -622,7 +639,7 @@ export interface IConsumerEnvelope {
     path?: string;
     query?: Record<string, string[]>;
     headers?: Record<string, string[]>;
-    streams?: Array<Record<string, unknown>>;
+    streams?: IConsumerStream[];
     closeCode?: number;
     closeReason?: string;
   };
@@ -754,9 +771,34 @@ export interface WebSocketLike {
 /** Factory for the management stream WebSocket; injectable for tests/Node pre-22. */
 export type TWebSocketFactory = (url: string) => WebSocketLike;
 
+/**
+ * Reason a management stream inbound frame was ignored as malformed.
+ */
+export type TStreamDebugReason = 'unsupported-data' | 'invalid-json' | 'invalid-envelope';
+
+/**
+ * Diagnostic record emitted when a malformed management stream frame is ignored.
+ */
+export interface IStreamDebugRecord {
+  event: 'inbound-frame-ignored';
+  reason: TStreamDebugReason;
+  message: string;
+  data?: unknown;
+  error?: unknown;
+}
+
+/** Diagnostic hook invoked for ignored malformed management stream frames. */
+export type TStreamDebugLogger = (record: IStreamDebugRecord) => void;
+
 /** Optional construction options for MockSDK. */
 export interface IMockSDKOptions {
   wsFactory?: TWebSocketFactory;
+
+  /**
+   * Custom fetch implementation used for the HTTP control API.
+   * Defaults to the global `fetch`.
+   */
+  fetch?: typeof fetch;
 
   /**
    * When true (default), example IDs created through this instance are tracked
@@ -771,6 +813,13 @@ export interface IMockSDKOptions {
    * diagnostic hook; exceptions thrown by the hook itself are ignored.
    */
   onStreamError?: (error: Error) => void;
+
+  /**
+   * Called when a malformed inbound management-stream frame is ignored.
+   * The frame is dropped without interrupting delivery or reconnection.
+   * Optional diagnostic hook; exceptions thrown by the hook itself are ignored.
+   */
+  onStreamDebug?: TStreamDebugLogger;
 }
 
 /** Removes a stream subscription. */

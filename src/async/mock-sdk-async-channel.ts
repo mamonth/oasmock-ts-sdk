@@ -1,15 +1,16 @@
-import { resolveIntervalMs } from './internal/duration';
-import type { MockSDK } from './mock-sdk';
-import { MockSDKAsyncEventExample, MockSDKAsyncExample } from './mock-sdk-async-example';
-import { MockSDKAsyncReplyExample } from './mock-sdk-async-reply';
+import { resolveIntervalMs } from '../internal/duration';
+import type { MockSDK } from '../mock-sdk';
 import type {
   IAsyncChannel,
   IAsyncReplyExample,
   IConsumer,
   IFireEventOptions,
+  IPushMessageOptions,
   TAsyncProtocol,
   TDuration,
-} from './types';
+} from '../types';
+import { MockSDKAsyncEventExample, MockSDKAsyncExample } from './mock-sdk-async-example';
+import { MockSDKAsyncReplyExample } from './mock-sdk-async-reply';
 
 /**
  * Facade bound to an AsyncAPI channel address (prefix included). Created via
@@ -55,8 +56,8 @@ export class MockSDKAsyncChannel implements IAsyncChannel {
   /**
    * Instantly pushes a message to all consumers of this channel.
    */
-  push(payload: unknown): Promise<void> {
-    return this.sdk.pushToChannel(this.channel, { payload });
+  push(payload: unknown, options?: Omit<IPushMessageOptions, 'payload'>): Promise<void> {
+    return this.sdk.pushToChannel(this.channel, { ...(options ?? {}), payload });
   }
 
   /**

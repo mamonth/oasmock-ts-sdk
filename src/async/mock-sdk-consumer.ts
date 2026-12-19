@@ -1,27 +1,24 @@
-import type { MockSDK } from './mock-sdk';
-import type { IDisconnectOptions } from './types';
-
-type ConsumerProtocol = 'ws' | 'signalr';
-type ConsumerStream = { connectionId?: string; invocationId?: string; streamId?: string };
+import type { MockSDK } from '../mock-sdk';
+import type { IConsumer, IConsumerStream, IDisconnectOptions, TConsumerProtocol } from '../types';
 
 /**
  * A connected async consumer with SDK-backed convenience actions.
  * Returned by MockSDK.getConsumerList()/IAsyncChannel.getConsumerList();
  * reflects the state at the time the list was fetched.
  */
-export class MockSDKConsumer {
+export class MockSDKConsumer implements IConsumer {
   readonly connectionId: string;
   readonly channel: string;
-  readonly protocol: ConsumerProtocol;
-  readonly streams?: ConsumerStream[];
+  readonly protocol: TConsumerProtocol;
+  readonly streams?: IConsumerStream[];
   readonly path?: string;
 
   constructor(
     private readonly sdk: MockSDK,
     connectionId: string,
     channel: string,
-    protocol: ConsumerProtocol = 'ws',
-    streams?: ConsumerStream[],
+    protocol: TConsumerProtocol = 'ws',
+    streams?: IConsumerStream[],
     path?: string
   ) {
     this.connectionId = connectionId;

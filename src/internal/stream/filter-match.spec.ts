@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { IManageEnvelope, TProtocol } from '../../types';
-import { extractRequestContext, extractRequestId, matchesStreamFilters } from './filter-match';
+import { extractEnvelopeOwnRequestContext, extractEnvelopeRequestId } from './envelope-metadata';
+import { matchesStreamFilters } from './filter-match';
 import type { INormalizedStreamFilters } from './filter-normalize';
 
 function responseEnvelope(requestId: string, statusCode = 200): IManageEnvelope {
@@ -74,6 +75,72 @@ describe('stream filter matching', () => {
 
     expect(matchesStreamFilters(filters, envelope, lookup)).toBe(true);
     expect(matchesStreamFilters(filters, responseEnvelope('r2'), lookup)).toBe(false);
+  });
+
+  /*
+  Scenario: Matching a body field key with an escaped literal dot
+  Given a body field filter whose key escapes a literal dot
+  When the request body contains that literal dotted key
+  Then the envelope matches and a nested path does not substitute for it
+  */
+  it('should match escaped literal dots in body field paths', () => {
+    const filters: INormalizedStreamFilters = {
+      types: ['request'],
+      bodyFields: { 'a\\.b': ['1'] },
+    };
+    const literalEnvelope = requestEnvelope('r1', { body: { 'a.b': '1' } });
+    const nestedEnvelope = requestEnvelope('r2', { body: { a: { b: '1' } } });
+
+    expect(matchesStreamFilters(filters, literalEnvelope, () => undefined)).toBe(true);
+    expect(matchesStreamFilters(filters, nestedEnvelope, () => undefined)).toBe(false);
+  });
+
+  /*
+  Scenario: Matching nested body field paths
+  Given a dotted body field filter without escapes
+  When the request body contains the nested field value
+  Then the envelope matches
+  */
+  it('should match nested body field paths', () => {
+    const filters: INormalizedStreamFilters = {
+      types: ['request'],
+      bodyFields: { 'user.name': ['Ada'] },
+    };
+    const envelope = requestEnvelope('r1', { body: { user: { name: 'Ada' } } });
+
+    expect(matchesStreamFilters(filters, envelope, () => undefined)).toBe(true);
+  });
+
+  /*
+  Scenario: Matching an escaped literal body key in a form body
+  Given a body field filter whose key escapes a literal dot
+  When the request body is URL-encoded form data with that literal key
+  Then the envelope matches
+  */
+  it('should match escaped body field keys in form bodies', () => {
+    const filters: INormalizedStreamFilters = {
+      types: ['request'],
+      bodyFields: { 'a\\.b': ['1'] },
+    };
+    const envelope = requestEnvelope('r1', { body: 'a.b=1' });
+
+    expect(matchesStreamFilters(filters, envelope, () => undefined)).toBe(true);
+  });
+
+  /*
+  Scenario: Matching a flat body key through the literal field fallback
+  Given a dotted body field filter and a flat body object with that literal key
+  When matchesStreamFilters evaluates the request
+  Then the envelope matches via the literal key fallback
+  */
+  it('should match flat body keys through the literal field fallback', () => {
+    const filters: INormalizedStreamFilters = {
+      types: ['request'],
+      bodyFields: { 'a.b': ['1'] },
+    };
+    const envelope = requestEnvelope('r1', { body: { 'a.b': '1' } });
+
+    expect(matchesStreamFilters(filters, envelope, () => undefined)).toBe(true);
   });
 
   /*
@@ -161,19 +228,19 @@ describe('stream filter matching', () => {
   /*
   Scenario: Extracting a request id
   Given a request envelope
-  When extractRequestId is called
+  When extractEnvelopeRequestId is called
   Then the request id is returned
   */
   it('should extract request id', () => {
     const envelope = requestEnvelope('r1', { method: 'POST' });
 
-    expect(extractRequestId(envelope)).toBe('r1');
+    expect(extractEnvelopeRequestId(envelope)).toBe('r1');
   });
 
   /*
   Scenario: Extracting request context
   Given a request envelope
-  When extractRequestContext is called
+  When extractEnvelopeOwnRequestContext is called
   Then the request context fields are returned
   */
   it('should extract request context', () => {
@@ -187,7 +254,7 @@ describe('stream filter matching', () => {
       rawBody: '{"name":"a"}',
     });
 
-    expect(extractRequestContext(envelope)).toEqual({
+    expect(extractEnvelopeOwnRequestContext(envelope)).toEqual({
       method: 'POST',
       path: '/users',
       resolvedPath: '/users/42',

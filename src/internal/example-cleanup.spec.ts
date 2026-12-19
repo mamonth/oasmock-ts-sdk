@@ -6,8 +6,9 @@ Then defaults, validation, batching, timeout, and failure reporting are honored
 */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { OASMockApiError, OASMockValidationError } from '../errors';
 import type { IClearExamplesOptions } from '../types';
-import { cleanupExamples, resolveCleanupPlan } from './example-cleanup';
+import { cleanupExamples, deletionError, resolveCleanupPlan } from './example-cleanup';
 
 const { mockParseDurationToMs } = vi.hoisted(() => ({
   mockParseDurationToMs: vi.fn(),
@@ -22,7 +23,7 @@ describe('resolveCleanupPlan', () => {
     mockParseDurationToMs.mockReset();
     mockParseDurationToMs.mockImplementation((value: number | string) => {
       if (value === 'soon') {
-        throw new Error('Invalid duration: soon');
+        throw new OASMockValidationError('Invalid duration: soon');
       }
       if (value === '0ms') {
         return 0;
@@ -86,7 +87,30 @@ describe('resolveCleanupPlan', () => {
     ['zero duration', { timeout: '0ms' }, 'timeout must be a positive integer'],
     ['malformed duration', { timeout: 'soon' }, 'Invalid duration: soon'],
   ])('should reject %s', (_name, options, message) => {
+    expect(() => resolveCleanupPlan(options)).toThrow(OASMockValidationError);
     expect(() => resolveCleanupPlan(options)).toThrow(message);
+  });
+});
+
+describe('deletionError', () => {
+  /*
+  Scenario: Building an API deletion error with context
+  Given an example ID, detail, cause, status, and details payload
+  When deletionError runs
+  Then returns an OASMockApiError preserving the message, cause, status, and details
+  */
+  it('should build an OASMockApiError carrying status, details, and cause', () => {
+    const cause = new Error('server failed');
+    const details = { error: 'server failed' };
+    const error = deletionError('ex-1', ' (status 500)', cause, 500, details);
+
+    expect(error).toBeInstanceOf(OASMockApiError);
+    expect(error).toMatchObject({
+      message: 'Failed to delete example: ex-1 (status 500)',
+      status: 500,
+      details,
+      cause,
+    });
   });
 });
 
@@ -131,6 +155,7 @@ describe('cleanupExamples', () => {
 
     expect(outcome.deleted).toEqual([]);
     expect(outcome.failures[0]?.id).toBe('hung');
+    expect(outcome.failures[0]?.error).toBeInstanceOf(OASMockApiError);
     expect(outcome.failures[0]?.error.message).toBe(
       'Failed to delete example: hung (timed out after 10ms)'
     );

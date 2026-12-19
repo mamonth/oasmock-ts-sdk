@@ -1,31 +1,31 @@
-import type { RequestHistoryItem as GeneratedRequestHistoryItem } from './client/generated/types.gen';
+import { MockSDKAsyncChannel } from './async/mock-sdk-async-channel';
+import { MockSDKConsumer } from './async/mock-sdk-consumer';
+import { ManagementStream } from './async/mock-sdk-stream';
+import type {
+  ConsumersResponse,
+  RequestHistoryItem as GeneratedRequestHistoryItem,
+} from './client/generated/types.gen';
 import type { HttpClient } from './client/http';
 import { createHttpClient } from './client/http';
+import { DEFAULT_ASYNC_PROTOCOL, VALID_PROTOCOLS } from './constants';
 import {
-  CONDITION_KEY_PREFIXES,
-  type ConditionType,
-  DEFAULT_ASYNC_PROTOCOL,
-  PREFIXED_CONDITION_TYPES,
-  VALID_CONDITION_TYPES,
-} from './constants';
-import { assertValidTtl, resolveDelayMs } from './internal/duration';
-import {
-  cleanupExamples,
-  deletionError,
   errorMessage,
-  resolveCleanupPlan,
-} from './internal/example-cleanup';
+  extractErrorReason,
+  OASMockApiError,
+  OASMockValidationError,
+} from './errors';
+import { toConditionKey } from './internal/condition-key';
+import { resolveDeliveryDelayMs } from './internal/duration';
+import { cleanupExamples, deletionError, resolveCleanupPlan } from './internal/example-cleanup';
 import { ExampleIdStore } from './internal/example-id-store';
 import {
   mapAsyncExampleToRequest,
   mapConditionsToAddExampleRequest,
   mapHistoryOptionsToGetRequestsData,
 } from './internal/mappers';
+import { validateStateValues } from './internal/state-values';
 import { normalizeBaseUrl, normalizeStateNamespace } from './internal/url';
-import { MockSDKAsyncChannel } from './mock-sdk-async-channel';
-import { MockSDKConsumer } from './mock-sdk-consumer';
 import { MockSDKRequest } from './mock-sdk-request';
-import { ManagementStream } from './mock-sdk-stream';
 import type {
   IAsyncChannel,
   IAsyncExampleRequest,
@@ -47,18 +47,19 @@ import type {
   IStreamEnvelopeMap,
   IStreamFilters,
   TAsyncProtocol,
+  TConsumerProtocol,
+  THistoryDirection,
   THistoryMethod,
   TMethod,
   TProtocol,
   TStateMap,
   TStateSnapshot,
   TStateValues,
+  TStreamDebugLogger,
   TWebSocketFactory,
   Unsubscribe,
   WebSocketLike,
 } from './types';
-
-const PREFIXED_CONDITION_KEY = new Set<string>(PREFIXED_CONDITION_TYPES);
 
 const LEGACY_STREAM_TYPES = [
   'push',
@@ -67,6 +68,25 @@ const LEGACY_STREAM_TYPES = [
 ] as const satisfies readonly (keyof IStreamEnvelopeMap)[];
 type TLegacyStreamType = (typeof LEGACY_STREAM_TYPES)[number];
 const LEGACY_STREAM_TYPE_SET = new Set<string>(LEGACY_STREAM_TYPES);
+
+const HISTORY_METHODS = [
+  'GET',
+  'POST',
+  'PATCH',
+  'PUT',
+  'DELETE',
+  'HEAD',
+  'OPTIONS',
+  'async',
+] as const satisfies readonly THistoryMethod[];
+const HISTORY_METHOD_SET = new Set<string>(HISTORY_METHODS);
+const HISTORY_PROTOCOL_SET = new Set<string>(VALID_PROTOCOLS);
+const HISTORY_DIRECTIONS = ['in', 'out'] as const satisfies readonly THistoryDirection[];
+const HISTORY_DIRECTION_SET = new Set<string>(HISTORY_DIRECTIONS);
+const CONSUMER_PROTOCOLS = ['ws', 'signalr'] as const satisfies readonly TConsumerProtocol[];
+const CONSUMER_PROTOCOL_SET = new Set<string>(CONSUMER_PROTOCOLS);
+
+type TServerConsumer = NonNullable<ConsumersResponse['consumers']>[number];
 
 function isLegacyStreamType(value: string): value is TLegacyStreamType {
   return LEGACY_STREAM_TYPE_SET.has(value);
@@ -81,18 +101,18 @@ function mergeList(value: string | readonly string[] | undefined, extra: string)
   return [...new Set([...toStringList(value), extra])];
 }
 
-function eventFilters(event: string, options?: IStreamFilters): IStreamFilters {
+function eventFilters(event: string, options?: Omit<IStreamFilters, 'types'>): IStreamFilters {
   return {
     ...options,
     events: mergeList(options?.events, event),
-    types: options?.types !== undefined ? mergeList(options.types, 'event') : ['event'],
+    types: ['event'],
   };
 }
 
-function typeFilters(kind: string, options?: IStreamFilters): IStreamFilters {
+function typeFilters(kind: string, options?: Omit<IStreamFilters, 'types'>): IStreamFilters {
   return {
     ...options,
-    types: mergeList(options?.types, kind),
+    types: [kind],
   };
 }
 
@@ -102,9 +122,11 @@ function typeFilters(kind: string, options?: IStreamFilters): IStreamFilters {
 interface IMockSDKContext {
   readonly baseUrl: string;
   readonly client: HttpClient;
+  readonly fetch?: typeof fetch;
   readonly wsFactory: TWebSocketFactory;
   readonly trackExamples: boolean;
   readonly onStreamError?: (error: Error) => void;
+  readonly onStreamDebug?: TStreamDebugLogger;
 }
 
 /**
@@ -119,12 +141,57 @@ type TContextOptions = IMockSDKOptions & { [INTERNAL_CONTEXT]: IMockSDKContext }
  * Builds a fresh context for a root client.
  */
 function buildContext(baseUrl: string, options?: IMockSDKOptions): IMockSDKContext {
+  const fetchOption = options?.fetch;
+  const client =
+    fetchOption !== undefined
+      ? createHttpClient(baseUrl, { fetch: fetchOption })
+      : createHttpClient(baseUrl);
+
   return {
     baseUrl,
-    client: createHttpClient(baseUrl),
+    client,
+    ...(fetchOption !== undefined ? { fetch: fetchOption } : {}),
     wsFactory: options?.wsFactory ?? defaultWsFactory,
     trackExamples: options?.trackExamples !== false,
-    ...(options?.onStreamError ? { onStreamError: options.onStreamError } : {}),
+    ...(options?.onStreamError !== undefined ? { onStreamError: options.onStreamError } : {}),
+    ...(options?.onStreamDebug !== undefined ? { onStreamDebug: options.onStreamDebug } : {}),
+  };
+}
+
+function hasOwnOption(options: IMockSDKOptions | undefined, key: keyof IMockSDKOptions): boolean {
+  return options !== undefined && Object.hasOwn(options, key);
+}
+
+function buildScopeClient(
+  parent: IMockSDKContext,
+  fetchOption: typeof fetch | undefined,
+  replace: boolean
+): HttpClient {
+  if (!replace) return parent.client;
+  return fetchOption !== undefined
+    ? createHttpClient(parent.baseUrl, { fetch: fetchOption })
+    : createHttpClient(parent.baseUrl);
+}
+
+function buildScopeContext(parent: IMockSDKContext, options?: IMockSDKOptions): IMockSDKContext {
+  const ownFetch = hasOwnOption(options, 'fetch');
+  const fetchOption = ownFetch ? options?.fetch : parent.fetch;
+  const client = buildScopeClient(parent, fetchOption, ownFetch && fetchOption !== parent.fetch);
+  const onStreamError = hasOwnOption(options, 'onStreamError')
+    ? options?.onStreamError
+    : parent.onStreamError;
+  const onStreamDebug = hasOwnOption(options, 'onStreamDebug')
+    ? options?.onStreamDebug
+    : parent.onStreamDebug;
+
+  return {
+    baseUrl: parent.baseUrl,
+    client,
+    ...(fetchOption !== undefined ? { fetch: fetchOption } : {}),
+    wsFactory: options?.wsFactory ?? parent.wsFactory,
+    trackExamples: options?.trackExamples ?? parent.trackExamples,
+    ...(onStreamError !== undefined ? { onStreamError } : {}),
+    ...(onStreamDebug !== undefined ? { onStreamDebug } : {}),
   };
 }
 
@@ -154,6 +221,121 @@ function buildStreamUrl(baseUrl: string): string {
  */
 function isDeleteSuccess(status: number | undefined): boolean {
   return status === 404 || (status !== undefined && status >= 200 && status < 300);
+}
+
+/**
+ * Success predicate shared by action endpoints: a missing response or an
+ * explicit `success: false` is a failure; data-only responses succeed.
+ */
+function isSuccessResponse(response: { success?: boolean } | null | undefined): boolean {
+  return response !== null && response !== undefined && response.success !== false;
+}
+
+/**
+ * Describes a failed delete using its status, or the transport reason when no
+ * status was received.
+ */
+function deleteFailureDetail(status: number | undefined, error: unknown): string {
+  if (status !== undefined) return ` (status ${status})`;
+  const reason = extractErrorReason(error);
+  return reason === undefined ? ' (status unknown)' : `: ${reason}`;
+}
+
+function parseHistoryMethod(value: unknown, item: GeneratedRequestHistoryItem): THistoryMethod {
+  if (typeof value !== 'string' || !HISTORY_METHOD_SET.has(value)) {
+    throw new OASMockApiError(`Invalid request history method: ${String(value)}`, undefined, item);
+  }
+  return value as THistoryMethod;
+}
+
+function parseHistoryProtocol(value: unknown, item: GeneratedRequestHistoryItem): TProtocol {
+  if (typeof value !== 'string' || !HISTORY_PROTOCOL_SET.has(value)) {
+    throw new OASMockApiError(
+      `Invalid request history protocol: ${String(value)}`,
+      undefined,
+      item
+    );
+  }
+  return value as TProtocol;
+}
+
+function parseHistoryDirection(
+  value: unknown,
+  item: GeneratedRequestHistoryItem
+): THistoryDirection {
+  if (typeof value !== 'string' || !HISTORY_DIRECTION_SET.has(value)) {
+    throw new OASMockApiError(
+      `Invalid request history direction: ${String(value)}`,
+      undefined,
+      item
+    );
+  }
+  return value as THistoryDirection;
+}
+
+function mapHistoryItem(item: GeneratedRequestHistoryItem): IRequestHistoryItem {
+  const historyItem: IRequestHistoryItem = {};
+  if (item.seq !== undefined) historyItem.seq = item.seq;
+  if (item.ts !== undefined) historyItem.ts = item.ts;
+  if (item.url !== undefined) historyItem.url = item.url;
+  if (item.method !== undefined) {
+    historyItem.method = parseHistoryMethod(item.method, item);
+  }
+  if (item.protocol !== undefined) {
+    historyItem.protocol = parseHistoryProtocol(item.protocol, item);
+  }
+  if (item.direction !== undefined) {
+    historyItem.direction = parseHistoryDirection(item.direction, item);
+  }
+  if (item.resolvedPath !== undefined) historyItem.resolvedPath = item.resolvedPath;
+  if (item.responseCode !== undefined) historyItem.responseCode = item.responseCode;
+  if (item.delay !== undefined) historyItem.delay = item.delay;
+  if (item.body !== undefined) historyItem.body = item.body;
+  if (item.headers !== undefined) {
+    historyItem.headers = item.headers;
+  }
+  return historyItem;
+}
+
+function parseConsumerRecord(item: unknown): TServerConsumer {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) {
+    throw new OASMockApiError('Malformed consumer record: expected an object', undefined, item);
+  }
+  return item as TServerConsumer;
+}
+
+function requireConsumerField(
+  value: unknown,
+  field: 'connectionId' | 'channel',
+  item: TServerConsumer
+): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new OASMockApiError(
+      `Malformed consumer record: ${field} must be a non-empty string`,
+      undefined,
+      item
+    );
+  }
+  return value;
+}
+
+function requireConsumerProtocol(value: unknown, item: TServerConsumer): TConsumerProtocol {
+  if (typeof value !== 'string' || !CONSUMER_PROTOCOL_SET.has(value)) {
+    throw new OASMockApiError(
+      'Malformed consumer record: protocol must be "ws" or "signalr"',
+      undefined,
+      item
+    );
+  }
+  return value as TConsumerProtocol;
+}
+
+function mapServerConsumer(sdk: MockSDK, item: TServerConsumer): IConsumer {
+  const record = parseConsumerRecord(item);
+  const connectionId = requireConsumerField(record.connectionId, 'connectionId', record);
+  const channel = requireConsumerField(record.channel, 'channel', record);
+  const protocol = requireConsumerProtocol(record.protocol, record);
+  return new MockSDKConsumer(sdk, connectionId, channel, protocol, record.streams, record.path);
 }
 
 /**
@@ -211,13 +393,29 @@ export class MockSDK {
   }
 
   /**
+   * Closes every management stream socket opened by this instance. Safe to
+   * call repeatedly and to subscribe again afterward.
+   */
+  close(): void {
+    this.stream?.close();
+  }
+
+  /**
+   * Releases management stream resources. Alias for close().
+   */
+  dispose(): void {
+    this.close();
+  }
+
+  /**
    * Creates a client-based ledger isolation scope sharing this instance's
    * context. The scope has its own example ledger, so `clearExamples()` on it
    * never affects examples created through this instance or sibling scopes.
    * Server-side mock state is still shared.
    *
    * Always returns a base `MockSDK` (not `this`): a subclass that must return a
-   * scope of its own type overrides `createScopeInstance()`.
+   * scope of its own type overrides `createScopeInstance()` and calls
+   * `this.buildScope(MySDK, options)` (or overrides `createScope()` directly).
    */
   createScope(options?: IMockSDKOptions): MockSDK {
     return this.createScopeInstance(options);
@@ -225,20 +423,25 @@ export class MockSDK {
 
   /**
    * Builds the scope as a base `MockSDK` over this instance's shared context.
-   * Override this hook when a subclass must return a scope of its own type.
+   * Override this hook when a subclass must return a scope of its own type,
+   * for example `return this.buildScope(MySDK, options);`.
    */
   protected createScopeInstance(options?: IMockSDKOptions): MockSDK {
-    const context: IMockSDKContext = {
-      baseUrl: this.baseUrl,
-      client: this.client,
-      wsFactory: options?.wsFactory ?? this.wsFactory,
-      trackExamples: options?.trackExamples ?? this.trackExamples,
-      ...((options?.onStreamError ?? this.context.onStreamError)
-        ? { onStreamError: options?.onStreamError ?? this.context.onStreamError }
-        : {}),
-    };
+    return this.buildScope(MockSDK, options);
+  }
 
-    return new MockSDK(context.baseUrl, withInternalContext(context));
+  /**
+   * Builds a scope client of the given class over a context inherited from
+   * this instance. External subclasses override `createScopeInstance()` and
+   * call this helper to preserve their scope type while sharing transport and
+   * isolating example ledgers.
+   */
+  protected buildScope<T extends MockSDK>(
+    ScopeType: new (baseUrl: string, options?: IMockSDKOptions) => T,
+    options?: IMockSDKOptions
+  ): T {
+    const context = buildScopeContext(this.context, options);
+    return new ScopeType(context.baseUrl, withInternalContext(context));
   }
 
   /**
@@ -276,7 +479,7 @@ export class MockSDK {
     list: () => this.listState(),
     get: (namespace) => this.getState(namespace),
     set: (values, namespace) => this.setState(values, namespace),
-    clear: (namespace) => this.clearState(namespace),
+    clearNamespace: (namespace) => this.clearState(namespace),
     clearAll: () => this.clearAllState(),
   };
 
@@ -303,10 +506,11 @@ export class MockSDK {
    * Writes values to one namespace (or the empty namespace when omitted).
    */
   private async setState(values: TStateValues, namespace?: string): Promise<void> {
+    validateStateValues(values);
     const normalized = normalizeStateNamespace(namespace);
     const response = await this.client.setStateValues(normalized, values);
-    if (response?.success === false) {
-      throw new Error('Failed to set state');
+    if (!isSuccessResponse(response)) {
+      throw new OASMockApiError('Failed to set state', undefined, response);
     }
   }
 
@@ -317,8 +521,12 @@ export class MockSDK {
   private async clearState(namespace?: string): Promise<void> {
     const normalized = normalizeStateNamespace(namespace);
     const response = await this.client.clearStateNamespace(normalized);
-    if (response?.success === false) {
-      throw new Error(`Failed to clear state namespace: ${namespace ?? ''}`);
+    if (!isSuccessResponse(response)) {
+      throw new OASMockApiError(
+        `Failed to clear state namespace: ${namespace ?? ''}`,
+        undefined,
+        response
+      );
     }
   }
 
@@ -327,8 +535,8 @@ export class MockSDK {
    */
   private async clearAllState(): Promise<void> {
     const response = await this.client.clearAllState();
-    if (response?.success === false) {
-      throw new Error('Failed to clear all state');
+    if (!isSuccessResponse(response)) {
+      throw new OASMockApiError('Failed to clear all state', undefined, response);
     }
   }
 
@@ -337,7 +545,6 @@ export class MockSDK {
    * Returns the unique ID of the created example.
    */
   async setExample(conditions: IRequestConditions, responseData: IResponseData): Promise<string> {
-    assertValidTtl(responseData.ttl);
     return this.addExample(mapConditionsToAddExampleRequest(conditions, responseData));
   }
 
@@ -395,7 +602,7 @@ export class MockSDK {
    */
   private async deleteRemoteExample(exampleId: string, signal?: AbortSignal): Promise<void> {
     if (!exampleId) {
-      throw new Error('Example ID is required');
+      throw new OASMockValidationError('Example ID is required');
     }
 
     let response: Awaited<ReturnType<HttpClient['deleteExample']>>;
@@ -406,7 +613,13 @@ export class MockSDK {
     }
 
     if (!isDeleteSuccess(response.status)) {
-      throw deletionError(exampleId, ` (status ${response.status ?? 'unknown'})`, response.error);
+      throw deletionError(
+        exampleId,
+        deleteFailureDetail(response.status, response.error),
+        response.error,
+        response.status,
+        response.error
+      );
     }
   }
 
@@ -415,16 +628,16 @@ export class MockSDK {
    */
   async fireEvent(name: string, options: IFireEventOptions = {}): Promise<void> {
     if (!name) {
-      throw new Error('Event name is required');
+      throw new OASMockValidationError('Event name is required');
     }
     const response = await this.client.fireEvent({
       name,
       ...(options.payload !== undefined ? { payload: options.payload } : {}),
-      ...(options.delay !== undefined ? { delay: resolveDelayMs(options.delay) } : {}),
+      ...(options.delay !== undefined ? { delay: resolveDeliveryDelayMs(options.delay) } : {}),
       ...(options.global !== undefined ? { global: options.global } : { global: true }),
     });
-    if (!response?.success) {
-      throw new Error(`Failed to fire event: ${response?.name ?? 'Unknown error'}`);
+    if (!isSuccessResponse(response)) {
+      throw new OASMockApiError('Failed to fire event', undefined, response);
     }
   }
 
@@ -433,7 +646,7 @@ export class MockSDK {
    */
   async pushToChannel(channel: string, options: IPushMessageOptions = {}): Promise<void> {
     if (!channel) {
-      throw new Error('Channel is required');
+      throw new OASMockValidationError('Channel is required');
     }
     const response = await this.client.postMessage({
       channel,
@@ -441,10 +654,10 @@ export class MockSDK {
       ...(options.payload !== undefined
         ? { payload: options.payload as Parameters<HttpClient['postMessage']>[0]['payload'] }
         : {}),
-      ...(options.delay !== undefined ? { delay: resolveDelayMs(options.delay) } : {}),
+      ...(options.delay !== undefined ? { delay: resolveDeliveryDelayMs(options.delay) } : {}),
     });
-    if (!response?.success) {
-      throw new Error('Failed to push message');
+    if (!isSuccessResponse(response)) {
+      throw new OASMockApiError('Failed to push message', undefined, response);
     }
   }
 
@@ -453,17 +666,7 @@ export class MockSDK {
    */
   async getConsumerList(channel?: string): Promise<IConsumer[]> {
     const response = await this.client.listConsumers(channel);
-    return (response?.consumers ?? []).map(
-      (item) =>
-        new MockSDKConsumer(
-          this,
-          item.connectionId ?? '',
-          item.channel ?? '',
-          item.protocol ?? 'ws',
-          item.streams,
-          item.path
-        )
-    );
+    return (response?.consumers ?? []).map((item) => mapServerConsumer(this, item));
   }
 
   /**
@@ -471,7 +674,7 @@ export class MockSDK {
    */
   async disconnectConsumer(connectionId: string, options: IDisconnectOptions = {}): Promise<void> {
     if (!connectionId) {
-      throw new Error('Connection ID is required');
+      throw new OASMockValidationError('Connection ID is required');
     }
     const query = {
       ...(options.code !== undefined ? { code: options.code } : {}),
@@ -482,8 +685,12 @@ export class MockSDK {
       connectionId,
       Object.keys(query).length > 0 ? query : undefined
     );
-    if (!response?.success) {
-      throw new Error(`Failed to disconnect consumer: ${connectionId}`);
+    if (!isSuccessResponse(response)) {
+      throw new OASMockApiError(
+        `Failed to disconnect consumer: ${connectionId}`,
+        undefined,
+        response
+      );
     }
   }
 
@@ -493,7 +700,7 @@ export class MockSDK {
   onEvent(
     event: string,
     handler: (envelope: IEventEnvelope) => void,
-    options?: IStreamFilters
+    options?: Omit<IStreamFilters, 'types'>
   ): Unsubscribe {
     return this.getStream().subscribe(
       eventFilters(event, options),
@@ -509,7 +716,7 @@ export class MockSDK {
   onType<K extends keyof IStreamEnvelopeMap>(
     kind: K,
     handler: (envelope: IStreamEnvelopeMap[K]) => void,
-    options?: IStreamFilters
+    options?: Omit<IStreamFilters, 'types'>
   ): Unsubscribe {
     return this.getStream().subscribe(
       typeFilters(kind, options),
@@ -519,11 +726,13 @@ export class MockSDK {
 
   /**
    * Legacy compatibility alias for `'push'`, `'consumer'`, and `'schedule'`.
+   *
+   * @deprecated Use onType(...) instead.
    */
   on<K extends TLegacyStreamType>(
     kind: K,
     handler: (envelope: IStreamEnvelopeMap[K]) => void,
-    options?: IStreamFilters
+    options?: Omit<IStreamFilters, 'types'>
   ): Unsubscribe;
   /**
    * Subscribes to `event` envelopes by event name. Any string outside the
@@ -532,7 +741,15 @@ export class MockSDK {
   on<E extends string>(
     event: E extends TLegacyStreamType ? never : E,
     handler: (envelope: IEventEnvelope) => void,
-    options?: IStreamFilters
+    options?: Omit<IStreamFilters, 'types'>
+  ): Unsubscribe;
+  /**
+   * Subscribes with a filter object narrowed to a single envelope type (scalar
+   * or one-element readonly array), inferring the matching envelope shape.
+   */
+  on<K extends keyof IStreamEnvelopeMap>(
+    filters: IStreamFilters & { types: K | readonly [K] },
+    handler: (envelope: IStreamEnvelopeMap[K]) => void
   ): Unsubscribe;
   /**
    * Subscribes with a full filter object (e.g. `{ types: ['request', 'response'] }`).
@@ -541,7 +758,7 @@ export class MockSDK {
   on(
     selectorOrFilters: string | IStreamFilters,
     handler: (envelope: never) => void,
-    options?: IStreamFilters
+    options?: Omit<IStreamFilters, 'types'>
   ): Unsubscribe {
     if (typeof selectorOrFilters !== 'string') {
       return this.getStream().subscribe(
@@ -569,7 +786,8 @@ export class MockSDK {
       this.stream = new ManagementStream(
         buildStreamUrl(this.baseUrl),
         this.wsFactory,
-        this.context.onStreamError
+        this.context.onStreamError,
+        this.context.onStreamDebug
       );
     }
     return this.stream;
@@ -581,12 +799,16 @@ export class MockSDK {
   private async addExample(request: Parameters<HttpClient['createExample']>[0]): Promise<string> {
     const response = await this.client.createExample(request);
 
-    if (!response?.success) {
-      throw new Error(`Failed to set example: ${response?.message ?? 'Unknown error'}`);
+    if (!isSuccessResponse(response)) {
+      throw new OASMockApiError(
+        `Failed to set example: ${response?.message ?? 'Unknown error'}`,
+        undefined,
+        response
+      );
     }
 
-    if (!response.id) {
-      throw new Error('Example created but no ID returned');
+    if (!response?.id) {
+      throw new OASMockApiError('Example created but no ID returned', undefined, response);
     }
 
     if (this.trackExamples) {
@@ -605,34 +827,20 @@ export class MockSDK {
     const response = await this.client.getRequests(query);
     const items = response?.data ?? [];
 
-    return items.map((item: GeneratedRequestHistoryItem): IRequestHistoryItem => {
-      const historyItem: IRequestHistoryItem = {
-        ts: item.ts ?? Date.now(),
-        url: item.url ?? '',
-        method: (item.method as THistoryMethod) ?? 'GET',
-        body: item.body,
-        headers: (item.headers as Record<string, string | string[]>) ?? {},
-      };
-      if (item.seq !== undefined) historyItem.seq = item.seq;
-      if (item.protocol !== undefined) historyItem.protocol = item.protocol as TProtocol;
-      if (item.direction !== undefined) {
-        historyItem.direction = item.direction as IRequestHistoryItem['direction'];
-      }
-      if (item.resolvedPath !== undefined) historyItem.resolvedPath = item.resolvedPath;
-      if (item.responseCode !== undefined) historyItem.responseCode = item.responseCode;
-      if (item.delay !== undefined) historyItem.delay = item.delay;
-      return historyItem;
-    });
+    return items.map(mapHistoryItem);
   }
 
   /**
    * Returns the most recent request matching the given history options, if any.
-   * Always orders newest-first regardless of options.order.
+   * Always orders newest-first regardless of options.order. `options.offset` is
+   * ignored because this method always requests the single newest match.
    */
   async getLastRequest(
     options?: IGetRequestHistoryOptions
   ): Promise<IRequestHistoryItem | undefined> {
-    const requests = await this.getRequestList({ ...options, order: 'desc', limit: 1 });
+    const rest = { ...options };
+    delete rest.offset;
+    const requests = await this.getRequestList({ ...rest, order: 'desc', limit: 1 });
     return requests[0];
   }
 
@@ -642,18 +850,6 @@ export class MockSDK {
    * condition types.
    */
   static toConditionKey(type: string, value: string): string {
-    const normalizedType = type.toLowerCase();
-
-    if (!VALID_CONDITION_TYPES.includes(normalizedType as ConditionType)) {
-      throw new Error(
-        `Invalid condition type: ${type}. Must be one of: ${VALID_CONDITION_TYPES.join(', ')}`
-      );
-    }
-
-    if (PREFIXED_CONDITION_KEY.has(normalizedType)) {
-      return `${CONDITION_KEY_PREFIXES[normalizedType.toUpperCase() as keyof typeof CONDITION_KEY_PREFIXES]}${value}}`;
-    }
-
-    return `${CONDITION_KEY_PREFIXES.REQUEST}${normalizedType}.${value}}`;
+    return toConditionKey(type, value);
   }
 }

@@ -10,7 +10,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { DEFAULT_TIMEOUTS } from '../src/constants';
+import { DEFAULT_TIMEOUTS } from './_shared/constants';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
@@ -29,6 +29,7 @@ const PUBLIC_EXPORTS = [
   'MockSDKConsumer',
   'MockSDKRequest',
   'OASMockApiError',
+  'OASMockValidationError',
   'SDKEvent',
 ];
 

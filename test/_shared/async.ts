@@ -1,4 +1,4 @@
-import { DEFAULT_TIMEOUTS } from '../../src/constants';
+import { DEFAULT_TIMEOUTS } from './constants';
 
 export interface AsyncTestConsumer {
   /** All messages received so far, parsed as JSON. */
@@ -76,4 +76,41 @@ export async function connectAsyncConsumer(
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-export { sleep };
+/**
+ * Polls a synchronously or asynchronously evaluated condition until it returns
+ * a non-undefined value, or throws after the timeout elapses.
+ */
+async function waitFor<T>(
+  poll: () => T | undefined | Promise<T | undefined>,
+  timeoutMs = DEFAULT_TIMEOUTS.INTEGRATION_TEST
+): Promise<T> {
+  const started = Date.now();
+  while (true) {
+    const value = await poll();
+    if (value !== undefined) return value;
+    if (Date.now() - started > timeoutMs) {
+      throw new Error('Timeout waiting for async condition');
+    }
+    await sleep(20);
+  }
+}
+
+/**
+ * Observes a condition for a bounded window and fails early if it is violated.
+ * Used for negative async assertions (e.g. verifying delivery stopped) where a
+ * quiet observation window is required.
+ */
+async function expectNoViolation(
+  violated: () => boolean,
+  message: string,
+  windowMs = 250
+): Promise<void> {
+  const started = Date.now();
+  while (Date.now() - started < windowMs) {
+    if (violated()) throw new Error(message);
+    await sleep(20);
+  }
+  if (violated()) throw new Error(message);
+}
+
+export { expectNoViolation, sleep, waitFor };

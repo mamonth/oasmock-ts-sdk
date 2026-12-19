@@ -11,28 +11,14 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MockSDK, SDKEvent } from 'oasmock-sdk';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { DEFAULT_TIMEOUTS } from '../src/constants';
-import { connectAsyncConsumer, sleep } from './_shared/async';
+import { connectAsyncConsumer, expectNoViolation, waitFor } from './_shared/async';
+import { DEFAULT_TIMEOUTS } from './_shared/constants';
 import { startOASMockServer } from './_shared/fixtures';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const ASYNC_PORT = 19193;
 const CHANNEL = '/schema-prefix/user/updates';
-
-async function waitFor<T>(
-  poll: () => T | undefined,
-  timeoutMs = DEFAULT_TIMEOUTS.INTEGRATION_TEST
-): Promise<T> {
-  const started = Date.now();
-  while (true) {
-    const value = poll();
-    if (value !== undefined) return value;
-    if (Date.now() - started > timeoutMs) {
-      throw new Error('Timeout waiting for async condition');
-    }
-    await sleep(20);
-  }
-}
+const OTHER_CHANNEL = '/schema-prefix/user/notifications';
 
 describe('Async API Integration', () => {
   let server: Awaited<ReturnType<typeof startOASMockServer>>;
@@ -136,10 +122,13 @@ describe('Async API Integration', () => {
     const before = consumer.messages().length;
 
     await sdk.deleteExample(id);
-    await sleep(400);
+    await expectNoViolation(
+      () => consumer.messages().length > before + 1,
+      'Interval delivery continued after deleteExample',
+      400
+    );
 
-    const after = consumer.messages().length;
-    expect(after).toBeLessThanOrEqual(before + 1);
+    expect(consumer.messages().length).toBeLessThanOrEqual(before + 1);
     consumer.close();
   });
 
@@ -192,14 +181,22 @@ describe('Async API Integration', () => {
   */
   it('should stream event envelopes via sdk.on', async () => {
     const envelopes: Array<{ type: string; event?: { name?: string } }> = [];
+    let subscribed = false;
     const off = sdk.on('order.fired', (e) => envelopes.push(e));
-    await sleep(150);
+    const offReady = sdk.on(
+      { types: ['event', 'subscribed'], events: ['order.fired'] },
+      (envelope) => {
+        if (envelope.type === 'subscribed') subscribed = true;
+      }
+    );
+    await waitFor(() => (subscribed ? true : undefined));
 
     await sdk.fireEvent('order.fired', { payload: { z: 1 } });
 
     const envelope = await waitFor(() => envelopes[0]);
     expect(envelope.type).toBe('event');
     expect(envelope.event?.name).toBe('order.fired');
+    offReady();
     off();
   });
 
@@ -211,8 +208,12 @@ describe('Async API Integration', () => {
   */
   it('should stream consumer envelopes via sdk.on', async () => {
     const envelopes: Array<{ type: string; consumer?: { action?: string } }> = [];
-    const off = sdk.on({ types: 'consumer' }, (e) => envelopes.push(e));
-    await sleep(150);
+    let subscribed = false;
+    const off = sdk.on({ types: ['consumer', 'subscribed'] }, (envelope) => {
+      if (envelope.type === 'subscribed') subscribed = true;
+      else envelopes.push(envelope);
+    });
+    await waitFor(() => (subscribed ? true : undefined));
 
     const consumer = await connectAsyncConsumer(server.baseUrl, CHANNEL);
 
@@ -221,6 +222,47 @@ describe('Async API Integration', () => {
     expect(envelope?.consumer?.action).toBe('connected');
     off();
     consumer.close();
+  });
+
+  /*
+  Scenario: Rejecting reply-only conditions on wildcard event examples
+  Given a wildcard event builder with only reply-context conditions
+  When push is called
+  Then it rejects with the event-context requirement before touching server state
+  */
+  it('should reject reply-only conditions on wildcard event builders', async () => {
+    await expect(
+      sdk
+        .asyncChannel(CHANNEL)
+        .onEvent(SDKEvent.ANY)
+        .withConditions({ '{$message.payload.kind}': 'ping' })
+        .push({})
+    ).rejects.toThrow('Event examples require an event-context condition');
+  });
+
+  /*
+  Scenario: Treating an empty event selector as a wildcard end-to-end
+  Given a management stream subscribed with an empty event selector
+  When fireEvent fires an arbitrary event
+  Then the subscription receives the event envelope
+  */
+  it('should treat an empty event selector as wildcard end-to-end', async () => {
+    const envelopes: Array<{ type: string; event?: { name?: string } }> = [];
+    let subscribed = false;
+    const off = sdk.onEvent('', (envelope) => envelopes.push(envelope));
+    const offReady = sdk.on({ types: ['event', 'subscribed'] }, (envelope) => {
+      if (envelope.type === 'subscribed') subscribed = true;
+    });
+    await waitFor(() => (subscribed ? true : undefined));
+
+    await sdk.fireEvent('wildcard.empty.selector', { payload: { ok: true } });
+
+    const envelope = await waitFor(() =>
+      envelopes.find((item) => item.event?.name === 'wildcard.empty.selector')
+    );
+    expect(envelope.type).toBe('event');
+    offReady();
+    off();
   });
 
   /*
@@ -280,16 +322,17 @@ describe('Async API Integration', () => {
     for (const consumer of await sdk.getConsumerList(CHANNEL)) {
       await consumer.disconnect();
     }
-    await sleep(50);
+    await waitFor(async () => {
+      const remaining = await sdk.getConsumerList(CHANNEL);
+      return remaining.length === 0 ? true : undefined;
+    });
 
     const first = await connectAsyncConsumer(server.baseUrl, CHANNEL);
-    let firstId = '';
-    const deadline = Date.now() + 2000;
-    while (!firstId && Date.now() < deadline) {
+    const firstId = await waitFor(async () => {
       const list = await sdk.getConsumerList(CHANNEL);
-      firstId = list[0]?.connectionId ?? '';
-      if (!firstId) await sleep(20);
-    }
+      const id = list[0]?.connectionId;
+      return id ? id : undefined;
+    });
     expect(firstId).toBeTruthy();
     const second = await connectAsyncConsumer(server.baseUrl, CHANNEL);
 
@@ -311,7 +354,11 @@ describe('Async API Integration', () => {
       (m) => (m as { kind?: string }).kind === 'targeted'
     );
     expect(received).toEqual({ kind: 'targeted' });
-    await sleep(250);
+    await expectNoViolation(
+      () => second.messages().length > 0,
+      'Non-targeted consumer received a message',
+      250
+    );
     expect(second.messages()).toEqual([]);
 
     await sdk.deleteExample(id);
@@ -360,5 +407,83 @@ describe('Async API Integration', () => {
 
     await sdk.deleteExample(id);
     offStream();
+  });
+
+  /*
+  Scenario: Filtering event envelopes by event name and type
+  Given a stream subscribed to matching event-name globs and the event type
+  When a non-matching event and then a matching event fire
+  Then only the matching event envelope is delivered
+  */
+  it('should deliver only matching event names', async () => {
+    const envelopes: Array<{ type: string; event?: { name?: string } }> = [];
+    let resolveReady: (() => void) | undefined;
+    const ready = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
+    const off = sdk.on(
+      { types: ['event', 'subscribed'], events: ['filter.match.*'] },
+      (envelope) => {
+        if (envelope.type === 'subscribed') {
+          resolveReady?.();
+        } else if (envelope.type === 'event') {
+          envelopes.push(envelope);
+        }
+      }
+    );
+    await ready;
+
+    await sdk.fireEvent('filter.other', { payload: { kind: 'ignored' } });
+    await sdk.fireEvent('filter.match.one', { payload: { kind: 'matched' } });
+
+    const envelope = await waitFor(() =>
+      envelopes.find((item) => item.event?.name === 'filter.match.one')
+    );
+    expect(envelope.type).toBe('event');
+    expect(envelopes.map((item) => item.event?.name)).toEqual(['filter.match.one']);
+    off();
+  });
+
+  /*
+  Scenario: Filtering push envelopes by channel
+  Given a stream subscribed to one channel's push envelopes
+  When non-matching and matching event examples emit push envelopes
+  Then only the matching channel push envelope is delivered
+  */
+  it('should deliver only matching channel push envelopes', async () => {
+    const pushes: Array<{ channel?: string; payload?: unknown }> = [];
+    let resolveReady: (() => void) | undefined;
+    const ready = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
+    const off = sdk.on({ types: ['push', 'subscribed'], channels: [CHANNEL] }, (envelope) => {
+      if (envelope.type === 'subscribed') {
+        resolveReady?.();
+      } else if (envelope.type === 'push') {
+        pushes.push(envelope.push);
+      }
+    });
+    await ready;
+
+    const otherId = await sdk
+      .asyncChannel(OTHER_CHANNEL)
+      .onEvent('filter.channel.other')
+      .push({ kind: 'ignored' });
+    const matchedId = await sdk
+      .asyncChannel(CHANNEL)
+      .onEvent('filter.channel.matched')
+      .push({ kind: 'matched' });
+
+    await sdk.fireEvent('filter.channel.other', { payload: {} });
+    await sdk.fireEvent('filter.channel.matched', { payload: {} });
+
+    const push = await waitFor(() =>
+      pushes.find((item) => (item.payload as { kind?: string } | undefined)?.kind === 'matched')
+    );
+    expect(push.channel).toBe(CHANNEL);
+    expect(pushes.map((item) => (item.payload as { kind?: string }).kind)).toEqual(['matched']);
+    await sdk.deleteExample(otherId);
+    await sdk.deleteExample(matchedId);
+    off();
   });
 });

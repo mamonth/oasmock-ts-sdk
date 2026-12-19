@@ -1,3 +1,4 @@
+import { OASMockValidationError } from '../errors';
 import type { IExampleIds } from '../types';
 
 /**
@@ -16,6 +17,9 @@ export class ExampleIdStore implements IExampleIds {
   }
 
   add(id: string): this {
+    if (!id) {
+      throw new OASMockValidationError('Example ID is required');
+    }
     this.ids.add(id);
     return this;
   }

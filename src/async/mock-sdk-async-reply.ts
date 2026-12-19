@@ -1,7 +1,6 @@
-import { validateReplyConditions } from './internal/async-conditions';
-import { resolveDropKind } from './internal/async-request';
-import { resolveDelayMs, resolveTtlSeconds } from './internal/duration';
-import type { MockSDK } from './mock-sdk';
+import { resolveDropKind } from '../internal/async-request';
+import { resolveDelayMs } from '../internal/duration';
+import type { MockSDK } from '../mock-sdk';
 import type {
   IAsyncReplyExample,
   IAsyncReplyResponse,
@@ -9,7 +8,7 @@ import type {
   TAsyncProtocol,
   TDropKind,
   TDuration,
-} from './types';
+} from '../types';
 
 /**
  * Builder for dynamic AsyncAPI reply examples. Created via
@@ -19,7 +18,7 @@ import type {
  */
 export class MockSDKAsyncReplyExample implements IAsyncReplyExample {
   private readonly conditions: TAsyncConditions = {};
-  private delay?: number;
+  private delay?: TDuration;
   private drop?: TDropKind;
 
   constructor(
@@ -40,7 +39,7 @@ export class MockSDKAsyncReplyExample implements IAsyncReplyExample {
    * Delays the reply write after matching.
    */
   withDelay(timer: TDuration): this {
-    this.delay = resolveDelayMs(timer);
+    this.delay = timer;
     return this;
   }
 
@@ -48,7 +47,7 @@ export class MockSDKAsyncReplyExample implements IAsyncReplyExample {
    * Drops the transport instead of writing a reply.
    */
   withDrop(drop: TDropKind): this {
-    this.drop = resolveDropKind(drop);
+    this.drop = drop;
     return this;
   }
 
@@ -71,18 +70,17 @@ export class MockSDKAsyncReplyExample implements IAsyncReplyExample {
     once: boolean | undefined
   ): Promise<string> {
     const conditions = Object.keys(this.conditions).length > 0 ? { ...this.conditions } : undefined;
-    validateReplyConditions(conditions, this.protocol);
 
     return this.sdk.addAsyncExample({
       channel: this.channel,
       protocol: this.protocol,
       conditions,
-      delay: this.delay,
+      delay: this.delay !== undefined ? resolveDelayMs(this.delay) : undefined,
       code: responseData.code,
       headers: responseData.headers,
-      drop: this.drop,
+      drop: this.drop !== undefined ? resolveDropKind(this.drop) : undefined,
       once,
-      ttl: responseData.ttl !== undefined ? resolveTtlSeconds(responseData.ttl) : undefined,
+      ttl: responseData.ttl,
       validate: responseData.validate,
       payload: responseData.body,
     });

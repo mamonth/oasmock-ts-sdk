@@ -1,14 +1,15 @@
 /**
  * Public SDK entry point: MockSDK plus its supporting types.
  */
-export { OASMockApiError } from './client/http';
+
+export { MockSDKAsyncChannel } from './async/mock-sdk-async-channel';
+export { MockSDKAsyncEventExample, MockSDKAsyncExample } from './async/mock-sdk-async-example';
+export { MockSDKAsyncReplyExample } from './async/mock-sdk-async-reply';
+export { MockSDKConsumer } from './async/mock-sdk-consumer';
+export { ManagementStream } from './async/mock-sdk-stream';
+export { OASMockApiError, OASMockValidationError } from './errors';
 export { MockSDK } from './mock-sdk';
-export { MockSDKAsyncChannel } from './mock-sdk-async-channel';
-export { MockSDKAsyncEventExample, MockSDKAsyncExample } from './mock-sdk-async-example';
-export { MockSDKAsyncReplyExample } from './mock-sdk-async-reply';
-export { MockSDKConsumer } from './mock-sdk-consumer';
 export { MockSDKRequest } from './mock-sdk-request';
-export { ManagementStream } from './mock-sdk-stream';
 export type {
   CookieRecord,
   HeaderRecord,
@@ -22,6 +23,7 @@ export type {
   IClearExamplesOptions,
   IConsumer,
   IConsumerEnvelope,
+  IConsumerStream,
   IDisconnectOptions,
   IEventEnvelope,
   IExampleCleanupResult,
@@ -40,6 +42,7 @@ export type {
   IResponseEnvelope,
   IScheduleEnvelope,
   IStateApi,
+  IStreamDebugRecord,
   IStreamEnvelopeMap,
   IStreamFilters,
   ISubscribedEnvelope,
@@ -57,6 +60,8 @@ export type {
   TStateSnapshot,
   TStateValues,
   TStateWriteValue,
+  TStreamDebugLogger,
+  TStreamDebugReason,
   TStreamHostType,
   TWebSocketFactory,
   Unsubscribe,

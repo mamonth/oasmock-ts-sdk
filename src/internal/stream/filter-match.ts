@@ -1,8 +1,6 @@
 import type { IManageEnvelope } from '../../types';
 import {
   extractEnvelopeChannel,
-  extractEnvelopeOwnRequestContext,
-  extractEnvelopeRequestId,
   resolveCanonicalEnvelopeType,
   resolveEnvelopeProtocol,
   resolveEnvelopeRequestContext,
@@ -17,23 +15,53 @@ function matchesAnyValue(patterns: string[], value: string, glob: boolean): bool
   return patterns.some((pattern) => (glob ? matchGlob(pattern, value) : pattern === value));
 }
 
-function bodyFieldValue(body: unknown, rawBody: string | undefined, field: string): unknown {
-  if (body && typeof body === 'object' && !Array.isArray(body)) {
-    let current: unknown = body;
-    for (const segment of field.split('.')) {
-      if (!current || typeof current !== 'object') return undefined;
-      current = (current as Record<string, unknown>)[segment];
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseFieldPath(field: string): string[] {
+  const segments: string[] = [];
+  let current = '';
+  for (let index = 0; index < field.length; index += 1) {
+    const char = field[index];
+    if (char === '\\' && field[index + 1] === '.') {
+      current += '.';
+      index += 1;
+    } else if (char === '.') {
+      segments.push(current);
+      current = '';
+    } else {
+      current += char;
     }
-    if (current !== undefined) return current;
+  }
+  segments.push(current);
+  return segments;
+}
+
+function readNestedField(body: Record<string, unknown>, segments: string[]): unknown {
+  let current: unknown = body;
+  for (const segment of segments) {
+    if (!current || typeof current !== 'object') return undefined;
+    current = (current as Record<string, unknown>)[segment];
+  }
+  return current;
+}
+
+function bodyFieldValue(body: unknown, rawBody: string | undefined, field: string): unknown {
+  const path = parseFieldPath(field);
+  if (isRecord(body)) {
+    const nested = readNestedField(body, path);
+    if (nested !== undefined) return nested;
   }
 
+  const literalKey = path.join('.');
   const candidate = typeof body === 'string' ? body : rawBody;
   if (typeof candidate === 'string' && candidate.length > 0) {
     const params = new URLSearchParams(candidate);
-    if (params.has(field)) return params.get(field) ?? undefined;
+    if (params.has(literalKey)) return params.get(literalKey) ?? undefined;
   }
-  if (body && typeof body === 'object' && !Array.isArray(body)) {
-    return (body as Record<string, unknown>)[field];
+  if (isRecord(body)) {
+    return body[literalKey];
   }
   return undefined;
 }
@@ -160,14 +188,4 @@ export function matchesStreamFilters(
   }
 
   return true;
-}
-
-export function extractRequestContext(
-  envelope: IManageEnvelope
-): IStreamRequestContext | undefined {
-  return extractEnvelopeOwnRequestContext(envelope);
-}
-
-export function extractRequestId(envelope: IManageEnvelope): string | undefined {
-  return extractEnvelopeRequestId(envelope);
 }

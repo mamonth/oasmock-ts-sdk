@@ -8,6 +8,11 @@ TypeScript/JavaScript SDK for programmatic interaction with the [OASMock](https:
 npm install oasmock-sdk
 ```
 
+## Compatibility
+
+- Requires OASMock server `oasmock >= 0.1.3`; older OASMock versions are unsupported.
+- This SDK release is v2.0.0 and includes breaking SDK API and behavior changes relative to the v0.1.x baseline, including the `THistoryMethod` widening, server-optional history item fields, stream type and behavior changes, stricter client-side validation (`OASMockValidationError` for local validation; state operators are validated locally), and HTTP error behavior (`OASMockApiError` for server validation/API errors; `deleteExample`/`clearExamples` continue to treat `404` as already removed).
+
 ## Basic Usage
 
 ```typescript
@@ -117,7 +122,8 @@ await qaA?.push([{ orderId: 'grid-1' }])  // arrays/scalars delivered verbatim
 // Management notification stream (lazy WebSocket)
 const off = mockSDK.onType('push', ({ push }) => console.log(push.channel, push.payload))
 const offEvents = mockSDK.onEvent('user.created', ({ event }) => console.log(event.name))
-off()  // unsubscribe; the connection closes when its last handler is removed
+off()        // unsubscribe; the connection closes when its last handler is removed
+offEvents()  // unsubscribe the event subscription too
 ```
 
 ### v0.1.3 features
@@ -126,7 +132,8 @@ off()  // unsubscribe; the connection closes when its last handler is removed
 
 ```typescript
 // Write state with path-aware keys and operators; omit namespace for the empty namespace.
-// Namespaces are raw schema prefixes: '/v1' stays '/v1' (trailing slashes are trimmed)
+// Namespaces are raw schema prefixes: '/v1' stays '/v1' (trailing slashes are trimmed).
+// Malformed operator shapes are rejected locally with OASMockValidationError.
 await mockSDK.state.set(
   {
     greeting: 'hello',
@@ -139,8 +146,8 @@ await mockSDK.state.set(
 
 const namespaceState = await mockSDK.state.get('/v1')
 const allState = await mockSDK.state.list()
-await mockSDK.state.clear()      // clears the empty namespace
-await mockSDK.state.clear('/v1')
+await mockSDK.state.clearNamespace()      // clears the empty namespace
+await mockSDK.state.clearNamespace('/v1')
 await mockSDK.state.clearAll()
 ```
 
@@ -194,6 +201,27 @@ const page = await mockSDK.getRequestList({
 const older = await mockSDK.getRequestList({ fromSeq: page.at(-1)?.seq, limit: 50 })
 ```
 
+> **Breaking change (v0.1.3)**: `IRequestHistoryItem.method` is now
+> `THistoryMethod = TMethod | 'async'`, and history item fields that the server
+> schema marks optional (`ts`, `url`, `method`, `headers`) are optional instead of
+> being filled with invented defaults. AsyncAPI exchanges return `'async'`.
+> Narrow before assigning to `TMethod`, indexing `Record<TMethod, ...>`, or
+> exhausting HTTP verbs:
+>
+> ```typescript
+> import type { THistoryMethod, TMethod } from 'oasmock-sdk'
+>
+> const isHttpMethod = (method: THistoryMethod): method is TMethod => method !== 'async'
+>
+> if (request.method !== undefined && isHttpMethod(request.method)) {
+>   const method: TMethod = request.method
+> } else {
+>   // request.method === 'async' or omitted by the server
+> }
+> ```
+>
+> See [History method migration](docs/api.md#history-method-migration) for full examples.
+
 #### Live management stream filters
 
 ```typescript
@@ -212,12 +240,16 @@ offReady()
 offExample()
 ```
 
-The stream sends a `subscribed` control frame first, carries a global `seq` on
-domain envelopes, and has no replay. Readiness is per filter-set connection:
+The stream sends a `subscribed` control frame first (no `seq`), has no replay, and
+domain envelopes carry an optional, sparse global `seq` when one is assigned
+(`IEventEnvelope`, `IPushEnvelope`, and the other domain envelopes declare `seq?: number`).
+Malformed inbound frames are ignored without throwing or interrupting delivery; configure
+`onStreamDebug` to observe ignored-frame diagnostic records. Readiness is per filter-set connection:
 `sdk.onType('subscribed', ...)` does not imply that other filter sockets are ready;
 include `'subscribed'` in the same filter set's `types` to await that connection.
 Server rejection of malformed examples (`400`/`413`) now surfaces the server
-error message through `OASMockApiError`.
+error message through `OASMockApiError`. Call `mockSDK.close()` (or `dispose()`) to close
+all management-stream sockets opened by the instance.
 
 ### HTTPS / TLS
 
@@ -241,8 +273,15 @@ for self-signed certificates.
 - Server-side options such as raw WebSocket keepalive (`--ws-read-idle`,
   `x-ws-*`), global `--delay`, and RPC procedure-path routing are configured on
   the OASMock server; see the upstream OASMock docs for flags and spec extensions.
-- All SDK delay options — including `fireEvent()` and `pushToChannel()` — enforce
-  a `0..86400000 ms` (24h) client-side bound as an SDK design decision.
+- Example/reply delays enforce a `0..86400000 ms` (24h) client-side bound;
+  `fireEvent()` and `pushToChannel()` accept any non-negative whole-millisecond
+  delivery delay (no 24h cap).
+- Local input validation rejects with `OASMockValidationError`; server/API
+  failures reject with `OASMockApiError` (including delete failures), and
+  `clearExamples()` reports per-example failures in an `AggregateError`.
+- `IMockSDKOptions` accepts a custom `fetch` for HTTP transport and an
+  `onStreamDebug` hook for ignored malformed stream frames. Async example
+  builders validate delay/drop at terminal `push`/`respondWith` calls.
 
 ## API Reference
 

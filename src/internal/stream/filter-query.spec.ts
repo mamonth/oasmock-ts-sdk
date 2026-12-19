@@ -124,4 +124,37 @@ describe('stream filter query projection', () => {
 
     expect(query).toBe('types=request.*&body.user.name=Ada&query.page=1,2');
   });
+
+  /*
+  Scenario: Recognizing patterns that cover request.accepted
+  Given a response subscription whose types already match request.accepted exactly or via glob
+  When buildStreamQuery builds the connect query
+  Then request.* capture is not injected
+  */
+  it.each([
+    ['request.accepted', 'request.accepted'],
+    ['request.*', 'request.*'],
+    ['request.a*', 'request.a*'],
+    ['request*', 'request*'],
+  ])('should not inject request capture for %s', (pattern, expected) => {
+    const filters: INormalizedStreamFilters = { types: ['response', pattern] };
+
+    const query = buildStreamQuery(filters);
+
+    expect(query).toBe(`types=response.*,${expected}`);
+  });
+
+  /*
+  Scenario: Injecting request capture for non-request.accepted patterns
+  Given a response subscription with a request type pattern that does not cover request.accepted
+  When buildStreamQuery builds the connect query
+  Then request.* capture is still injected for correlated context
+  */
+  it('should inject request capture for non-covering request patterns', () => {
+    const filters: INormalizedStreamFilters = { types: ['response', 'request.other'] };
+
+    const query = buildStreamQuery(filters);
+
+    expect(query).toBe('types=response.*,request.other,request.*');
+  });
 });

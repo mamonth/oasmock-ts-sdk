@@ -168,4 +168,5 @@ export function expandQueryTypePattern(pattern: string): string {
   return metadata?.expandQueryType ? `${pattern}.*` : pattern;
 }
 
+export const REQUEST_ACCEPTED_TYPE = 'request.accepted';
 export const REQUEST_CAPTURE_TYPE = expandQueryTypePattern('request');

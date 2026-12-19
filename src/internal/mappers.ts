@@ -5,6 +5,7 @@ import type {
   NewExampleRequestAsync,
 } from '../client/generated/types.gen';
 import { DEFAULT_RESPONSE_CODE } from '../constants';
+import { OASMockValidationError } from '../errors';
 import type {
   IAsyncExampleRequest,
   IGetRequestHistoryOptions,
@@ -12,9 +13,26 @@ import type {
   IResponseData,
 } from '../types';
 import { normalizeAsyncExampleRequest, resolveDropKind } from './async-request';
-import { resolveDelayMs } from './duration';
+import { parseDurationToMs, resolveDelayMs, resolveTtlSeconds } from './duration';
 
 export { resolveDropKind } from './async-request';
+
+/**
+ * Normalizes response headers into a single string value per header, joining
+ * multi-value headers with ', ' while preserving key order.
+ */
+function normalizeHeaders(
+  headers?: Record<string, string | string[]>
+): Record<string, string> | undefined {
+  if (headers === undefined) return undefined;
+
+  return Object.fromEntries(
+    Object.entries(headers).map(([key, value]) => [
+      key,
+      Array.isArray(value) ? value.join(', ') : value,
+    ])
+  );
+}
 
 /**
  * Maps SDK response data into the wire-format example response object.
@@ -22,7 +40,7 @@ export { resolveDropKind } from './async-request';
 export function mapResponseDataToExampleResponse(data: IResponseData): ExampleResponse {
   return {
     code: data.code ?? DEFAULT_RESPONSE_CODE,
-    headers: data.headers as Record<string, string> | undefined,
+    headers: normalizeHeaders(data.headers),
     body: data.body,
   };
 }
@@ -42,7 +60,7 @@ export function mapConditionsToAddExampleRequest(
     method,
     once: once ?? responseData.once,
     validate: validate ?? responseData.validate,
-    ...(responseData.ttl !== undefined ? { ttl: responseData.ttl } : {}),
+    ...(responseData.ttl !== undefined ? { ttl: resolveTtlSeconds(responseData.ttl) } : {}),
     ...(responseData.delay !== undefined ? { delay: resolveDelayMs(responseData.delay) } : {}),
     ...(responseData.drop !== undefined ? { drop: resolveDropKind(responseData.drop) } : {}),
     conditions:
@@ -72,6 +90,7 @@ export function mapAsyncExampleToRequest(params: IAsyncExampleRequest): NewExamp
     validate,
     payload,
   } = normalizeAsyncExampleRequest(params);
+  const normalizedHeaders = normalizeHeaders(headers);
   return {
     channel,
     ...(protocol !== undefined ? { protocol } : {}),
@@ -87,7 +106,7 @@ export function mapAsyncExampleToRequest(params: IAsyncExampleRequest): NewExamp
     ...(validate !== undefined ? { validate } : {}),
     response: {
       code: code ?? DEFAULT_RESPONSE_CODE,
-      ...(headers !== undefined ? { headers: headers as Record<string, string> } : {}),
+      ...(normalizedHeaders !== undefined ? { headers: normalizedHeaders } : {}),
       body: payload as ExampleResponse['body'],
     },
   };
@@ -123,16 +142,27 @@ export function mapHistoryOptionsToGetRequestsData(
     time_till: typeof till === 'string' ? parseRelativeTime(till) : till,
   };
 
-  for (const [field, value] of Object.entries(bodyFields ?? {})) {
-    query[`body.${field}`] = Array.isArray(value) ? [...value] : value;
-  }
-  for (const [field, value] of Object.entries(queryFields ?? {})) {
-    query[`query.${field}`] = Array.isArray(value) ? [...value] : value;
-  }
+  assignFieldFilters(query, 'body', bodyFields);
+  assignFieldFilters(query, 'query', queryFields);
 
   return Object.fromEntries(
     Object.entries(query).filter(([_, v]) => v !== undefined)
   ) as GetRequestsData['query'];
+}
+
+function assignFieldFilters(
+  query: Record<string, unknown>,
+  prefix: 'body' | 'query',
+  fields?: Record<string, string>
+): void {
+  for (const [field, value] of Object.entries(fields ?? {})) {
+    if (typeof value !== 'string') {
+      throw new OASMockValidationError(
+        `Invalid ${prefix} field filter "${field}": filters must be string values`
+      );
+    }
+    query[`${prefix}.${field}`] = value;
+  }
 }
 
 /**
@@ -141,34 +171,17 @@ export function mapHistoryOptionsToGetRequestsData(
 function parseRelativeTime(relative: string | undefined): number | undefined {
   if (!relative) return undefined;
 
-  const now = Date.now();
-  const match = relative.match(/^([+-]?)(\d+)([smhd])$/);
-  if (!match) {
-    throw new Error(
+  const sign = relative.startsWith('-') ? -1 : 1;
+  const body = relative.startsWith('-') || relative.startsWith('+') ? relative.slice(1) : relative;
+  let offset: number;
+
+  try {
+    offset = parseDurationToMs(body);
+  } catch {
+    throw new OASMockValidationError(
       `Invalid relative time format: ${relative}. Expected format like '-10s', '+2h'`
     );
   }
 
-  const [, sign, amount, unit] = match;
-  // amount and unit are guaranteed by regex pattern
-  const value = parseInt(amount as string, 10);
-  let multiplier = 1000; // seconds
-
-  switch (unit as string) {
-    case 's':
-      multiplier = 1000;
-      break;
-    case 'm':
-      multiplier = 1000 * 60;
-      break;
-    case 'h':
-      multiplier = 1000 * 60 * 60;
-      break;
-    case 'd':
-      multiplier = 1000 * 60 * 60 * 24;
-      break;
-  }
-
-  const offset = value * multiplier;
-  return sign === '-' ? now - offset : now + offset;
+  return Date.now() + sign * offset;
 }

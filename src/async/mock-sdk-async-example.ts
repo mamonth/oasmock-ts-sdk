@@ -1,22 +1,21 @@
-import { validateEventConditions } from './internal/async-conditions';
-import { resolveDelayMs, resolveTtlSeconds } from './internal/duration';
-import type { MockSDK } from './mock-sdk';
-import type {
-  IAsyncEventExample,
-  IAsyncExample,
-  IAsyncPushOptions,
-  TAsyncConditions,
-  TAsyncProtocol,
-  TDuration,
-} from './types';
+import { OASMockValidationError } from '../errors';
+import { referencesEventContext } from '../internal/async-conditions';
+import { resolveDelayMs } from '../internal/duration';
+import type { MockSDK } from '../mock-sdk';
+import {
+  type IAsyncEventExample,
+  type IAsyncExample,
+  type IAsyncPushOptions,
+  SDKEvent,
+  type TAsyncConditions,
+  type TAsyncProtocol,
+  type TDuration,
+} from '../types';
 
 type AsyncTrigger = { kind: 'event'; name?: string } | { kind: 'interval'; interval: number };
 
-/** Sentinel for SDKEvent.ANY: no identity pin, conditions must supply event context. */
-const ANY_IDENTITY = '*';
-
 function isWildcardIdentity(name: string | undefined): boolean {
-  return name === undefined || name === ANY_IDENTITY;
+  return name === undefined || name === SDKEvent.ANY;
 }
 
 /**
@@ -25,7 +24,7 @@ function isWildcardIdentity(name: string | undefined): boolean {
  */
 export class MockSDKAsyncExample implements IAsyncExample {
   protected readonly conditions: TAsyncConditions = {};
-  protected delay?: number;
+  protected delay?: TDuration;
 
   constructor(
     protected readonly sdk: MockSDK,
@@ -41,7 +40,9 @@ export class MockSDKAsyncExample implements IAsyncExample {
    */
   withConditions(conditions: TAsyncConditions): this {
     if (this.trigger.kind === 'interval') {
-      throw new Error('Interval examples are single-trigger and cannot have conditions');
+      throw new OASMockValidationError(
+        'Interval examples are single-trigger and cannot have conditions'
+      );
     }
     Object.assign(this.conditions, conditions);
     return this;
@@ -52,17 +53,19 @@ export class MockSDKAsyncExample implements IAsyncExample {
    */
   async push(payload: unknown, opts: IAsyncPushOptions = {}): Promise<string> {
     const conditions = this.toConditions();
-    if (this.trigger.kind === 'event') {
-      validateEventConditions(conditions, this.trigger.name, this.protocol);
+    if (this.trigger.kind === 'event' && !referencesEventContext(conditions)) {
+      throw new OASMockValidationError(
+        'Event examples require an event-context condition (e.g. {$event.name}, {$event.data}, or {$event.<field>})'
+      );
     }
     return this.sdk.addAsyncExample({
       channel: this.channel,
       protocol: this.protocol,
       conditions,
       interval: this.trigger.kind === 'interval' ? this.trigger.interval : undefined,
-      delay: this.delay,
+      delay: this.delay !== undefined ? resolveDelayMs(this.delay) : undefined,
       once: opts.once,
-      ttl: opts.ttl !== undefined ? resolveTtlSeconds(opts.ttl) : undefined,
+      ttl: opts.ttl,
       validate: opts.validate,
       payload,
     });
@@ -90,7 +93,7 @@ export class MockSDKAsyncEventExample extends MockSDKAsyncExample implements IAs
    * Delays emission after the event fires.
    */
   withDelay(timer: TDuration): this {
-    this.delay = resolveDelayMs(timer);
+    this.delay = timer;
     return this;
   }
 

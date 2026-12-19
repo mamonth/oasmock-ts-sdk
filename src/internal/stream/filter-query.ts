@@ -1,5 +1,6 @@
 import {
   expandQueryTypePattern,
+  REQUEST_ACCEPTED_TYPE,
   REQUEST_CAPTURE_TYPE,
   REQUEST_CONTEXT_CAPTURE_TARGETS,
 } from './envelope-metadata';
@@ -34,9 +35,7 @@ function needsRequestContext(filters: INormalizedStreamFilters): boolean {
 
 function coversRequestEnvelopes(types: string[]): boolean {
   return types.some(
-    (type) =>
-      type === REQUEST_CAPTURE_TYPE ||
-      (matchGlob(type, 'request') && matchGlob(type, 'request.accepted'))
+    (type) => type === REQUEST_CAPTURE_TYPE || matchGlob(type, REQUEST_ACCEPTED_TYPE)
   );
 }
 

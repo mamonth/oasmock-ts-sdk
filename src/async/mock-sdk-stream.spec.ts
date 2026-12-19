@@ -6,8 +6,8 @@ Then the socket connects lazily, dispatches to matching handlers, and closes whe
 */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { WebSocketLike } from '../types';
 import { ManagementStream } from './mock-sdk-stream';
-import type { WebSocketLike } from './types';
 
 class FakeSocket implements WebSocketLike {
   readonly url: string;
@@ -215,18 +215,213 @@ describe('ManagementStream', () => {
   });
 
   /*
-  Scenario: Ignoring malformed envelopes
-  Given an active subscription
-  When a non-JSON message arrives
-  Then handlers are not invoked
+  Scenario: Reporting invalid JSON frames through the debug hook without dropping dispatch
+  Given an active push subscription with onStreamError and onStreamDebug hooks
+  When a non-JSON message arrives and then a valid push arrives
+  Then the debug hook receives an invalid-json record, the error hook is not called,
+  the socket stays open, and the valid push is dispatched
   */
-  it('should ignore malformed messages', () => {
+  it('should report invalid JSON messages through the debug hook and keep dispatching', () => {
+    const onError = vi.fn();
+    const onDebug = vi.fn();
+    const debugStream = new ManagementStream(
+      'ws://localhost:19191/_mock/stream',
+      (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      onError,
+      onDebug
+    );
     const handler = vi.fn();
-    stream.onEventName('user.created', handler);
+    debugStream.subscribe({ types: 'push' }, handler);
 
-    sockets[0].emit('message', { data: 'not-json' });
+    const socket = sockets[0];
+    expect(() => socket.emit('message', { data: 'not-json' })).not.toThrow();
 
     expect(handler).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(onDebug).toHaveBeenCalledTimes(1);
+    const record = onDebug.mock.calls[0]?.[0];
+    expect(record).toEqual(
+      expect.objectContaining({
+        event: 'inbound-frame-ignored',
+        reason: 'invalid-json',
+        message: expect.any(String),
+        data: 'not-json',
+        error: expect.any(Error),
+      })
+    );
+    expect(socket.closed).toBe(false);
+
+    socket.emit('message', {
+      data: JSON.stringify({ type: 'push', push: { channel: 'c' } }),
+    });
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  /*
+  Scenario: Reporting non-string frame data through the debug hook
+  Given an active push subscription with onStreamError and onStreamDebug hooks
+  When a frame event with non-string data arrives
+  Then the debug hook receives an unsupported-data record and the error hook is not called
+  */
+  it('should report non-string frame data through the debug hook', () => {
+    const onError = vi.fn();
+    const onDebug = vi.fn();
+    const debugStream = new ManagementStream(
+      'ws://localhost:19191/_mock/stream',
+      (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      onError,
+      onDebug
+    );
+    const handler = vi.fn();
+    debugStream.subscribe({ types: 'push' }, handler);
+
+    const socket = sockets[0];
+    const data = { type: 'push', push: { channel: 'c' } };
+    expect(() => socket.emit('message', { data })).not.toThrow();
+
+    expect(handler).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(onDebug).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'inbound-frame-ignored',
+        reason: 'unsupported-data',
+        message: expect.any(String),
+        data,
+      })
+    );
+    expect(socket.closed).toBe(false);
+  });
+
+  /*
+  Scenario: Reporting malformed JSON-valid frames through the debug hook without dropping dispatch
+  Given an active push subscription with onStreamError and onStreamDebug hooks
+  When a malformed JSON-valid frame arrives
+  Then the debug hook receives an invalid-envelope record, the error hook is not called,
+  the socket stays open, and a later valid push is dispatched
+  */
+  it.each<[string, string]>([
+    ['null', 'null'],
+    ['scalar', '42'],
+    ['array', '[]'],
+    ['missing response payload', '{"type":"response"}'],
+    ['missing event payload', '{"type":"event"}'],
+    ['unknown type', '{"type":"unknown"}'],
+    ['non-object payload', '{"type":"push","push":"x"}'],
+  ])('should report malformed %s frames through the debug hook and keep dispatching', (_name, payload) => {
+    const onError = vi.fn();
+    const onDebug = vi.fn();
+    const debugStream = new ManagementStream(
+      'ws://localhost:19191/_mock/stream',
+      (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      onError,
+      onDebug
+    );
+    const handler = vi.fn();
+    debugStream.subscribe({ types: 'push' }, handler);
+
+    const socket = sockets[0];
+    expect(() => socket.emit('message', { data: payload })).not.toThrow();
+    expect(handler).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(onDebug).toHaveBeenCalledTimes(1);
+    const record = onDebug.mock.calls[0]?.[0];
+    expect(record).toEqual(
+      expect.objectContaining({
+        event: 'inbound-frame-ignored',
+        reason: 'invalid-envelope',
+        message: expect.any(String),
+        data: JSON.parse(payload),
+      })
+    );
+    expect(socket.closed).toBe(false);
+
+    socket.emit('message', {
+      data: JSON.stringify({ type: 'push', push: { channel: 'c' } }),
+    });
+
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  /*
+  Scenario: Reporting repeated malformed frames through the debug hook
+  Given an active push subscription with onStreamError and onStreamDebug hooks
+  When invalid JSON, invalid envelope, and non-string data frames arrive in sequence
+  Then each ignored frame emits its own debug record and the error hook is not called
+  */
+  it('should report repeated malformed frames through the debug hook', () => {
+    const onError = vi.fn();
+    const onDebug = vi.fn();
+    const debugStream = new ManagementStream(
+      'ws://localhost:19191/_mock/stream',
+      (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      onError,
+      onDebug
+    );
+    debugStream.subscribe({ types: 'push' }, vi.fn());
+
+    const socket = sockets[0];
+    socket.emit('message', { data: 'still-not-json' });
+    socket.emit('message', { data: JSON.stringify({ type: 'response' }) });
+    socket.emit('message', { data: 42 });
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(onDebug).toHaveBeenCalledTimes(3);
+    expect(onDebug.mock.calls.map(([record]) => record.reason)).toEqual([
+      'invalid-json',
+      'invalid-envelope',
+      'unsupported-data',
+    ]);
+  });
+
+  /*
+  Scenario: Ignoring exceptions thrown by the onStreamDebug hook
+  Given an onStreamDebug hook that throws and an active subscription
+  When a malformed frame arrives and then a valid frame arrives
+  Then no exception escapes and the valid frame is still dispatched
+  */
+  it('should ignore exceptions thrown by the onStreamDebug hook', () => {
+    const onError = vi.fn();
+    const onDebug = vi.fn(() => {
+      throw new Error('debug boom');
+    });
+    const debugStream = new ManagementStream(
+      'ws://localhost:19191/_mock/stream',
+      (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      onError,
+      onDebug
+    );
+    const handler = vi.fn();
+    debugStream.subscribe({ types: 'push' }, handler);
+
+    const socket = sockets[0];
+    expect(() => socket.emit('message', { data: 'not-json' })).not.toThrow();
+    expect(onDebug).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+
+    socket.emit('message', {
+      data: JSON.stringify({ type: 'push', push: { channel: 'c' } }),
+    });
+    expect(handler).toHaveBeenCalledTimes(1);
   });
 
   /*
@@ -811,6 +1006,29 @@ describe('ManagementStream', () => {
       data: JSON.stringify({ type: 'push', seq: 2, push: { channel: 'c' } }),
     });
     expect(lateHandler).toHaveBeenCalledTimes(1);
+  });
+
+  /*
+  Scenario: Replaying the subscribed frame to a handler subscribed during dispatch
+  Given a subscribed subscription whose handler synchronously adds a late subscribed handler
+  When the subscribed control frame arrives
+  Then the original handler receives it once and the late handler receives the stored frame on the microtask
+  */
+  it('should replay the subscribed frame to a handler subscribed during dispatch', async () => {
+    const lateHandler = vi.fn();
+    const readyHandler = vi.fn(() => {
+      stream.subscribe({ types: ['subscribed'] }, lateHandler);
+    });
+    stream.subscribe({ types: ['subscribed'] }, readyHandler);
+
+    const subscribedEnvelope = { type: 'subscribed', ts: 1 };
+    sockets[0].emit('message', { data: JSON.stringify(subscribedEnvelope) });
+
+    expect(readyHandler).toHaveBeenCalledTimes(1);
+    expect(lateHandler).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(lateHandler).toHaveBeenCalledTimes(1);
+    expect(lateHandler).toHaveBeenCalledWith(subscribedEnvelope);
   });
 
   /*

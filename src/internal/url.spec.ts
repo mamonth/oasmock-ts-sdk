@@ -6,7 +6,8 @@ Then returns URL with /_mock suffix and no duplicate slashes
 */
 
 import { describe, expect, it } from 'vitest';
-import { normalizeBaseUrl, normalizeStateNamespace } from './url';
+import { OASMockValidationError } from '../errors';
+import { normalizeBaseUrl, normalizeStateNamespace, stateNamespacePath } from './url';
 
 describe('normalizeBaseUrl', () => {
   /*
@@ -72,5 +73,50 @@ describe('normalizeStateNamespace', () => {
   it('should map an omitted namespace to empty', () => {
     expect(normalizeStateNamespace()).toBe('');
     expect(normalizeStateNamespace('')).toBe('');
+  });
+
+  /*
+  Scenario: Rejecting URL dot-segment namespaces
+  Given a namespace that normalizes to "." or ".."
+  When normalizeStateNamespace is called
+  Then throws a clear error instead of returning a dot-segment
+  */
+  it.each([
+    '.',
+    '..',
+    './',
+    '../',
+    '/..',
+    'a/../b',
+  ])('should reject dot-segment namespace %s', (namespace) => {
+    expect(() => normalizeStateNamespace(namespace)).toThrow(OASMockValidationError);
+    expect(() => normalizeStateNamespace(namespace)).toThrow(/Invalid state namespace/);
+  });
+});
+
+describe('stateNamespacePath', () => {
+  /*
+  Scenario: Building slash-preserving state paths
+  Given namespaces with slash separators and special characters
+  When stateNamespacePath is called
+  Then preserves slash separators and encodes each segment
+  */
+  it.each([
+    ['/v1', '/state//v1'],
+    ['api/v2', '/state/api/v2'],
+    ['api/a b/c?d#e%', '/state/api/a%20b/c%3Fd%23e%25'],
+  ])('should encode namespace %s into %s', (namespace, expected) => {
+    expect(stateNamespacePath(namespace)).toBe(expected);
+  });
+
+  /*
+  Scenario: Rejecting dot-segment paths
+  Given a namespace containing a URL dot-segment
+  When stateNamespacePath is called
+  Then throws a clear error instead of building an escaping path
+  */
+  it.each(['.', '..', 'a/../b'])('should reject dot-segment namespace %s', (namespace) => {
+    expect(() => stateNamespacePath(namespace)).toThrow(OASMockValidationError);
+    expect(() => stateNamespacePath(namespace)).toThrow(/Invalid state namespace/);
   });
 });

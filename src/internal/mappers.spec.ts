@@ -6,6 +6,7 @@ Then produce correct generated API request structures
 */
 
 import { describe, expect, it, vi } from 'vitest';
+import { OASMockValidationError } from '../errors';
 import {
   mapAsyncExampleToRequest,
   mapConditionsToAddExampleRequest,
@@ -75,6 +76,29 @@ describe('Mappers', () => {
       const result = mapResponseDataToExampleResponse({ body: { message: 'pong' } });
 
       expect(result).toEqual({ code: 200, body: { message: 'pong' } });
+    });
+
+    /*
+    Scenario: Normalizing array response headers
+    Given response data with multi-value and single-value headers
+    When mapResponseDataToExampleResponse is called
+    Then array values are joined with ', ' while preserving header key order
+    */
+    it('should join array headers with comma-space', () => {
+      const result = mapResponseDataToExampleResponse({
+        headers: {
+          'set-cookie': ['a=1', 'b=2'],
+          'x-single': 'value',
+          'x-multi': ['one', 'two'],
+        },
+      });
+
+      expect(result.headers).toEqual({
+        'set-cookie': 'a=1, b=2',
+        'x-single': 'value',
+        'x-multi': 'one, two',
+      });
+      expect(Object.keys(result.headers ?? {})).toEqual(['set-cookie', 'x-single', 'x-multi']);
     });
   });
 
@@ -187,6 +211,30 @@ describe('Mappers', () => {
     });
 
     /*
+    Scenario: Mapping sync ttl duration strings
+    Given response data with a duration string ttl
+    When mapConditionsToAddExampleRequest is called
+    Then ttl is resolved to whole seconds on the wire request
+    */
+    it('should resolve sync ttl duration strings to seconds', () => {
+      const result = mapConditionsToAddExampleRequest({ path: '/test' }, { code: 200, ttl: '1m' });
+
+      expect(result.ttl).toBe(60);
+    });
+
+    /*
+    Scenario: Rejecting invalid sync ttl values
+    Given response data with a sub-second ttl duration string
+    When mapConditionsToAddExampleRequest is called
+    Then throws a validation error
+    */
+    it('should reject invalid sync ttl duration', () => {
+      expect(() =>
+        mapConditionsToAddExampleRequest({ path: '/test' }, { code: 200, ttl: '500ms' })
+      ).toThrow(new OASMockValidationError('ttl must be a whole number of seconds'));
+    });
+
+    /*
     Scenario: Omitting ttl when response data has none
     Given response data without ttl
     When mapConditionsToAddExampleRequest is called
@@ -269,19 +317,31 @@ describe('Mappers', () => {
     Scenario: Omitting empty conditions and optional fields
     Given parameters with no conditions and no extras
     When mapAsyncExampleToRequest is called
-    Then omits conditions and optional fields
+    Then omits conditions and optional fields and includes the default protocol
     */
     it('should omit empty conditions and optional fields', () => {
       const result = mapAsyncExampleToRequest({ channel: '/schema/user/updates', payload: {} });
 
       expect(result).toEqual({
         channel: '/schema/user/updates',
+        protocol: 'ws',
         response: { code: 200, body: {} },
       });
       expect(result.conditions).toBeUndefined();
-      expect(result).not.toHaveProperty('protocol');
       expect(result).not.toHaveProperty('interval');
       expect(result).not.toHaveProperty('delay');
+    });
+
+    /*
+    Scenario: Defaulting omitted protocol to ws
+    Given parameters without a protocol
+    When mapAsyncExampleToRequest is called
+    Then the default ws protocol is emitted on the wire request
+    */
+    it('should include default protocol when omitted', () => {
+      const result = mapAsyncExampleToRequest({ channel: '/schema/user/updates', payload: {} });
+
+      expect(result.protocol).toBe('ws');
     });
 
     /*
@@ -343,6 +403,30 @@ describe('Mappers', () => {
           payload: {},
         })
       ).toThrow('drop is valid only for reply/response examples');
+    });
+
+    /*
+    Scenario: Normalizing async response array headers
+    Given async example headers with multi-value and single-value entries
+    When mapAsyncExampleToRequest is called
+    Then array headers are joined with ', ' while preserving key order
+    */
+    it('should normalize async response array headers', () => {
+      const result = mapAsyncExampleToRequest({
+        channel: '/schema/user/updates',
+        headers: {
+          'x-first': ['a', 'b'],
+          'x-second': 'value',
+        },
+        payload: {},
+      });
+
+      expect(result.response).toEqual({
+        code: 200,
+        headers: { 'x-first': 'a, b', 'x-second': 'value' },
+        body: {},
+      });
+      expect(Object.keys(result.response?.headers ?? {})).toEqual(['x-first', 'x-second']);
     });
   });
 
@@ -500,20 +584,22 @@ describe('Mappers', () => {
     Then converts with correct multipliers
     */
     it('should handle all time units', () => {
-      const options1 = { since: '-30s' };
-      const options2 = { since: '-2m' };
-      const options3 = { since: '-3h' };
-      const options4 = { since: '-1d' };
+      const mockNow = 1_700_000_000_000;
+      const spy = vi.spyOn(Date, 'now').mockReturnValue(mockNow);
+      try {
+        const cases: Array<[string, number]> = [
+          ['-30s', mockNow - 30_000],
+          ['-2m', mockNow - 120_000],
+          ['-3h', mockNow - 10_800_000],
+          ['-1d', mockNow - 86_400_000],
+        ];
 
-      const result1 = mapHistoryOptionsToGetRequestsData(options1);
-      const result2 = mapHistoryOptionsToGetRequestsData(options2);
-      const result3 = mapHistoryOptionsToGetRequestsData(options3);
-      const result4 = mapHistoryOptionsToGetRequestsData(options4);
-
-      expect(result1?.time_from).toBeDefined();
-      expect(result2?.time_from).toBeDefined();
-      expect(result3?.time_from).toBeDefined();
-      expect(result4?.time_from).toBeDefined();
+        for (const [since, expected] of cases) {
+          expect(mapHistoryOptionsToGetRequestsData({ since })?.time_from).toBe(expected);
+        }
+      } finally {
+        spy.mockRestore();
+      }
     });
 
     /*
@@ -624,7 +710,7 @@ describe('Mappers', () => {
         method: 'async',
         protocol: 'ws',
         responseCode: 201,
-        bodyFields: { 'items.id': ['1', '2'], kind: 'checkout' },
+        bodyFields: { 'items.id': '1', kind: 'checkout' },
         queryFields: { page: '2' },
         order: 'asc',
         fromSeq: 42,
@@ -636,12 +722,29 @@ describe('Mappers', () => {
         method: 'async',
         protocol: 'ws',
         response_code: 201,
-        'body.items.id': ['1', '2'],
+        'body.items.id': '1',
         'body.kind': 'checkout',
         'query.page': '2',
         order: 'asc',
         from_seq: 42,
       });
+    });
+
+    /*
+    Scenario: Rejecting array values in history field filters
+    Given bodyFields or queryFields containing an array value
+    When mapHistoryOptionsToGetRequestsData is called
+    Then throws a validation error naming the invalid filter
+    */
+    it.each<[string, Record<string, unknown>, string]>([
+      ['body', { bodyFields: { 'items.id': ['1', '2'] } }, 'Invalid body field filter "items.id"'],
+      ['query', { queryFields: { page: ['1', '2'] } }, 'Invalid query field filter "page"'],
+    ])('should reject array values in %s fields', (_name, options, message) => {
+      expect(() =>
+        mapHistoryOptionsToGetRequestsData(
+          options as Parameters<typeof mapHistoryOptionsToGetRequestsData>[0]
+        )
+      ).toThrow(new OASMockValidationError(`${message}: filters must be string values`));
     });
   });
 });

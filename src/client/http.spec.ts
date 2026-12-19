@@ -6,12 +6,18 @@ Then the corresponding generated calls are made with the expected arguments
 */
 
 import { describe, expect, it, vi } from 'vitest';
-import { createHttpClient } from './http';
+import { createHttpClient, OASMockApiError } from './http';
 
 const {
   mockCreateExample,
   mockDeleteExample,
   mockGetRequests,
+  mockListState,
+  mockGetStateNamespace,
+  mockSetStateValue,
+  mockSetEmptyNamespaceState,
+  mockClearStateNamespace,
+  mockClearAllState,
   mockFireEvent,
   mockPostMessage,
   mockListConsumers,
@@ -22,6 +28,12 @@ const {
   mockCreateExample: vi.fn(),
   mockDeleteExample: vi.fn(),
   mockGetRequests: vi.fn(),
+  mockListState: vi.fn(),
+  mockGetStateNamespace: vi.fn(),
+  mockSetStateValue: vi.fn(),
+  mockSetEmptyNamespaceState: vi.fn(),
+  mockClearStateNamespace: vi.fn(),
+  mockClearAllState: vi.fn(),
   mockFireEvent: vi.fn(),
   mockPostMessage: vi.fn(),
   mockListConsumers: vi.fn(),
@@ -34,6 +46,12 @@ vi.mock('./generated', () => ({
   createExample: mockCreateExample,
   deleteExample: mockDeleteExample,
   getRequests: mockGetRequests,
+  listState: mockListState,
+  getStateNamespace: mockGetStateNamespace,
+  setStateValue: mockSetStateValue,
+  setEmptyNamespaceState: mockSetEmptyNamespaceState,
+  clearStateNamespace: mockClearStateNamespace,
+  clearAllState: mockClearAllState,
   fireEvent: mockFireEvent,
   postMessage: mockPostMessage,
   listConsumers: mockListConsumers,
@@ -71,6 +89,21 @@ describe('HTTP Client', () => {
         baseUrl: 'http://localhost:19191/_mock',
       });
       expect(mockCreateClient).toHaveBeenCalledWith({ baseUrl: 'http://localhost:19191/_mock' });
+    });
+
+    /*
+    Scenario: Creating HTTP client with a custom fetch implementation
+    Given a custom fetch function
+    When createHttpClient is called with the fetch option
+    Then createConfig receives both the normalized base URL and the custom fetch
+    */
+    it('should pass a custom fetch into createConfig', () => {
+      const customFetch = vi.fn() as unknown as typeof fetch;
+      createHttpClient('http://localhost:19191', { fetch: customFetch });
+      expect(mockCreateConfig).toHaveBeenCalledWith({
+        baseUrl: 'http://localhost:19191/_mock',
+        fetch: customFetch,
+      });
     });
 
     /*
@@ -314,25 +347,26 @@ describe('HTTP Client', () => {
   });
 
   describe('state and error handling', () => {
-    const nonEmptyNamespaceUrlCases: Array<[string, string, string]> = [
+    const namespaceCases: Array<[string, string, string | undefined]> = [
       ['a leading-slash schema prefix', '/v1', '/state//v1'],
-      ['a multi-segment namespace', 'api/v1', '/state/api/v1'],
+      ['a multi-segment namespace', 'api/v2', '/state/api/v2'],
       ['a namespace with special characters', 'api/a b/c?d#e%', '/state/api/a%20b/c%3Fd%23e%25'],
+      ['a single-segment namespace', 'v1', undefined],
     ];
 
     /*
     Scenario: Listing all state namespaces
     Given an HTTP client and a successful state snapshot response
     When listState is called
-    Then GETs the state collection and returns the snapshot data
+    Then calls generated listState with the client and returns the snapshot data
     */
     it('should list all state namespaces', async () => {
-      mockClientInstance.get.mockResolvedValue({ data: { data: { '': { a: 1 } } } });
+      mockListState.mockResolvedValue({ data: { data: { '': { a: 1 } } } });
       const client = createHttpClient('http://localhost:19191');
 
       const result = await client.listState();
 
-      expect(mockClientInstance.get).toHaveBeenCalledWith({ url: '/state' });
+      expect(mockListState).toHaveBeenCalledWith({ client: mockClientInstance });
       expect(result).toEqual({ data: { '': { a: 1 } } });
     });
 
@@ -340,17 +374,19 @@ describe('HTTP Client', () => {
     Scenario: Reading state from namespaces with distinct raw prefixes
     Given raw schema-prefix namespaces
     When getStateNamespace is called
-    Then GETs the encoded namespace URL preserving separators and the leading slash
+    Then calls generated getStateNamespace with the path namespace and a safe slash-preserving URL when needed
     */
-    it.each(
-      nonEmptyNamespaceUrlCases
-    )('should get state for %s', async (_label, namespace, expectedUrl) => {
-      mockClientInstance.get.mockResolvedValue({ data: { data: { a: 1 } } });
+    it.each(namespaceCases)('should get state for %s', async (_label, namespace, expectedUrl) => {
+      mockGetStateNamespace.mockResolvedValue({ data: { data: { a: 1 } } });
       const client = createHttpClient('http://localhost:19191');
 
       const result = await client.getStateNamespace(namespace);
 
-      expect(mockClientInstance.get).toHaveBeenCalledWith({ url: expectedUrl });
+      expect(mockGetStateNamespace).toHaveBeenCalledWith({
+        client: mockClientInstance,
+        path: { namespace },
+        ...(expectedUrl !== undefined ? { url: expectedUrl } : {}),
+      });
       expect(result).toEqual({ data: { a: 1 } });
     });
 
@@ -358,15 +394,18 @@ describe('HTTP Client', () => {
     Scenario: Reading state from the empty namespace
     Given the empty namespace
     When getStateNamespace is called
-    Then GETs the trailing-slash empty namespace URL
+    Then calls generated getStateNamespace with an empty path parameter
     */
     it('should get state from the empty namespace', async () => {
-      mockClientInstance.get.mockResolvedValue({ data: { data: {} } });
+      mockGetStateNamespace.mockResolvedValue({ data: { data: {} } });
       const client = createHttpClient('http://localhost:19191');
 
       const result = await client.getStateNamespace('');
 
-      expect(mockClientInstance.get).toHaveBeenCalledWith({ url: '/state/' });
+      expect(mockGetStateNamespace).toHaveBeenCalledWith({
+        client: mockClientInstance,
+        path: { namespace: '' },
+      });
       expect(result).toEqual({ data: {} });
     });
 
@@ -374,21 +413,21 @@ describe('HTTP Client', () => {
     Scenario: Setting state in namespaces with distinct raw prefixes
     Given non-empty raw schema-prefix namespaces and values
     When setStateValues is called
-    Then POSTs the encoded namespace URL with JSON headers and the values body
+    Then calls generated setStateValue with the path namespace, safe URL when needed, and values body
     */
-    it.each(
-      nonEmptyNamespaceUrlCases
-    )('should set state for %s', async (_label, namespace, expectedUrl) => {
-      mockClientInstance.post.mockResolvedValue({ data: { success: true } });
+    it.each(namespaceCases)('should set state for %s', async (_label, namespace, expectedUrl) => {
+      mockSetStateValue.mockResolvedValue({ data: { success: true } });
       const client = createHttpClient('http://localhost:19191');
 
       const result = await client.setStateValues(namespace, { a: 1 });
 
-      expect(mockClientInstance.post).toHaveBeenCalledWith({
-        url: expectedUrl,
+      expect(mockSetStateValue).toHaveBeenCalledWith({
+        client: mockClientInstance,
+        path: { namespace },
+        ...(expectedUrl !== undefined ? { url: expectedUrl } : {}),
         body: { values: { a: 1 } },
-        headers: { 'Content-Type': 'application/json' },
       });
+      expect(mockSetEmptyNamespaceState).not.toHaveBeenCalled();
       expect(result).toEqual({ success: true });
     });
 
@@ -396,19 +435,19 @@ describe('HTTP Client', () => {
     Scenario: Setting state in the empty namespace
     Given the empty namespace and values
     When setStateValues is called
-    Then POSTs the /state collection endpoint rather than the trailing-slash URL
+    Then uses the generated empty-namespace state endpoint instead of a path parameter
     */
     it('should set state in the empty namespace', async () => {
-      mockClientInstance.post.mockResolvedValue({ data: { success: true } });
+      mockSetEmptyNamespaceState.mockResolvedValue({ data: { success: true } });
       const client = createHttpClient('http://localhost:19191');
 
       const result = await client.setStateValues('', { a: 1 });
 
-      expect(mockClientInstance.post).toHaveBeenCalledWith({
-        url: '/state',
+      expect(mockSetEmptyNamespaceState).toHaveBeenCalledWith({
+        client: mockClientInstance,
         body: { values: { a: 1 } },
-        headers: { 'Content-Type': 'application/json' },
       });
+      expect(mockSetStateValue).not.toHaveBeenCalled();
       expect(result).toEqual({ success: true });
     });
 
@@ -416,18 +455,22 @@ describe('HTTP Client', () => {
     Scenario: Clearing state namespaces with distinct raw prefixes
     Given namespaces including the empty namespace
     When clearStateNamespace is called
-    Then DELETEs the encoded namespace URL, using the trailing slash for the empty namespace
+    Then calls generated clearStateNamespace with the path namespace and a safe slash-preserving URL when needed
     */
-    it.each<[string, string, string]>([
-      ...nonEmptyNamespaceUrlCases,
-      ['the empty namespace', '', '/state/'],
+    it.each<[string, string, string | undefined]>([
+      ...namespaceCases,
+      ['the empty namespace', '', undefined],
     ])('should clear state for %s', async (_label, namespace, expectedUrl) => {
-      mockClientInstance.delete.mockResolvedValue({ data: { success: true } });
+      mockClearStateNamespace.mockResolvedValue({ data: { success: true } });
       const client = createHttpClient('http://localhost:19191');
 
       const result = await client.clearStateNamespace(namespace);
 
-      expect(mockClientInstance.delete).toHaveBeenCalledWith({ url: expectedUrl });
+      expect(mockClearStateNamespace).toHaveBeenCalledWith({
+        client: mockClientInstance,
+        path: { namespace },
+        ...(expectedUrl !== undefined ? { url: expectedUrl } : {}),
+      });
       expect(result).toEqual({ success: true });
     });
 
@@ -435,15 +478,15 @@ describe('HTTP Client', () => {
     Scenario: Clearing all state
     Given an HTTP client
     When clearAllState is called
-    Then DELETEs the /state collection and returns the action response
+    Then calls generated clearAllState with the client and returns the action response
     */
     it('should clear all state', async () => {
-      mockClientInstance.delete.mockResolvedValue({ data: { success: true } });
+      mockClearAllState.mockResolvedValue({ data: { success: true } });
       const client = createHttpClient('http://localhost:19191');
 
       const result = await client.clearAllState();
 
-      expect(mockClientInstance.delete).toHaveBeenCalledWith({ url: '/state' });
+      expect(mockClearAllState).toHaveBeenCalledWith({ client: mockClientInstance });
       expect(result).toEqual({ success: true });
     });
 
@@ -455,13 +498,14 @@ describe('HTTP Client', () => {
     */
     it('should throw an OASMockApiError for state errors', async () => {
       const error = { error: 'namespace state unavailable' };
-      mockClientInstance.get.mockResolvedValue({
+      mockGetStateNamespace.mockResolvedValue({
         data: undefined,
         error,
         response: { status: 500 },
       });
       const client = createHttpClient('http://localhost:19191');
 
+      await expect(client.getStateNamespace('v1')).rejects.toBeInstanceOf(OASMockApiError);
       await expect(client.getStateNamespace('v1')).rejects.toMatchObject({
         name: 'OASMockApiError',
         message: 'namespace state unavailable',
@@ -487,6 +531,31 @@ describe('HTTP Client', () => {
       await expect(client.createExample({ path: '/x', response: { code: 200 } })).rejects.toThrow(
         'conditions cannot mix event and reply contexts'
       );
+    });
+
+    /*
+    Scenario: Preserving a transport error message on API failures
+    Given the generated client returns a transport Error without a response
+    When getStateNamespace is called
+    Then rejects with an OASMockApiError preserving the underlying reason and cause
+    */
+    it('should preserve the underlying transport error message', async () => {
+      const error = new Error('network unreachable');
+      mockGetStateNamespace.mockResolvedValue({
+        data: undefined,
+        error,
+        response: undefined,
+      });
+      const client = createHttpClient('http://localhost:19191');
+
+      await expect(client.getStateNamespace('v1')).rejects.toBeInstanceOf(OASMockApiError);
+      await expect(client.getStateNamespace('v1')).rejects.toMatchObject({
+        name: 'OASMockApiError',
+        message: 'network unreachable',
+        status: undefined,
+        details: error,
+        cause: error,
+      });
     });
   });
 });

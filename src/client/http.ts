@@ -1,66 +1,44 @@
-import { normalizeBaseUrl } from '../internal/url';
+import { extractErrorReason, OASMockApiError } from '../errors';
+import { normalizeBaseUrl, stateNamespacePath } from '../internal/url';
 import {
+  clearAllState as clearAllStateCall,
+  clearStateNamespace as clearStateNamespaceCall,
   createExample,
   deleteExample as deleteExampleCall,
   disconnectConsumer as disconnectConsumerCall,
   fireEvent as fireEventCall,
   getRequests,
+  getStateNamespace as getStateNamespaceCall,
   listConsumers,
+  listState as listStateCall,
   type Options,
   postMessage,
+  setEmptyNamespaceState as setEmptyNamespaceStateCall,
+  setStateValue as setStateValueCall,
 } from './generated';
 import { createClient, createConfig } from './generated/client';
 import type {
   AddExampleRequest,
-  ClearAllStateResponses,
-  ClearStateNamespaceResponses,
   DisconnectConsumerData,
   FireEventRequest,
   GetRequestsData,
-  GetStateNamespaceResponses,
   ListConsumersData,
-  ListStateResponses,
   MessagesRequest,
-  SetEmptyNamespaceStateErrors,
-  SetEmptyNamespaceStateResponses,
-  SetStateValueErrors,
-  SetStateValueResponses,
   StateWriteRequest,
 } from './generated/types.gen';
 
-/**
- * Error thrown when the OASMock control API responds with an error payload.
- */
-export class OASMockApiError extends Error {
-  readonly status?: number;
-  readonly details?: unknown;
-
-  constructor(message: string, status?: number, details?: unknown) {
-    super(message);
-    this.name = 'OASMockApiError';
-    this.status = status;
-    this.details = details;
-  }
-}
+export { OASMockApiError } from '../errors';
 
 interface ApiResult {
   error?: unknown;
   response?: { status?: number };
 }
 
-function extractErrorMessage(error: unknown): string | undefined {
-  if (typeof error === 'string') return error;
-  if (error && typeof error === 'object' && 'error' in error) {
-    const value = (error as { error?: unknown }).error;
-    if (typeof value === 'string' && value.length > 0) return value;
-  }
-  return undefined;
-}
-
 function throwApiError(result: ApiResult, fallback: string): never {
   throw new OASMockApiError(
-    extractErrorMessage(result.error) ?? fallback,
+    extractErrorReason(result.error) ?? fallback,
     result.response?.status,
+    result.error,
     result.error
   );
 }
@@ -71,23 +49,28 @@ function assertNoError(result: ApiResult, fallback: string): void {
   }
 }
 
-function stateNamespaceUrl(namespace: string): string {
-  if (!namespace) return '/state/';
-  const encoded = namespace.split('/').map((segment) => encodeURIComponent(segment));
-  return `/state/${encoded.join('/')}`;
+/**
+ * Optional dependencies for the generated HTTP client.
+ */
+export interface IHttpClientOptions {
+  fetch?: typeof fetch;
 }
-
-const stateWriteHeaders = { 'Content-Type': 'application/json' };
 
 /**
  * Creates an HTTP client wrapping the generated OASMock control API.
  */
-export function createHttpClient(baseUrl: string) {
+export function createHttpClient(baseUrl: string, options?: IHttpClientOptions) {
+  const baseConfig = { baseUrl: normalizeBaseUrl(baseUrl) };
   const client = createClient(
-    createConfig({
-      baseUrl: normalizeBaseUrl(baseUrl),
-    })
+    createConfig(
+      options?.fetch !== undefined ? { ...baseConfig, fetch: options.fetch } : baseConfig
+    )
   );
+
+  function stateNamespaceOptions(namespace: string) {
+    const options = { client, path: { namespace } };
+    return namespace.includes('/') ? { ...options, url: stateNamespacePath(namespace) } : options;
+  }
 
   return {
     async createExample(data: AddExampleRequest) {
@@ -116,47 +99,30 @@ export function createHttpClient(baseUrl: string) {
       return result.data;
     },
     async listState() {
-      const result = await client.get<ListStateResponses, unknown>({ url: '/state' });
+      const result = await listStateCall({ client });
       assertNoError(result, 'Failed to list state');
       return result.data;
     },
     async getStateNamespace(namespace: string) {
-      const result = await client.get<GetStateNamespaceResponses, unknown>({
-        url: stateNamespaceUrl(namespace),
-      });
+      const result = await getStateNamespaceCall(stateNamespaceOptions(namespace));
       assertNoError(result, 'Failed to get state');
       return result.data;
     },
     async setStateValues(namespace: string, values: StateWriteRequest['values']) {
-      if (!namespace) {
-        const result = await client.post<
-          SetEmptyNamespaceStateResponses,
-          SetEmptyNamespaceStateErrors
-        >({
-          url: '/state',
-          body: { values },
-          headers: stateWriteHeaders,
-        });
-        assertNoError(result, 'Failed to set state');
-        return result.data;
-      }
-      const result = await client.post<SetStateValueResponses, SetStateValueErrors>({
-        url: stateNamespaceUrl(namespace),
-        body: { values },
-        headers: stateWriteHeaders,
-      });
+      const options = namespace ? { ...stateNamespaceOptions(namespace), body: { values } } : null;
+      const result = options
+        ? await setStateValueCall(options)
+        : await setEmptyNamespaceStateCall({ client, body: { values } });
       assertNoError(result, 'Failed to set state');
       return result.data;
     },
     async clearStateNamespace(namespace: string) {
-      const result = await client.delete<ClearStateNamespaceResponses, unknown>({
-        url: stateNamespaceUrl(namespace),
-      });
+      const result = await clearStateNamespaceCall(stateNamespaceOptions(namespace));
       assertNoError(result, 'Failed to clear state');
       return result.data;
     },
     async clearAllState() {
-      const result = await client.delete<ClearAllStateResponses, unknown>({ url: '/state' });
+      const result = await clearAllStateCall({ client });
       assertNoError(result, 'Failed to clear state');
       return result.data;
     },

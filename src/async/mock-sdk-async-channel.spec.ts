@@ -6,7 +6,7 @@ Then they delegate to the SDK with the right parameters
 */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { MockSDK } from './mock-sdk';
+import type { MockSDK } from '../mock-sdk';
 import { MockSDKAsyncChannel } from './mock-sdk-async-channel';
 
 const mockPushToChannel = vi.fn();
@@ -66,6 +66,24 @@ describe('MockSDKAsyncChannel', () => {
     await channel.push({ kind: 'ping' });
 
     expect(mockPushToChannel).toHaveBeenCalledWith('/schema/user/updates', {
+      payload: { kind: 'ping' },
+    });
+  });
+
+  /*
+  Scenario: Forwarding push options through the channel
+  Given the channel
+  When push is called with delivery delay and target connection options
+  Then pushes a broadcast message with the options and payload via the SDK
+  */
+  it('should forward push options', async () => {
+    mockPushToChannel.mockResolvedValue(undefined);
+
+    await channel.push({ kind: 'ping' }, { delay: 250, connectionId: 'conn-1' });
+
+    expect(mockPushToChannel).toHaveBeenCalledWith('/schema/user/updates', {
+      delay: 250,
+      connectionId: 'conn-1',
       payload: { kind: 'ping' },
     });
   });

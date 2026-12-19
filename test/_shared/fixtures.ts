@@ -2,7 +2,7 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { access, constants } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_TIMEOUTS, TEST_CONSTANTS } from '../../src/constants';
+import { DEFAULT_TIMEOUTS, TEST_CONSTANTS } from './constants';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 

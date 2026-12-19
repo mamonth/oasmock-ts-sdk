@@ -6,6 +6,7 @@ Then the store reflects the local changes without any network access
 */
 
 import { describe, expect, it } from 'vitest';
+import { OASMockValidationError } from '../errors';
 import { ExampleIdStore } from './example-id-store';
 
 describe('ExampleIdStore', () => {
@@ -74,5 +75,19 @@ describe('ExampleIdStore', () => {
   */
   it('should iterate an empty store', () => {
     expect([...new ExampleIdStore()]).toEqual([]);
+  });
+
+  /*
+  Scenario: Rejecting an empty example ID
+  Given an empty example ID
+  When add is called
+  Then it throws an OASMockValidationError and leaves the store empty
+  */
+  it('should reject an empty example ID', () => {
+    const store = new ExampleIdStore();
+
+    expect(() => store.add('')).toThrow(OASMockValidationError);
+    expect(() => store.add('')).toThrow('Example ID is required');
+    expect(store.size).toBe(0);
   });
 });

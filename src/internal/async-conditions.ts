@@ -1,3 +1,4 @@
+import { OASMockValidationError } from '../errors';
 import type { TAsyncConditions, TAsyncProtocol } from '../types';
 
 const CLOSED_TEMPLATE_PATTERN = /\{\$[^{}]*\}/g;
@@ -36,15 +37,14 @@ function validateEventIdentityValue(conditions: TAsyncConditions): void {
     const contexts = templateContexts(key);
     if (!contexts.includes('event')) continue;
 
-    const nameTokens = key.match(/\{\$event\.name\}|\{\$event\.name[^}]*\}/g);
-    if (nameTokens?.length) {
+    if (key.includes('{$event.name}')) {
       if (typeof value !== 'string' || value.length === 0) {
-        throw new Error(
+        throw new OASMockValidationError(
           'Event identity condition {$event.name} must be a non-empty literal string'
         );
       }
       if (containsClosedTemplate(value)) {
-        throw new Error(
+        throw new OASMockValidationError(
           'Event identity condition {$event.name} must be a literal string without {$...} templates'
         );
       }
@@ -69,30 +69,34 @@ export function validateEventConditions(
   protocol?: TAsyncProtocol
 ): void {
   if (identityName !== undefined && identityName !== '*' && identityName.length === 0) {
-    throw new Error('Event name is required');
+    throw new OASMockValidationError('Event name is required');
   }
 
   if (identityName !== undefined && identityName !== '*' && containsClosedTemplate(identityName)) {
-    throw new Error('Event name must be a literal string without {$...} templates');
+    throw new OASMockValidationError(
+      'Event name must be a literal string without {$...} templates'
+    );
   }
 
   const effective = conditions ?? {};
   const contexts = collectContexts(effective);
 
   if (contexts.has('request') || contexts.has('message') || contexts.has('channel')) {
-    throw new Error(
+    throw new OASMockValidationError(
       'Event examples cannot mix reply contexts ({$request.*}, {$message.*}, {$channel.*}); use onReply() instead'
     );
   }
 
   if (!contexts.has('event')) {
-    throw new Error(
+    throw new OASMockValidationError(
       'Event examples require an event-context condition (e.g. {$event.name}, {$event.data}, or {$event.<field>})'
     );
   }
 
   if (protocol === 'http' && contexts.has('connection')) {
-    throw new Error('Connection conditions ({$connection.*}) are not supported on HTTP targets');
+    throw new OASMockValidationError(
+      'Connection conditions ({$connection.*}) are not supported on HTTP targets'
+    );
   }
 
   validateEventIdentityValue(effective);
@@ -113,19 +117,21 @@ export function validateReplyConditions(
   const contexts = collectContexts(effective);
 
   if (contexts.has('event')) {
-    throw new Error(
+    throw new OASMockValidationError(
       'Reply examples cannot use the event context ({$event.*}); use onEvent() instead'
     );
   }
 
   if (![...REPLY_CONTEXTS].some((context) => contexts.has(context))) {
-    throw new Error(
+    throw new OASMockValidationError(
       'Reply conditions must reference a reply context ({$request.*}, {$message.*}, or {$channel.*})'
     );
   }
 
   if (contexts.has('connection') && protocol === 'http') {
-    throw new Error('Connection conditions ({$connection.*}) are not supported on HTTP targets');
+    throw new OASMockValidationError(
+      'Connection conditions ({$connection.*}) are not supported on HTTP targets'
+    );
   }
 }
 

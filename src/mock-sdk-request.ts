@@ -1,4 +1,5 @@
-import { MockSDK } from './mock-sdk';
+import { toConditionKey } from './internal/condition-key';
+import type { MockSDK } from './mock-sdk';
 import type {
   CookieRecord,
   HeaderRecord,
@@ -30,7 +31,7 @@ export class MockSDKRequest {
   withHeaders(headers: HeaderRecord): this {
     const newConditions = Object.fromEntries(
       Object.entries(headers).map(([key, value]) => [
-        MockSDK.toConditionKey('header', key),
+        toConditionKey('header', key),
         Array.isArray(value) ? value.join(', ') : value,
       ])
     );
@@ -45,7 +46,7 @@ export class MockSDKRequest {
     const searchParams = this.normalizeURLSearchParams(params);
     const newConditions = Object.fromEntries(
       Array.from(searchParams.keys()).map((key) => [
-        MockSDK.toConditionKey('query', key),
+        toConditionKey('query', key),
         searchParams.getAll(key).join(','),
       ])
     );
@@ -92,7 +93,7 @@ export class MockSDKRequest {
    */
   withCookies(cookies: CookieRecord): this {
     const newConditions = Object.fromEntries(
-      Object.entries(cookies).map(([key, value]) => [MockSDK.toConditionKey('cookie', key), value])
+      Object.entries(cookies).map(([key, value]) => [toConditionKey('cookie', key), value])
     );
     Object.assign(this.conditions, newConditions);
     return this;

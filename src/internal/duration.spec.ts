@@ -10,6 +10,7 @@ import {
   parseDurationToMs,
   parseDurationToSeconds,
   resolveDelayMs,
+  resolveDeliveryDelayMs,
   resolveIntervalMs,
   resolveTtlSeconds,
 } from './duration';
@@ -138,6 +139,44 @@ describe('resolveDelayMs', () => {
     expect(() => resolveDelayMs(-1)).toThrow('Invalid delay');
     expect(() => resolveDelayMs(86_400_001)).toThrow('Invalid delay');
     expect(() => resolveDelayMs('1h30s')).toThrow('Invalid duration');
+  });
+});
+
+describe('resolveDeliveryDelayMs', () => {
+  /*
+  Scenario: Resolving valid delivery delays beyond the example delay bound
+  Given non-negative integer milliseconds or duration strings over 24h
+  When resolveDeliveryDelayMs is called
+  Then returns whole milliseconds without a 24h upper bound
+  */
+  it('should resolve non-negative delays beyond 24h', () => {
+    expect(resolveDeliveryDelayMs(0)).toBe(0);
+    expect(resolveDeliveryDelayMs(86_400_001)).toBe(86_400_001);
+    expect(resolveDeliveryDelayMs('25h')).toBe(90_000_000);
+  });
+
+  /*
+  Scenario: Rounding delivery duration strings to whole milliseconds
+  Given a duration string representing a fraction of a millisecond
+  When resolveDeliveryDelayMs is called
+  Then rounds to the nearest whole millisecond
+  */
+  it('should round duration strings to whole milliseconds', () => {
+    expect(resolveDeliveryDelayMs('1.5ms')).toBe(2);
+    expect(resolveDeliveryDelayMs('0.4ms')).toBe(0);
+  });
+
+  /*
+  Scenario: Rejecting invalid delivery delays
+  Given fractional, negative, non-finite, or malformed delays
+  When resolveDeliveryDelayMs is called
+  Then throws
+  */
+  it('should reject invalid delivery delays', () => {
+    expect(() => resolveDeliveryDelayMs(1.5)).toThrow('Invalid delay');
+    expect(() => resolveDeliveryDelayMs(-1)).toThrow('Invalid delay');
+    expect(() => resolveDeliveryDelayMs(Number.POSITIVE_INFINITY)).toThrow('Invalid delay');
+    expect(() => resolveDeliveryDelayMs('soon')).toThrow('Invalid duration');
   });
 });
 

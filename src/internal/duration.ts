@@ -1,4 +1,5 @@
 import { MAX_DELAY_MS } from '../constants';
+import { OASMockValidationError } from '../errors';
 import type { TDuration } from '../types';
 
 const DURATION_PATTERN = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)$/;
@@ -16,7 +17,7 @@ function unitToMs(unit: string): number {
     case 'd':
       return 86400000;
     default:
-      throw new Error(`Unsupported duration unit: ${unit}`);
+      throw new OASMockValidationError(`Unsupported duration unit: ${unit}`);
   }
 }
 
@@ -27,14 +28,18 @@ function unitToMs(unit: string): number {
 export function parseDurationToMs(value: TDuration): number {
   if (typeof value === 'number') {
     if (!Number.isFinite(value) || value < 0) {
-      throw new Error(`Invalid duration: ${value}. Must be a non-negative number of milliseconds`);
+      throw new OASMockValidationError(
+        `Invalid duration: ${value}. Must be a non-negative number of milliseconds`
+      );
     }
     return value;
   }
 
   const match = value.match(DURATION_PATTERN);
   if (!match) {
-    throw new Error(`Invalid duration: ${value}. Expected format like '500ms', '1s', '2m', '1h'`);
+    throw new OASMockValidationError(
+      `Invalid duration: ${value}. Expected format like '500ms', '1s', '2m', '1h'`
+    );
   }
 
   const amount = parseFloat(match[1] as string);
@@ -43,25 +48,50 @@ export function parseDurationToMs(value: TDuration): number {
 }
 
 /**
+ * Resolves a TDuration to whole milliseconds. Numbers must be integer
+ * milliseconds; strings are rounded to the nearest ms.
+ */
+function toWholeMilliseconds(value: TDuration): number {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || !Number.isInteger(value)) {
+      throw new OASMockValidationError(
+        `Invalid delay: ${value}. Numeric delay must be a non-negative integer number of milliseconds`
+      );
+    }
+    return value;
+  }
+
+  return Math.round(parseDurationToMs(value));
+}
+
+/**
  * Resolves a TDuration to a whole-millisecond local delay in 0..86400000 ms.
  * Numbers must be integer milliseconds; strings are rounded to the nearest ms.
  */
 export function resolveDelayMs(value: TDuration): number {
-  let ms: number;
-
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value) || !Number.isInteger(value)) {
-      throw new Error(
-        `Invalid delay: ${value}. Numeric delay must be a non-negative integer number of milliseconds`
-      );
-    }
-    ms = value;
-  } else {
-    ms = Math.round(parseDurationToMs(value));
-  }
+  const ms = toWholeMilliseconds(value);
 
   if (!Number.isFinite(ms) || ms < 0 || ms > MAX_DELAY_MS) {
-    throw new Error(`Invalid delay: ${value}. Must be between 0 and ${MAX_DELAY_MS} ms`);
+    throw new OASMockValidationError(
+      `Invalid delay: ${value}. Must be between 0 and ${MAX_DELAY_MS} ms`
+    );
+  }
+
+  return ms;
+}
+
+/**
+ * Resolves a TDuration to a non-negative whole-millisecond delivery delay with
+ * no upper bound (fireEvent/pushToChannel). Numbers must be integer
+ * milliseconds; strings are rounded to the nearest ms.
+ */
+export function resolveDeliveryDelayMs(value: TDuration): number {
+  const ms = toWholeMilliseconds(value);
+
+  if (!Number.isFinite(ms) || ms < 0) {
+    throw new OASMockValidationError(
+      `Invalid delay: ${value}. Must be a non-negative whole number of milliseconds`
+    );
   }
 
   return ms;
@@ -74,7 +104,7 @@ export function resolveIntervalMs(value: TDuration): number {
   const ms = typeof value === 'number' ? value : parseDurationToMs(value);
 
   if (!Number.isFinite(ms) || !Number.isInteger(ms) || ms < 1) {
-    throw new Error(
+    throw new OASMockValidationError(
       `Invalid interval: ${value}. Interval must be a positive whole number of milliseconds`
     );
   }
@@ -89,7 +119,9 @@ export function resolveIntervalMs(value: TDuration): number {
 export function parseDurationToSeconds(value: TDuration): number {
   if (typeof value === 'number') {
     if (!Number.isFinite(value) || value < 0) {
-      throw new Error(`Invalid duration: ${value}. Must be a non-negative number of seconds`);
+      throw new OASMockValidationError(
+        `Invalid duration: ${value}. Must be a non-negative number of seconds`
+      );
     }
     return value;
   }
@@ -104,16 +136,7 @@ export function parseDurationToSeconds(value: TDuration): number {
 export function resolveTtlSeconds(value: TDuration): number {
   const seconds = parseDurationToSeconds(value);
   if (!Number.isInteger(seconds)) {
-    throw new Error('ttl must be a whole number of seconds');
+    throw new OASMockValidationError('ttl must be a whole number of seconds');
   }
   return seconds;
-}
-
-/**
- * Validates a numeric ttl expressed in seconds.
- */
-export function assertValidTtl(ttl: number | undefined): void {
-  if (ttl !== undefined && (!Number.isInteger(ttl) || ttl < 0)) {
-    throw new Error('ttl must be a non-negative integer');
-  }
 }

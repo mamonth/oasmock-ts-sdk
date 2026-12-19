@@ -6,6 +6,7 @@ import {
   extractEnvelopeChannel,
   extractEnvelopeOwnRequestContext,
   extractEnvelopeRequestId,
+  REQUEST_ACCEPTED_TYPE,
   REQUEST_CAPTURE_TYPE,
   REQUEST_CONTEXT_CAPTURE_TARGETS,
   resolveCanonicalEnvelopeType,
@@ -341,6 +342,16 @@ describe('stream envelope metadata', () => {
     ['unknown', 'unknown'],
   ])('should expand query type pattern %s', (pattern, expected) => {
     expect(expandQueryTypePattern(pattern)).toBe(expected);
+  });
+
+  /*
+  Scenario: Exposing the request accepted type constant
+  Given the stream envelope metadata module
+  When REQUEST_ACCEPTED_TYPE is read
+  Then it equals the canonical accepted request type
+  */
+  it('should expose the request accepted type', () => {
+    expect(REQUEST_ACCEPTED_TYPE).toBe('request.accepted');
   });
 
   /*

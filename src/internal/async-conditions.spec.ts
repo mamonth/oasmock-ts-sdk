@@ -177,6 +177,24 @@ describe('validateEventConditions', () => {
       'Event identity condition {$event.name} must be a literal string without {$...} templates'
     );
   });
+
+  /*
+  Scenario: Ignoring event namespace keys for identity validation
+  Given an event condition keyed by {$event.namespace} with a templated value
+  When validateEventConditions runs with a concrete identity
+  Then it is not treated as the {$event.name} identity condition
+  */
+  it('should not treat {$event.namespace} as the event identity', () => {
+    expect(() =>
+      validateEventConditions(
+        {
+          '{$event.namespace}': '{$env.region}',
+          '{$event.data}': 'x',
+        },
+        'user.created'
+      )
+    ).not.toThrow();
+  });
 });
 
 describe('validateReplyConditions', () => {

@@ -1,5 +1,5 @@
 import { defineConfig } from 'vitest/config';
-import { DEFAULT_TIMEOUTS } from './src/constants';
+import { DEFAULT_TIMEOUTS } from './test/_shared/constants';
 import baseConfig from './vitest.config';
 
 export default defineConfig({

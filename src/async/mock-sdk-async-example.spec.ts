@@ -6,9 +6,9 @@ Then addAsyncExample is called with mapped async params
 */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { MockSDK } from './mock-sdk';
+import type { MockSDK } from '../mock-sdk';
+import { type IAsyncExampleRequest, SDKEvent, type TAsyncConditions } from '../types';
 import { MockSDKAsyncEventExample, MockSDKAsyncExample } from './mock-sdk-async-example';
-import { type IAsyncExampleRequest, SDKEvent } from './types';
 
 const mockAddAsyncExample = vi.fn<MockSDK['addAsyncExample']>();
 const mockSdk = { addAsyncExample: mockAddAsyncExample } as unknown as MockSDK;
@@ -92,7 +92,7 @@ describe('MockSDKAsyncEventExample', () => {
   Scenario: Registering a one-shot event example
   Given an event example
   When pushOnce is called
-  Then once is true
+  Then once is true and the raw ttl is forwarded
   */
   it('should register a one-shot example via pushOnce', async () => {
     const example = eventExample('user.created');
@@ -102,7 +102,7 @@ describe('MockSDKAsyncEventExample', () => {
 
     const params = firstAsyncExampleRequest();
     expect(params.once).toBe(true);
-    expect(params.ttl).toBe(10);
+    expect(params.ttl).toBe('10s');
   });
 
   /*
@@ -121,19 +121,33 @@ describe('MockSDKAsyncEventExample', () => {
   });
 
   /*
-  Scenario: Resolving ttl durations
+  Scenario: Deferring invalid delay validation until push
+  Given an event example configured with an invalid delay duration
+  When withDelay is called and then push is attempted
+  Then withDelay does not throw and push rejects before registering
+  */
+  it('should defer invalid delay validation until push', async () => {
+    const example = eventExample('user.created');
+    expect(() => example.withDelay('soon')).not.toThrow();
+
+    await expect(example.push({})).rejects.toThrow('Invalid duration: soon');
+    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+  });
+
+  /*
+  Scenario: Forwarding raw ttl durations
   Given an event example
   When push is called with a ttl string
-  Then ttl is converted to whole seconds
+  Then the raw ttl and options are forwarded for shared normalization
   */
-  it('should resolve ttl durations', async () => {
+  it('should forward raw ttl durations', async () => {
     const example = eventExample('user.created');
     mockAddAsyncExample.mockResolvedValue('example-1');
 
     await example.push({}, { ttl: '10s', validate: false });
 
     const params = firstAsyncExampleRequest();
-    expect(params.ttl).toBe(10);
+    expect(params.ttl).toBe('10s');
     expect(params.validate).toBe(false);
   });
 
@@ -150,6 +164,46 @@ describe('MockSDKAsyncEventExample', () => {
       'Event examples require an event-context condition'
     );
     expect(mockAddAsyncExample).not.toHaveBeenCalled();
+  });
+
+  /*
+  Scenario: Rejecting wildcard event examples with only non-event conditions
+  Given an event example with SDKEvent.ANY and conditions lacking event context
+  When push is called
+  Then throws requiring an event-context condition before registering
+  */
+  it.each<[string, TAsyncConditions]>([
+    ['message-only', { '{$message.payload.kind}': 'ping' }],
+    ['request-only', { '{$request.body.id}': '1' }],
+    ['channel-only', { '{$channel.name}': 'updates' }],
+    ['connection-only', { '{$connection.id}': 'conn-1' }],
+    ['literal-only', { static: 'value' }],
+  ])('should reject wildcard event examples with %s conditions', async (_name, conditions) => {
+    const example = eventExample(SDKEvent.ANY).withConditions(conditions);
+
+    await expect(example.push({})).rejects.toThrow(
+      'Event examples require an event-context condition'
+    );
+    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+  });
+
+  /*
+  Scenario: Supporting wildcard event identities with explicit event conditions
+  Given an event example with SDKEvent.ANY and an event context condition
+  When push is called
+  Then registers without adding an event.name pin
+  */
+  it.each<[string, TAsyncConditions]>([
+    ['event name', { '{$event.name}': 'user.created' }],
+    ['arbitrary event field', { '{$event.parity}': 'odd' }],
+  ])('should allow SDKEvent.ANY with %s condition', async (_name, conditions) => {
+    const example = eventExample(SDKEvent.ANY).withConditions(conditions);
+    mockAddAsyncExample.mockResolvedValue('example-1');
+
+    const id = await example.push({ ok: true });
+
+    expect(id).toBe('example-1');
+    expect(firstAsyncExampleRequest().conditions).toEqual(conditions);
   });
 
   /*
@@ -179,33 +233,40 @@ describe('MockSDKAsyncEventExample', () => {
   });
 
   /*
-  Scenario: Rejecting reply contexts on event examples
+  Scenario: Forwarding reply-context conditions for shared validation
   Given a concrete event example with a reply-context condition
   When push is called
-  Then throws before calling the server
+  Then the raw conditions are passed to addAsyncExample
   */
-  it('should reject reply contexts on event examples', async () => {
+  it('should forward reply-context conditions to addAsyncExample', async () => {
     const example = eventExample('user.created').withConditions({
       '{$message.payload.kind}': 'ping',
     });
+    mockAddAsyncExample.mockResolvedValue('example-1');
 
-    await expect(example.push({})).rejects.toThrow('Event examples cannot mix reply contexts');
-    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+    await example.push({});
+
+    expect(firstAsyncExampleRequest().conditions).toEqual({
+      '{$event.name}': 'user.created',
+      '{$message.payload.kind}': 'ping',
+    });
   });
 
   /*
-  Scenario: Rejecting templated event identity values
+  Scenario: Forwarding templated event identity values
   Given an event example whose identity value contains a template
   When push is called
-  Then throws before calling the server
+  Then the raw identity condition is passed to addAsyncExample
   */
-  it('should reject templated event identity values', async () => {
+  it('should forward templated event identity values to addAsyncExample', async () => {
     const example = eventExample('order-{$state.tenant}');
+    mockAddAsyncExample.mockResolvedValue('example-1');
 
-    await expect(example.push({})).rejects.toThrow(
-      'Event name must be a literal string without {$...} templates'
-    );
-    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+    await example.push({});
+
+    expect(firstAsyncExampleRequest().conditions).toEqual({
+      '{$event.name}': 'order-{$state.tenant}',
+    });
   });
 
   /*
@@ -231,7 +292,7 @@ describe('MockSDKAsyncExample (interval)', () => {
   Scenario: Registering an interval example
   Given an interval example
   When push is called
-  Then addAsyncExample is called with the interval
+  Then addAsyncExample is called with the interval and raw ttl
   */
   it('should register a periodic example', async () => {
     const example = intervalExample(1000);
@@ -242,7 +303,7 @@ describe('MockSDKAsyncExample (interval)', () => {
     expect(id).toBe('example-2');
     const params = firstAsyncExampleRequest();
     expect(params.interval).toBe(1000);
-    expect(params.ttl).toBe(10);
+    expect(params.ttl).toBe('10s');
     expect(params.validate).toBe(false);
     expect(params.conditions).toBeUndefined();
   });

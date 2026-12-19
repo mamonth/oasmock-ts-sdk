@@ -6,7 +6,8 @@ Then addAsyncExample is called with mapped AsyncAPI reply parameters
 */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { MockSDK } from './mock-sdk';
+import type { MockSDK } from '../mock-sdk';
+import type { TAsyncConditions, TDropKind } from '../types';
 import { MockSDKAsyncReplyExample } from './mock-sdk-async-reply';
 
 const mockAddAsyncExample = vi.fn();
@@ -97,6 +98,34 @@ describe('MockSDKAsyncReplyExample', () => {
   });
 
   /*
+  Scenario: Deferring invalid reply delay validation until respondWith
+  Given a reply builder configured with an invalid delay duration
+  When withDelay is called and then respondWith is attempted
+  Then withDelay does not throw and respondWith rejects before registering
+  */
+  it('should defer invalid delay validation until respondWith', async () => {
+    const example = replyExample();
+    expect(() => example.withDelay('soon')).not.toThrow();
+
+    await expect(example.respondWith({ body: {} })).rejects.toThrow('Invalid duration: soon');
+    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+  });
+
+  /*
+  Scenario: Deferring invalid reply drop validation until respondWithOnce
+  Given a reply builder configured with an unsupported drop kind
+  When withDrop is called and then respondWithOnce is attempted
+  Then withDrop does not throw and respondWithOnce rejects before registering
+  */
+  it('should defer invalid drop validation until respondWithOnce', async () => {
+    const example = replyExample();
+    expect(() => example.withDrop('invalid' as TDropKind)).not.toThrow();
+
+    await expect(example.respondWithOnce({ body: {} })).rejects.toThrow('Invalid drop kind');
+    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+  });
+
+  /*
   Scenario: Reply response data contributes only response fields and options
   Given response data with code, headers, body, once, ttl, and validate
   When respondWith is called
@@ -127,50 +156,18 @@ describe('MockSDKAsyncReplyExample', () => {
   });
 
   /*
-  Scenario: Rejecting connection conditions on HTTP targets
-  Given an HTTP reply with a connection condition
+  Scenario: Forwarding reply conditions for shared validation
+  Given reply builders with connection, literal-only, or event conditions
   When respondWith is called
-  Then throws before calling the server
+  Then the raw conditions are passed to addAsyncExample
   */
-  it('should reject connection conditions on HTTP replies', async () => {
-    const example = replyExample('http').withConditions({
-      '{$request.body.id}': '1',
-      '{$connection.id}': 'c1',
-    });
+  it.each<[string, 'ws' | 'http', TAsyncConditions]>([
+    ['connection on HTTP', 'http', { '{$request.body.id}': '1', '{$connection.id}': 'c1' }],
+    ['literal-only', 'ws', { static: 'value' }],
+    ['event context', 'ws', { '{$event.name}': 'x' }],
+  ])('should forward %s conditions to addAsyncExample', async (_name, protocol, conditions) => {
+    await replyExample(protocol).withConditions(conditions).respondWith({ body: {} });
 
-    await expect(example.respondWith({ body: {} })).rejects.toThrow(
-      'Connection conditions ({$connection.*}) are not supported on HTTP targets'
-    );
-    expect(mockAddAsyncExample).not.toHaveBeenCalled();
-  });
-
-  /*
-  Scenario: Rejecting literal-only reply conditions
-  Given a reply condition without any reply context
-  When respondWith is called
-  Then throws before calling the server
-  */
-  it('should reject literal-only reply conditions', async () => {
-    const example = replyExample().withConditions({ static: 'value' });
-
-    await expect(example.respondWith({ body: {} })).rejects.toThrow(
-      'Reply conditions must reference a reply context'
-    );
-    expect(mockAddAsyncExample).not.toHaveBeenCalled();
-  });
-
-  /*
-  Scenario: Rejecting event contexts on reply examples
-  Given a reply condition referencing the event context
-  When respondWith is called
-  Then throws before calling the server
-  */
-  it('should reject event contexts on reply examples', async () => {
-    const example = replyExample().withConditions({ '{$event.name}': 'x' });
-
-    await expect(example.respondWith({ body: {} })).rejects.toThrow(
-      'Reply examples cannot use the event context'
-    );
-    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+    expect(mockAddAsyncExample).toHaveBeenCalledWith(expect.objectContaining({ conditions }));
   });
 });

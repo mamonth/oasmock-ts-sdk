@@ -1,27 +1,31 @@
+import { errorMessage, toError } from '../errors';
 import {
-  extractRequestContext,
-  extractRequestId,
-  matchesStreamFilters,
-} from './internal/stream/filter-match';
+  extractEnvelopeOwnRequestContext,
+  extractEnvelopeRequestId,
+  STREAM_ENVELOPE_TYPES,
+} from '../internal/stream/envelope-metadata';
+import { matchesStreamFilters } from '../internal/stream/filter-match';
 import {
   type INormalizedStreamFilters,
   normalizeStreamFilters,
   validateStreamFilters,
-} from './internal/stream/filter-normalize';
-import { buildStreamQuery } from './internal/stream/filter-query';
+} from '../internal/stream/filter-normalize';
+import { buildStreamQuery } from '../internal/stream/filter-query';
 import {
   type IStreamRequestContext,
   RequestContextCache,
-} from './internal/stream/request-context-cache';
+} from '../internal/stream/request-context-cache';
 import type {
   IEventEnvelope,
   IManageEnvelope,
+  IStreamDebugRecord,
   IStreamFilters,
+  TStreamDebugLogger,
   TStreamHostType,
   TWebSocketFactory,
   Unsubscribe,
   WebSocketLike,
-} from './types';
+} from '../types';
 
 type Handler = (envelope: IManageEnvelope) => void;
 
@@ -83,8 +87,31 @@ function toStreamError(event: unknown): Error {
   return new Error(`Management stream error${suffix}`);
 }
 
-function toError(reason: unknown): Error {
-  return reason instanceof Error ? reason : new Error(String(reason));
+const KNOWN_ENVELOPE_TYPES = new Set<string>(STREAM_ENVELOPE_TYPES);
+
+const ENVELOPE_PAYLOAD_KEYS: Readonly<Record<string, string>> = {
+  event: 'event',
+  push: 'push',
+  consumer: 'consumer',
+  schedule: 'schedule',
+  request: 'request',
+  response: 'response',
+  example: 'example',
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function malformedEnvelopeReason(value: unknown): string | undefined {
+  if (!isRecord(value)) return 'expected a JSON object';
+  if (typeof value.type !== 'string') return 'expected a string type';
+  if (!KNOWN_ENVELOPE_TYPES.has(value.type)) return `unknown envelope type: ${value.type}`;
+  const payloadKey = ENVELOPE_PAYLOAD_KEYS[value.type];
+  if (payloadKey && !isRecord(value[payloadKey])) {
+    return `expected ${payloadKey} to be an object`;
+  }
+  return undefined;
 }
 
 /**
@@ -104,7 +131,8 @@ class StreamConnection {
     private readonly url: string,
     private readonly query: string | undefined,
     private readonly wsFactory: TWebSocketFactory,
-    private readonly onError?: (error: Error) => void
+    private readonly onError?: (error: Error) => void,
+    private readonly onDebug?: TStreamDebugLogger
   ) {}
 
   add(subscription: IStreamSubscription): void {
@@ -159,7 +187,13 @@ class StreamConnection {
       socket.addEventListener('open', () => {});
       socket.addEventListener('message', (event: unknown) => {
         if (this.socket !== socket) return;
-        this.dispatch(this.parse(event));
+        const envelope = this.parse(event);
+        if (!envelope) return;
+        try {
+          this.dispatch(envelope);
+        } catch (error) {
+          this.notifyError(toStreamError(error));
+        }
       });
       socket.addEventListener('close', (event: unknown) => {
         this.handleClose(socket, event);
@@ -231,21 +265,57 @@ class StreamConnection {
     }
   }
 
-  private parse(event: unknown): IManageEnvelope | undefined {
-    const data = (event as { data?: unknown } | null)?.data;
-    if (typeof data !== 'string') return undefined;
+  private notifyDebug(record: IStreamDebugRecord): void {
     try {
-      return JSON.parse(data) as IManageEnvelope;
+      this.onDebug?.(record);
     } catch {
-      return undefined;
+      // A diagnostic hook must not break dispatch or reconnection.
     }
   }
 
-  private dispatch(envelope: IManageEnvelope | undefined): void {
-    if (!envelope) return;
+  private parse(event: unknown): IManageEnvelope | undefined {
+    const data = (event as { data?: unknown } | null)?.data;
+    if (typeof data !== 'string') {
+      this.notifyDebug({
+        event: 'inbound-frame-ignored',
+        reason: 'unsupported-data',
+        message: `Ignoring management stream frame with non-string data (${typeof data})`,
+        data,
+      });
+      return undefined;
+    }
 
-    const requestId = extractRequestId(envelope);
-    const context = extractRequestContext(envelope);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(data);
+    } catch (error) {
+      this.notifyDebug({
+        event: 'inbound-frame-ignored',
+        reason: 'invalid-json',
+        message: `Ignoring management stream frame with invalid JSON: ${errorMessage(error)}`,
+        data,
+        error,
+      });
+      return undefined;
+    }
+
+    const malformed = malformedEnvelopeReason(parsed);
+    if (malformed) {
+      this.notifyDebug({
+        event: 'inbound-frame-ignored',
+        reason: 'invalid-envelope',
+        message: `Ignoring management stream frame with invalid envelope: ${malformed}`,
+        data: parsed,
+      });
+      return undefined;
+    }
+
+    return parsed as IManageEnvelope;
+  }
+
+  private dispatch(envelope: IManageEnvelope): void {
+    const requestId = extractEnvelopeRequestId(envelope);
+    const context = extractEnvelopeOwnRequestContext(envelope);
     if (requestId !== undefined && context !== undefined) {
       this.requestContexts.remember(requestId, context);
     }
@@ -256,13 +326,13 @@ class StreamConnection {
     try {
       const subscriptions = [...this.subscriptions];
       if (envelope.type === 'subscribed') {
+        this.latestSubscribed = envelope;
         for (const subscription of subscriptions) {
           if (!subscription.active) continue;
           if (!subscription.filters.types?.includes('subscribed')) continue;
           subscription.pendingReplay = undefined;
           this.invokeHandler(subscription, envelope);
         }
-        this.latestSubscribed = envelope;
         return;
       }
 
@@ -303,7 +373,8 @@ export class ManagementStream {
   constructor(
     private readonly url: string,
     private readonly wsFactory: TWebSocketFactory,
-    private readonly onError?: (error: Error) => void
+    private readonly onError?: (error: Error) => void,
+    private readonly onDebug?: TStreamDebugLogger
   ) {}
 
   /**
@@ -321,7 +392,13 @@ export class ManagementStream {
     if (connection) {
       connection.add(subscription);
     } else {
-      connection = new StreamConnection(this.url, query, this.wsFactory, this.onError);
+      connection = new StreamConnection(
+        this.url,
+        query,
+        this.wsFactory,
+        this.onError,
+        this.onDebug
+      );
       connection.add(subscription);
       try {
         connection.start();
@@ -343,6 +420,17 @@ export class ManagementStream {
         this.connections.delete(key);
       }
     };
+  }
+
+  /**
+   * Closes every active connection and clears subscriptions. Safe to call
+   * repeatedly; new subscriptions open fresh connections afterward.
+   */
+  close(): void {
+    for (const connection of this.connections.values()) {
+      connection.dispose();
+    }
+    this.connections.clear();
   }
 
   /**

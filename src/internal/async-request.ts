@@ -1,4 +1,5 @@
 import { DEFAULT_ASYNC_PROTOCOL, VALID_DROP_KINDS } from '../constants';
+import { OASMockValidationError } from '../errors';
 import type {
   IAsyncExampleRequest,
   TAsyncConditions,
@@ -28,7 +29,9 @@ export interface INormalizedAsyncExampleRequest
  */
 export function resolveDropKind(drop: TDropKind): TDropKind {
   if (!VALID_DROP_KINDS.includes(drop as (typeof VALID_DROP_KINDS)[number])) {
-    throw new Error(`Invalid drop kind: ${String(drop)}. Must be one of: reset, close`);
+    throw new OASMockValidationError(
+      `Invalid drop kind: ${String(drop)}. Must be one of: ${VALID_DROP_KINDS.join(', ')}`
+    );
   }
   return drop;
 }
@@ -39,7 +42,7 @@ function hasConditions(conditions: TAsyncConditions | undefined): conditions is 
 
 function resolveRequestIntervalMs(value: unknown): number {
   if (typeof value !== 'number') {
-    throw new Error(
+    throw new OASMockValidationError(
       `Invalid interval: ${String(value)}. Interval must be a positive whole number of milliseconds`
     );
   }
@@ -49,16 +52,21 @@ function resolveRequestIntervalMs(value: unknown): number {
 function resolveExampleDrop(drop: TDropKind, isEmission: boolean): TDropKind {
   const resolved = resolveDropKind(drop);
   if (isEmission) {
-    throw new Error(
+    throw new OASMockValidationError(
       'drop is valid only for reply/response examples, not interval/emission/event-context examples'
     );
   }
   return resolved;
 }
 
+function eventIdentityName(conditions: TAsyncConditions): string | undefined {
+  const value = conditions['{$event.name}'];
+  return typeof value === 'string' ? value : undefined;
+}
+
 function validateConditions(conditions: TAsyncConditions, protocol: TAsyncProtocol): boolean {
   if (referencesEventContext(conditions)) {
-    validateEventConditions(conditions, undefined, protocol);
+    validateEventConditions(conditions, eventIdentityName(conditions), protocol);
     return true;
   }
   validateReplyConditions(conditions, protocol);
@@ -98,14 +106,17 @@ export function normalizeAsyncExampleRequest(
     delay: rawDelay,
     ttl: rawTtl,
     drop: rawDrop,
+    protocol: rawProtocol,
     ...rest
   } = params;
-  const protocol = rest.protocol ?? DEFAULT_ASYNC_PROTOCOL;
+  const protocol = rawProtocol ?? DEFAULT_ASYNC_PROTOCOL;
   const conditions = hasConditions(rawConditions) ? rawConditions : undefined;
   const interval = resolveDuration(resolveRequestIntervalMs, rawInterval);
 
   if (interval !== undefined && conditions !== undefined) {
-    throw new Error('Interval examples are single-trigger and cannot have conditions');
+    throw new OASMockValidationError(
+      'Interval examples are single-trigger and cannot have conditions'
+    );
   }
 
   const isEvent = conditions !== undefined && validateConditions(conditions, protocol);
@@ -114,7 +125,7 @@ export function normalizeAsyncExampleRequest(
       ? resolveExampleDrop(rawDrop, interval !== undefined || isEvent)
       : undefined;
 
-  const normalized: INormalizedAsyncExampleRequest = { ...rest };
+  const normalized: INormalizedAsyncExampleRequest = { ...rest, protocol };
   assignResolved(normalized, 'conditions', conditions);
   assignResolved(normalized, 'interval', interval);
   assignResolved(normalized, 'delay', resolveDuration(resolveDelayMs, rawDelay));

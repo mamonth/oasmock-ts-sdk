@@ -1,4 +1,5 @@
 import { EXAMPLE_CLEANUP_DEFAULTS } from '../constants';
+import { OASMockApiError, OASMockValidationError, toError } from '../errors';
 import type { IClearExamplesOptions, TDuration } from '../types';
 import { parseDurationToMs } from './duration';
 
@@ -32,25 +33,17 @@ export interface ICleanupOutcome {
 }
 
 /**
- * Normalizes an arbitrary rejection reason into a human-readable message.
- */
-export function errorMessage(reason: unknown): string {
-  return reason instanceof Error ? reason.message : String(reason);
-}
-
-/**
  * Builds a deletion error that names the example it belongs to.
  */
-export function deletionError(exampleId: string, detail: string, cause?: unknown): Error {
+export function deletionError(
+  exampleId: string,
+  detail: string,
+  cause?: unknown,
+  status?: number,
+  details?: unknown
+): OASMockApiError {
   const message = `Failed to delete example: ${exampleId}${detail}`;
-  return cause === undefined ? new Error(message) : new Error(message, { cause });
-}
-
-/**
- * Normalizes an arbitrary rejection reason into an Error.
- */
-function toError(reason: unknown): Error {
-  return reason instanceof Error ? reason : new Error(errorMessage(reason));
+  return new OASMockApiError(message, status, details, cause);
 }
 
 /**
@@ -60,7 +53,7 @@ function resolvePositiveInteger(value: number | undefined, fallback: number, nam
   const resolved = value ?? fallback;
 
   if (!Number.isInteger(resolved) || resolved < 1) {
-    throw new Error(`${name} must be a positive integer`);
+    throw new OASMockValidationError(`${name} must be a positive integer`);
   }
 
   return resolved;
@@ -77,7 +70,7 @@ function resolveTimeout(value: TDuration | undefined): number {
   const timeoutMs = parseDurationToMs(value);
 
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1) {
-    throw new Error('timeout must be a positive integer number of milliseconds');
+    throw new OASMockValidationError('timeout must be a positive integer number of milliseconds');
   }
 
   return timeoutMs;
