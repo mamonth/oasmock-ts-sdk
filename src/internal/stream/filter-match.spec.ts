@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { IManageEnvelope, TProtocol } from '../../types';
 import { extractEnvelopeOwnRequestContext, extractEnvelopeRequestId } from './envelope-metadata';
-import { matchesStreamFilters } from './filter-match';
+import { matchesStreamFilters, StreamFilterMatcher } from './filter-match';
 import type { INormalizedStreamFilters } from './filter-normalize';
 
 function responseEnvelope(requestId: string, statusCode = 200): IManageEnvelope {
@@ -412,5 +412,35 @@ describe('stream filter matching', () => {
       body: undefined,
       rawBody: undefined,
     });
+  });
+
+  /*
+  Scenario: Normalizing a request context once across repeated filter evaluations
+  Given a response filter set with multiple body fields and a repeated lookup context
+  When StreamFilterMatcher evaluates the same context more than once
+  Then the JSON body is parsed only once for that context
+  */
+  it('should normalize request context parsing once across repeated matches', () => {
+    const parseSpy = vi.spyOn(JSON, 'parse');
+    try {
+      const matcher = new StreamFilterMatcher();
+      const filters: INormalizedStreamFilters = {
+        types: ['response'],
+        bodyFields: { 'user.name': ['Ada'], 'user.other': ['x'] },
+      };
+      const context = {
+        method: 'POST',
+        path: '/users',
+        rawBody: '{"user":{"name":"Ada","other":"x"}}',
+      };
+      const envelope = responseEnvelope('r1');
+      const lookup = () => context;
+
+      expect(matcher.matches(filters, envelope, lookup)).toBe(true);
+      expect(matcher.matches(filters, envelope, lookup)).toBe(true);
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 });

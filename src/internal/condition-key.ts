@@ -12,12 +12,24 @@ import { OASMockValidationError } from '../errors';
  * condition types.
  */
 export function toConditionKey(type: string, value: string): string {
+  if (typeof type !== 'string' || type.trim().length === 0) {
+    throw new OASMockValidationError({ message: 'Condition type must be a non-empty string' });
+  }
   const normalizedType = type.toLowerCase();
 
   if (!VALID_CONDITION_TYPE_SET.has(normalizedType)) {
-    throw new OASMockValidationError(
-      `Invalid condition type: ${type}. Must be one of: ${VALID_CONDITION_TYPES.join(', ')}`
-    );
+    throw new OASMockValidationError({
+      message: `Invalid condition type: ${type}. Must be one of: ${VALID_CONDITION_TYPES.join(', ')}`,
+    });
+  }
+
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new OASMockValidationError({ message: 'Condition value must be a non-empty string' });
+  }
+  if (value.includes('{') || value.includes('}')) {
+    throw new OASMockValidationError({
+      message: 'Condition value must not contain braces or runtime-expression delimiters',
+    });
   }
 
   if (PREFIXED_CONDITION_TYPE_SET.has(normalizedType)) {

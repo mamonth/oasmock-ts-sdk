@@ -78,6 +78,36 @@ describe('ExampleIdStore', () => {
   });
 
   /*
+  Scenario: Snapshotting tracked IDs
+  Given a store with tracked IDs
+  When snapshot is called and the store is later mutated
+  Then the returned array is an independent snapshot
+  */
+  it('should return an independent snapshot', () => {
+    const store = new ExampleIdStore().add('a').add('b');
+
+    const snapshot = store.snapshot();
+    store.add('c');
+
+    expect(snapshot).toEqual(['a', 'b']);
+    expect(store.snapshot()).toEqual(['a', 'b', 'c']);
+  });
+
+  /*
+  Scenario: Removing many tracked IDs
+  Given a store with several IDs
+  When removeMany is called with a subset
+  Then only the listed IDs are removed
+  */
+  it('should remove many IDs', () => {
+    const store = new ExampleIdStore().add('a').add('b').add('c');
+
+    store.removeMany(['a', 'c', 'missing']);
+
+    expect(store.snapshot()).toEqual(['b']);
+  });
+
+  /*
   Scenario: Rejecting an empty example ID
   Given an empty example ID
   When add is called

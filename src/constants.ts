@@ -14,6 +14,11 @@ export const DEFAULT_RESPONSE_CODE = 200;
 export const HTTP_METHODS = ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'HEAD', 'OPTIONS'] as const;
 
 /**
+ * Set view of HTTP_METHODS for fast membership checks.
+ */
+export const HTTP_METHOD_SET = new Set<string>(HTTP_METHODS);
+
+/**
  * Methods shown in request history: HTTP verbs plus `async` for AsyncAPI exchanges.
  */
 export const HISTORY_METHODS = [...HTTP_METHODS, 'async'] as const;
@@ -50,7 +55,12 @@ export const VALID_CONDITION_TYPES = [
   'channel',
 ] as const;
 
-export type ConditionType = (typeof VALID_CONDITION_TYPES)[number];
+export type TConditionType = (typeof VALID_CONDITION_TYPES)[number];
+
+/**
+ * @deprecated Use TConditionType instead.
+ */
+export type ConditionType = TConditionType;
 
 /**
  * Set view of VALID_CONDITION_TYPES for fast membership checks.
@@ -99,6 +109,28 @@ export const DEFAULT_ASYNC_PROTOCOL = 'ws' as const;
 export const MAX_DELAY_MS = 86_400_000;
 
 /**
+ * Inclusive bounds accepted for example response status codes.
+ */
+export const MIN_RESPONSE_CODE = 100;
+export const MAX_RESPONSE_CODE = 599;
+
+/**
+ * Request-history ordering values accepted by the server.
+ */
+export const HISTORY_ORDERS = ['asc', 'desc'] as const;
+
+/**
+ * Set view of HISTORY_ORDERS for fast membership checks.
+ */
+export const HISTORY_ORDER_SET = new Set<string>(HISTORY_ORDERS);
+
+/**
+ * Inclusive bounds for request-history pagination (`limit`).
+ */
+export const HISTORY_LIMIT_MIN = 1;
+export const HISTORY_LIMIT_MAX = 1000;
+
+/**
  * Maximum delay accepted by `setTimeout` (2^31 - 1 ms).
  */
 export const MAX_TIMER_MS = 2_147_483_647;
@@ -134,31 +166,19 @@ export const VALID_DROP_KINDS = ['reset', 'close'] as const;
 export const VALID_DROP_KIND_SET = new Set<string>(VALID_DROP_KINDS);
 
 /**
- * Domain stream envelope types selectable by type (event envelopes are selected by name).
+ * Stream envelope selector metadata is derived from ENVELOPE_METADATA and
+ * re-exported here for existing constant consumers.
  */
-export const STREAM_HOST_TYPES = [
-  'push',
-  'consumer',
-  'schedule',
-  'request',
-  'response',
-  'example',
-] as const;
-
-/**
- * Control-frame envelope type acknowledging a management stream subscription.
- */
-export const STREAM_CONTROL_TYPE = 'subscribed' as const;
-
-/**
- * All stream envelope types selectable by type, including the control frame.
- */
-export const STREAM_SELECTOR_TYPES = [...STREAM_HOST_TYPES, STREAM_CONTROL_TYPE] as const;
+export {
+  STREAM_CONTROL_TYPE,
+  STREAM_HOST_TYPES,
+  STREAM_SELECTOR_TYPES,
+} from './internal/stream/envelope-metadata';
 
 /**
  * Defaults for `MockSDK.clearExamples()`.
  */
 export const EXAMPLE_CLEANUP_DEFAULTS = {
-  CONCURRENCY: 8,
+  BATCH_SIZE: 8,
   TIMEOUT_MS: 30000,
 } as const;

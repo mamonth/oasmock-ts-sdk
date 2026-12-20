@@ -1,4 +1,45 @@
 /**
+ * Structured metadata accepted by the OASMockApiError options constructor.
+ */
+export interface IOASMockApiErrorOptions {
+  message: string;
+  status?: number;
+  details?: unknown;
+  cause?: unknown;
+  exampleId?: string;
+}
+
+/**
+ * Structured metadata accepted by the OASMockValidationError options constructor.
+ */
+export interface IOASMockValidationErrorOptions {
+  message: string;
+  cause?: unknown;
+}
+
+function resolveErrorOptions<T extends { message: string }>(
+  messageOrOptions: unknown,
+  errorName: string,
+  buildPositional: () => T
+): T {
+  if (typeof messageOrOptions === 'string') {
+    return buildPositional();
+  }
+  if (
+    typeof messageOrOptions !== 'object' ||
+    messageOrOptions === null ||
+    Array.isArray(messageOrOptions)
+  ) {
+    throw new TypeError(`${errorName} options must be a non-null object`);
+  }
+  const message = (messageOrOptions as { message?: unknown }).message;
+  if (typeof message !== 'string' || message.trim().length === 0) {
+    throw new TypeError(`${errorName} options.message must be a non-empty string`);
+  }
+  return messageOrOptions as T;
+}
+
+/**
  * Error thrown when the OASMock control API responds with an error payload or
  * returns a malformed response that cannot be represented by the SDK types.
  * Deletion-related errors also carry the failing `exampleId` when available.
@@ -8,18 +49,35 @@ export class OASMockApiError extends Error {
   readonly details?: unknown;
   readonly exampleId?: string;
 
+  constructor(options: IOASMockApiErrorOptions);
+  /**
+   * @deprecated Pass an options object instead:
+   * `new OASMockApiError({ message, status, details, cause, exampleId })`.
+   */
   constructor(
     message: string,
     status?: number,
     details?: unknown,
     cause?: unknown,
     exampleId?: string
+  );
+  constructor(
+    messageOrOptions: string | IOASMockApiErrorOptions,
+    status?: number,
+    details?: unknown,
+    cause?: unknown,
+    exampleId?: string
   ) {
-    super(message, cause === undefined ? undefined : { cause });
+    const options = resolveErrorOptions<IOASMockApiErrorOptions>(
+      messageOrOptions,
+      'OASMockApiError',
+      () => ({ message: messageOrOptions as string, status, details, cause, exampleId })
+    );
+    super(options.message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = 'OASMockApiError';
-    this.status = status;
-    this.details = details;
-    this.exampleId = exampleId;
+    this.status = options.status;
+    this.details = options.details;
+    this.exampleId = options.exampleId;
   }
 }
 
@@ -28,8 +86,19 @@ export class OASMockApiError extends Error {
  * made (invalid durations, namespaces, conditions, async options, etc.).
  */
 export class OASMockValidationError extends Error {
-  constructor(message: string, cause?: unknown) {
-    super(message, cause === undefined ? undefined : { cause });
+  constructor(options: IOASMockValidationErrorOptions);
+  /**
+   * @deprecated Pass an options object instead:
+   * `new OASMockValidationError({ message, cause })`.
+   */
+  constructor(message: string, cause?: unknown);
+  constructor(messageOrOptions: string | IOASMockValidationErrorOptions, cause?: unknown) {
+    const options = resolveErrorOptions<IOASMockValidationErrorOptions>(
+      messageOrOptions,
+      'OASMockValidationError',
+      () => ({ message: messageOrOptions as string, cause })
+    );
+    super(options.message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = 'OASMockValidationError';
   }
 }

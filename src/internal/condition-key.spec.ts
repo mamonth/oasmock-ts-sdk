@@ -56,3 +56,42 @@ describe('toConditionKey', () => {
     expect(toConditionKey('Event', 'data')).toBe('{$event.data}');
   });
 });
+
+describe('toConditionKey invalid inputs', () => {
+  /*
+  Scenario: Rejecting non-string and empty condition types
+  Given null, numbers, objects, arrays, empty, or whitespace condition types
+  When toConditionKey is called
+  Then throws OASMockValidationError instead of a raw TypeError
+  */
+  it.each<[string, unknown]>([
+    ['null', null],
+    ['undefined', undefined],
+    ['number', 1],
+    ['object', {}],
+    ['array', []],
+    ['empty string', ''],
+    ['whitespace', '   '],
+  ])('should reject %s condition type', (_name, type) => {
+    expect(() => toConditionKey(type as string, 'field')).toThrow(OASMockValidationError);
+  });
+
+  /*
+  Scenario: Rejecting non-string, empty, or delimiter-bearing condition values
+  Given null, numbers, empty strings, and values containing braces or template delimiters
+  When toConditionKey is called
+  Then throws OASMockValidationError
+  */
+  it.each<[string, unknown]>([
+    ['null', null],
+    ['number', 1],
+    ['object', {}],
+    ['empty string', ''],
+    ['whitespace', '   '],
+    ['closing brace', 'field}'],
+    ['opening brace', 'field{'],
+    ['template delimiter', '{$request.query.id}'],
+  ])('should reject %s condition value', (_name, value) => {
+    expect(() => toConditionKey('query', value as string)).toThrow(OASMockValidationError);
+  });
+});

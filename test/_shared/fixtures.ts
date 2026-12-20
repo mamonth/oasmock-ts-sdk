@@ -12,6 +12,90 @@ export interface OASMockServer {
   stop: () => Promise<void>;
 }
 
+export interface ChildExitTracker {
+  hasExited(): boolean;
+  waitForExit(): Promise<void>;
+  dispose(): void;
+}
+
+/**
+ * Tracks a child process lifecycle through exit/close events instead of the
+ * unreliable `killed` flag, which becomes true as soon as a signal is sent.
+ */
+export function createChildExitTracker(child: ChildProcess): ChildExitTracker {
+  let exited = child.exitCode !== null || child.signalCode !== null;
+  let resolveExit: (() => void) | undefined;
+  const exitPromise = new Promise<void>((resolve) => {
+    resolveExit = resolve;
+  });
+
+  const markExited = () => {
+    exited = true;
+    resolveExit?.();
+    resolveExit = undefined;
+  };
+
+  if (!exited) {
+    child.once('exit', markExited);
+    child.once('close', markExited);
+  }
+
+  return {
+    hasExited: () => exited,
+    waitForExit: () => (exited ? Promise.resolve() : exitPromise),
+    dispose: () => {
+      child.removeListener('exit', markExited);
+      child.removeListener('close', markExited);
+    },
+  };
+}
+
+async function waitForExitWithTimeout(
+  exitPromise: Promise<void>,
+  timeoutMs: number
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (exited: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolve(exited);
+    };
+    timer = setTimeout(() => finish(false), timeoutMs);
+    void exitPromise.then(() => finish(true));
+  });
+}
+
+function signalChild(child: ChildProcess, signal: NodeJS.Signals): void {
+  try {
+    child.kill(signal);
+  } catch {
+    // The child may exit between the state check and signal delivery.
+  }
+}
+
+/**
+ * Stops a child gracefully with SIGTERM, escalating to SIGKILL when it is still
+ * running after the grace period. Resolves after exit or after SIGKILL delivery.
+ */
+export async function stopChildProcess(
+  child: ChildProcess,
+  tracker: ChildExitTracker,
+  graceMs: number
+): Promise<void> {
+  if (tracker.hasExited()) return;
+
+  const exitPromise = tracker.waitForExit();
+  signalChild(child, 'SIGTERM');
+  if (await waitForExitWithTimeout(exitPromise, graceMs)) return;
+  if (tracker.hasExited()) return;
+
+  signalChild(child, 'SIGKILL');
+  await waitForExitWithTimeout(exitPromise, graceMs);
+}
+
 async function getBinaryPath(): Promise<string> {
   const binaryPath = join(__dirname, '../../node_modules/oasmock/bin/oasmock');
 
@@ -66,6 +150,7 @@ export async function startOASMockServer(
   const childProcess = spawn(binaryPath, args, {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
+  const exitTracker = createChildExitTracker(childProcess);
 
   let stdout = '';
   let stderr = '';
@@ -86,54 +171,68 @@ export async function startOASMockServer(
 
   // Wait for server to be ready (check for listening message)
   return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      cleanup();
-      reject(new Error(`Server startup timeout. stdout: ${stdout}, stderr: ${stderr}`));
-    }, DEFAULT_TIMEOUTS.SERVER_START);
+    let settled = false;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
 
     const cleanup = () => {
-      clearTimeout(timeout);
+      if (timeout !== undefined) {
+        clearTimeout(timeout);
+        timeout = undefined;
+      }
       childProcess.stdout?.removeAllListeners();
       childProcess.stderr?.removeAllListeners();
+      childProcess.removeListener('error', handleError);
+      childProcess.removeListener('exit', handleExit);
     };
 
-    const readyListener = (data: Buffer) => {
-      const output = data.toString();
-      if (output.includes('Mock server started')) {
-        cleanup();
-        resolve({
-          baseUrl: `http://localhost:${port}`,
-          process: childProcess,
-          stop: () => stopServer(childProcess),
-        });
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (childProcess.pid === undefined) {
+        exitTracker.dispose();
+        reject(error);
+        return;
       }
+      void stopChildProcess(childProcess, exitTracker, DEFAULT_TIMEOUTS.SERVER_TERM_GRACE).then(
+        () => {
+          exitTracker.dispose();
+          reject(error);
+        }
+      );
     };
+
+    function handleError(error: Error): void {
+      fail(error);
+    }
+
+    function handleExit(code: number | null): void {
+      fail(new Error(`Server exited with code ${code}. stdout: ${stdout}, stderr: ${stderr}`));
+    }
+
+    const readyListener = (data: Buffer) => {
+      if (settled) return;
+      const output = data.toString();
+      if (!output.includes('Mock server started')) return;
+      settled = true;
+      cleanup();
+      resolve({
+        baseUrl: `http://localhost:${port}`,
+        process: childProcess,
+        stop: async () => {
+          await stopChildProcess(childProcess, exitTracker, DEFAULT_TIMEOUTS.SERVER_TERM_GRACE);
+          exitTracker.dispose();
+        },
+      });
+    };
+
+    timeout = setTimeout(() => {
+      fail(new Error(`Server startup timeout. stdout: ${stdout}, stderr: ${stderr}`));
+    }, DEFAULT_TIMEOUTS.SERVER_START);
 
     childProcess.stdout?.on('data', readyListener);
     childProcess.stderr?.on('data', readyListener);
-
-    childProcess.on('error', (err) => {
-      cleanup();
-      reject(err);
-    });
-
-    childProcess.on('exit', (code) => {
-      cleanup();
-      reject(new Error(`Server exited with code ${code}. stdout: ${stdout}, stderr: ${stderr}`));
-    });
-  });
-}
-
-async function stopServer(childProcess: ChildProcess): Promise<void> {
-  return new Promise((resolve) => {
-    childProcess.on('exit', () => resolve());
-    childProcess.kill('SIGTERM');
-
-    setTimeout(() => {
-      if (!childProcess.killed) {
-        childProcess.kill('SIGKILL');
-      }
-      resolve();
-    }, DEFAULT_TIMEOUTS.SERVER_TERM_GRACE);
+    childProcess.on('error', handleError);
+    childProcess.on('exit', handleExit);
   });
 }

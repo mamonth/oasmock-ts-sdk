@@ -13,10 +13,11 @@ npm install oasmock-sdk
 - Requires OASMock server `oasmock >= 0.1.3`; older OASMock versions are unsupported.
 - This SDK release is v2.0.0 and includes breaking SDK API and behavior changes relative to the v0.1.x baseline, including the `THistoryMethod` widening, server-optional history item fields, stream type and behavior changes, stricter client-side validation (`OASMockValidationError` for local validation; state operators are validated locally), and HTTP error behavior (`OASMockApiError` for server validation/API errors; `deleteExample`/`clearExamples` continue to treat `404` as already removed).
 - Additional migration and compatibility notes from the v0.1.x baseline:
-  - `getLastRequest()` now always requests `order: 'desc'`, `limit: 1` and ignores caller-supplied `offset`, `order`, and `limit` (previously forwarded).
+  - `getLastRequest()` locally validates its options like `getRequestList()`, then always requests `order: 'desc'`, `limit: 1` and omits `offset` regardless of valid caller-supplied `order`, `limit`, and `offset` (previously forwarded).
   - Consumer records with a missing/empty `connectionId` or `channel`, or an invalid/missing `protocol`, now reject with `OASMockApiError` even where the generated schema marks some of those fields optional.
   - Response header arrays in sync and async examples are normalized to a single comma-separated string (`', '` join) on the wire.
-  - Local validation is stricter and rejects malformed inputs with `OASMockValidationError` instead of raw `TypeError`s (e.g. non-object options/conditions/field maps, non-string durations/namespaces, timeouts above `2147483647` ms).
+  - Local validation is stricter and rejects malformed inputs with `OASMockValidationError` instead of raw `TypeError`s (e.g. non-object options/conditions/field maps, invalid `MockSDK` base URLs that are not absolute `http://`/`https://` URLs or contain query/hash components, unknown or mistyped constructor/scope options, non-string durations/namespaces, timeouts above `2147483647` ms). `null`/`undefined` constructor and scope options remain accepted as "no options".
+  - Request builders expose typed `withBody()`, `withState()`, `withEnv()`, and `withCondition()` helpers (alongside the existing escape hatch), and async `push()` options accept `code` and `headers` alongside `ttl`/`validate`/`once` (`drop` is reply-builder only and rejected on push options).
   - `ManagementStream.onEnvelopeType()` is now generic over the envelope type and infers the handler's envelope shape; existing handlers annotated with a wider envelope union remain assignable.
 
 ## Basic Usage
@@ -72,6 +73,32 @@ async function runScenario() {
 }
 ```
 
+When extending `MockSDK`, override the protected `createScopeInstance()` hook
+and build the scope with `buildScope()`. Both `createScope()` and the
+`runInScope()` callback are then typed as your subclass scope automatically,
+with no need to override `createScope()`:
+
+```typescript
+import { MockSDK, type IMockSDKOptions } from 'oasmock-sdk'
+
+class CustomMockSDK extends MockSDK {
+  protected override createScopeInstance(options?: IMockSDKOptions): CustomMockSDK {
+    return this.buildScope(CustomMockSDK, options)
+  }
+
+  custom(): string {
+    return 'custom'
+  }
+}
+
+const customSdk = new CustomMockSDK('http://localhost:19191')
+const customScope = customSdk.createScope() // CustomMockSDK
+await customSdk.runInScope(async (scope) => {
+  // scope is CustomMockSDK; result type follows the scenario return type
+  return scope.custom()
+})
+```
+
 `runInScope()` rethrows a scenario error unchanged, throws a cleanup error when
 the scenario succeeded, and rejects with an `AggregateError` containing both
 errors when both fail. When managing a scope manually, call `clearExamples()`
@@ -92,14 +119,16 @@ try {
 ```
 
 `sdk.exampleIds` is the client-based ledger itself (iterable, with local-only
-`add`/`remove`/`reset`). `clearExamples()` snapshots that ledger, issues bounded,
-timed-out `DELETE` requests (8 in flight and 30s per request by default; override
-with `{ concurrency, timeout }`, where `timeout` accepts milliseconds or a
-duration string like `'10s'` up to `2147483647` ms), and removes successfully
-deleted IDs; already-absent examples (404) count as deleted, while failed IDs
-stay tracked for a later retry. Non-object options and invalid timeout values
-reject locally with `OASMockValidationError`. Explicit deletion errors reject
-with an `AggregateError` after the remaining attempts settle; each entry is an
+`add`/`remove`/`reset`). `clearExamples()` snapshots that ledger, issues timed-out
+`DELETE` requests in fixed-size batches (8 per batch and 30s per request by
+default; override with `{ batchSize, timeout }`, where `timeout` accepts
+milliseconds or a duration string like `'10s'` up to `2147483647` ms), and
+removes successfully deleted IDs; already-absent examples (404) count as
+deleted, while failed IDs stay tracked for a later retry. `concurrency` remains
+a deprecated alias for `batchSize`; specifying both rejects locally. Non-object
+options and invalid `batchSize` or timeout values reject locally with
+`OASMockValidationError`. Explicit deletion errors reject with an
+`AggregateError` after the remaining attempts settle; each entry is an
 `OASMockApiError` naming the example and carrying its `exampleId`.
 
 ### Async (AsyncAPI) management
@@ -150,6 +179,8 @@ off()        // unsubscribe; the connection closes when its last handler is remo
 offEvents()  // unsubscribe the event subscription too
 ```
 
+`IAsyncChannel.fireEvent()` is the same global operation as `MockSDK.fireEvent()` and is not scoped to the channel; use `IAsyncChannel.push()` for channel-targeted delivery.
+
 ### v0.1.3 features
 
 #### State management
@@ -157,13 +188,18 @@ offEvents()  // unsubscribe the event subscription too
 ```typescript
 // Write state with path-aware keys and operators; omit namespace for the empty namespace.
 // Namespaces are raw schema prefixes: '/v1' stays '/v1' (trailing slashes are trimmed).
-// Malformed operator shapes are rejected locally with OASMockValidationError.
+// Operator precedence matches the server: append < merge < increment < value; only the
+// winning operator's payload is validated locally, and other co-present payloads and
+// extra keys are ignored. `increment` accepts a finite number or numeric string.
+// Malformed winning operator payloads reject locally with OASMockValidationError.
 await mockSDK.state.set(
   {
     greeting: 'hello',
     'orders.count': { increment: 1 },
+    'orders.retries': { increment: '2', append: [9] }, // increment wins over append
     flags: { merge: { beta: true } },
     obsolete: null, // delete
+    explicitNull: { value: null },
   },
   '/v1'
 )
@@ -179,7 +215,8 @@ await mockSDK.state.clearAll()
 
 ```typescript
 // Dynamic WS/HTTP reply example (omit withConditions for an unconditional reply).
-// Reply delay/drop are configured on the builder, not in respondWith response data.
+// Reply delay/drop are configured on the builder, not in respondWith response data;
+// passing defined delay/drop there is rejected with OASMockValidationError.
 await mockSDK
   .asyncChannel('/schema-prefix/chat', 'ws')
   .onReply()
@@ -259,18 +296,35 @@ const offLifecycle = mockSDK.on(
 )
 const offReady = mockSDK.onType('subscribed', () => console.log('stream subscribed'))
 const offExample = mockSDK.onType('example', ({ example }) => console.log(example.exampleId))
+const offUserCreated = mockSDK.onEvent('user.created', ({ event }) => console.log(event.name))
 offLifecycle()
 offReady()
 offExample()
+offUserCreated()
+```
+
+All `sdk.on(string, ...)` forms are **deprecated** compatibility paths: prefer
+`onEvent()` for event names, `onType()` for domain/control envelope types, and
+`on(filters, handler)` for full filter objects. Runtime behavior is unchanged,
+including the `'request'` trap: `sdk.on('request', ...)` is treated as an event
+name, not request envelopes. Migration:
+
+```typescript
+// DEPRECATED compatibility paths
+mockSDK.on('push', handler)          // -> mockSDK.onType('push', handler)
+mockSDK.on('user.created', handler)  // -> mockSDK.onEvent('user.created', handler)
+mockSDK.on('request', handler)       // event named 'request', not request envelopes
+                                     // -> mockSDK.onType('request', handler)
 ```
 
 The stream sends a `subscribed` control frame first (no `seq`), has no replay, and
 domain envelopes carry an optional, sparse global `seq` when one is assigned
 (`IEventEnvelope`, `IPushEnvelope`, and the other domain envelopes declare `seq?: number`).
 Malformed inbound frames are ignored without throwing or interrupting delivery; configure
-`onStreamDebug` to observe ignored-frame diagnostic records. Filter normalization mirrors
-the server query parser: plural string filters and field-map values are trimmed with empty
-entries dropped, `channels` drop empty entries, and `events: ''` maps to the `*` wildcard;
+`onStreamDebug` to observe ignored-frame diagnostic records. Unknown filter keys (such as a
+`type`/`types` typo) are rejected with `OASMockValidationError` instead of being ignored. Filter
+normalization mirrors the server query parser: plural string filters and field-map values are
+trimmed with empty entries dropped, `channels` drop empty entries, and `events: ''` maps to the `*` wildcard;
 missing/empty method or protocol values pass those filters during matching. Glob patterns
 use a bounded LRU regex cache (512 entries) and correlated request contexts use a bounded
 cache (1000 entries). Readiness is per filter-set connection:
@@ -302,6 +356,11 @@ for self-signed certificates.
 - Server-side options such as raw WebSocket keepalive (`--ws-read-idle`,
   `x-ws-*`), global `--delay`, and RPC procedure-path routing are configured on
   the OASMock server; see the upstream OASMock docs for flags and spec extensions.
+- Duration inputs use context-specific named types: `TDurationString` for
+  documented duration strings, `TDurationMs` for millisecond numbers (delay,
+  interval, timeout), and `TDurationSec` for second numbers (ttl). The legacy
+  `TDuration = TDurationString | TDurationMs | TDurationSec` union remains
+  exported for backward compatibility.
 - Example/reply delays enforce a `0..86400000 ms` (24h) client-side bound;
   `fireEvent()` and `pushToChannel()` accept any non-negative whole-millisecond
   delivery delay (no 24h cap).
@@ -312,7 +371,10 @@ for self-signed certificates.
   with `exampleId`.
 - `IMockSDKOptions` accepts a custom `fetch` for HTTP transport and an
   `onStreamDebug` hook for ignored malformed stream frames. Async example
-  builders validate delay/drop at terminal `push`/`respondWith` calls.
+  builders reject runtime `drop` in `push()`/`pushOnce()` options and runtime
+  `delay`/`drop` in `respondWith()`/`respondWithOnce()` response data with
+  `OASMockValidationError`; configure reply timing/drop with `withDelay()` and
+  `withDrop()`.
 
 ## API Reference
 
@@ -344,8 +406,9 @@ npm run typecheck:test
 
 `npm run typecheck` checks the library sources. `npm run typecheck:test` also
 checks unit specs, integration tests, and compile-time API assertions against
-the source types; run `npm run build` first when exercising the integration
-tests.
+the source types. Integration tests rebuild `dist/` automatically, and the build
+tests type-check packed ESM and CJS consumer tarballs under Node16, NodeNext,
+and Bundler module resolution with `skipLibCheck: false`.
 
 ## Releasing
 

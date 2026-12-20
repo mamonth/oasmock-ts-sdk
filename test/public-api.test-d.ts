@@ -1,20 +1,35 @@
 import {
+  type ConditionType,
+  type CookieRecord,
+  type HeaderRecord,
   type IAsyncChannel,
   type IAsyncEventExample,
+  type IAsyncExample,
   type IAsyncExampleRequest,
+  type IAsyncPushOptions,
   type IAsyncReplyExample,
   type IAsyncReplyResponse,
+  type IClearExamplesOptions,
   type IConsumer,
   type IConsumerEnvelope,
+  type IConsumerStream,
+  type IDisconnectOptions,
   type IEventEnvelope,
+  type IExampleCleanupResult,
   type IExampleEnvelope,
+  type IExampleIds,
+  type IFireEventOptions,
   type IGetRequestHistoryOptions,
   type IManageEnvelope,
   type IMockSDKOptions,
+  type IOASMockApiErrorOptions,
+  type IOASMockValidationErrorOptions,
   type IPushEnvelope,
   type IPushMessageOptions,
+  type IRequestConditions,
   type IRequestEnvelope,
   type IRequestHistoryItem,
+  type IResponseData,
   type IResponseEnvelope,
   type IScheduleEnvelope,
   type IStateApi,
@@ -33,18 +48,31 @@ import {
   OASMockApiError,
   OASMockValidationError,
   SDKEvent,
+  type TAsyncConditions,
   type TAsyncProtocol,
+  type TConditionType,
   type TConsumerProtocol,
   type TDropKind,
+  type TDuration,
+  type TDurationMs,
+  type TDurationSec,
+  type TDurationString,
   type THistoryDirection,
   type THistoryMethod,
   type TMethod,
   type TProtocol,
   type TStateMap,
+  type TStateOperator,
   type TStateSnapshot,
   type TStateValues,
+  type TStateWriteValue,
+  type TStreamDebugLogger,
+  type TStreamDebugReason,
   type TStreamHostType,
+  type TWebSocketFactory,
   type Unsubscribe,
+  type URLSearchParamsInit,
+  type WebSocketLike,
 } from 'oasmock-sdk';
 
 type Equal<X, Y> =
@@ -140,6 +168,17 @@ export type AsyncEventWithDelayReturnsThis = Assert<
   Equal<ReturnType<IAsyncEventExample['withDelay']>, IAsyncEventExample>
 >;
 
+export type AsyncBuilderDurationParameters = Assert<
+  Equal<
+    [
+      Parameters<IAsyncEventExample['withDelay']>[0],
+      Parameters<IAsyncReplyExample['withDelay']>[0],
+      Parameters<IAsyncChannel['onInterval']>[0],
+    ],
+    [TDurationString | TDurationMs, TDurationString | TDurationMs, TDurationString | TDurationMs]
+  >
+>;
+
 export type AsyncChannelPushAcceptsMessageOptions = Assert<
   Equal<Parameters<IAsyncChannel['push']>[1], Omit<IPushMessageOptions, 'payload'> | undefined>
 >;
@@ -229,6 +268,20 @@ export type MockSdkOnEventInfersEventEnvelope = Assert<
   Equal<Parameters<MockSDK['onEvent']>[1], (envelope: IEventEnvelope) => void>
 >;
 
+export type PublicSubscribeHandlerReturnsVoid = Assert<
+  Equal<Parameters<ManagementStream['subscribe']>[1], (envelope: IManageEnvelope) => void>
+>;
+
+export type NonVoidExpressionCallbackAssignableToOnEvent = Assert<
+  ((envelope: IEventEnvelope) => number) extends Parameters<MockSDK['onEvent']>[1] ? true : false
+>;
+
+export type NonVoidExpressionCallbackAssignableToSubscribe = Assert<
+  ((envelope: IManageEnvelope) => number) extends Parameters<ManagementStream['subscribe']>[1]
+    ? true
+    : false
+>;
+
 export type MockSdkOnEventOptionsExcludeTypes = Assert<
   Equal<Parameters<MockSDK['onEvent']>[2], Omit<IStreamFilters, 'types'> | undefined>
 >;
@@ -277,7 +330,258 @@ export type StreamFilterResponseCodesAcceptScalarOrArray = Assert<
   Equal<IStreamFilters['responseCodes'], number | readonly number[] | undefined>
 >;
 
+export type CookieRecordPreserved = Assert<Equal<CookieRecord, Record<string, string>>>;
+
+export type HeaderRecordPreserved = Assert<Equal<HeaderRecord, Record<string, string | string[]>>>;
+
+export type DurationPreserved = Assert<Equal<TDuration, number | string>>;
+
+export type DurationAliasesPreserved = Assert<
+  Equal<[TDurationString, TDurationMs, TDurationSec], [string, number, number]>
+>;
+
+export type AsyncExampleRequestDurationFields = Assert<
+  Equal<
+    Pick<IAsyncExampleRequest, 'interval' | 'delay' | 'ttl'>,
+    {
+      interval?: TDurationMs;
+      delay?: TDurationString | TDurationMs;
+      ttl?: TDurationString | TDurationSec;
+    }
+  >
+>;
+
+export type AsyncConditionsPreserved = Assert<Equal<TAsyncConditions, Record<string, unknown>>>;
+
+export type StateOperatorPreserved = Assert<
+  Equal<
+    TStateOperator,
+    {
+      value?: unknown;
+      increment?: number | string;
+      append?: unknown[];
+      merge?: Record<string, unknown>;
+    }
+  >
+>;
+
+export type StateWriteValuePreserved = Assert<
+  Equal<
+    TStateWriteValue,
+    TStateOperator | null | string | number | boolean | unknown[] | { [key: string]: unknown }
+  >
+>;
+
+export type StreamDebugReasonPreserved = Assert<
+  Equal<TStreamDebugReason, 'unsupported-data' | 'invalid-json' | 'invalid-envelope'>
+>;
+
+export type StreamDebugLoggerPreserved = Assert<
+  Equal<TStreamDebugLogger, (record: IStreamDebugRecord) => void>
+>;
+
+export type WebSocketFactoryPreserved = Assert<
+  Equal<TWebSocketFactory, (url: string) => WebSocketLike>
+>;
+
+export type UrlSearchParamsInitPreserved = Assert<
+  Equal<
+    URLSearchParamsInit,
+    | URLSearchParams
+    | string
+    | Record<string, string | readonly string[]>
+    | Iterable<[string, string]>
+  >
+>;
+
+export type ExampleCleanupResultShape = Assert<Equal<IExampleCleanupResult, { deleted: string[] }>>;
+
+export type ClearExamplesOptionsShape = Assert<
+  Equal<
+    IClearExamplesOptions,
+    { batchSize?: number; concurrency?: number; timeout?: TDurationString | TDurationMs }
+  >
+>;
+
+export type AsyncPushOptionsShape = Assert<
+  Equal<
+    IAsyncPushOptions,
+    {
+      ttl?: TDurationString | TDurationSec;
+      validate?: boolean;
+      once?: boolean;
+      code?: number;
+      headers?: Record<string, string | string[]>;
+    }
+  >
+>;
+
+export type ConditionTypeAliasPreserved = Assert<Equal<TConditionType, ConditionType>>;
+
+export type ConditionTypeUnion = Assert<
+  Equal<
+    TConditionType,
+    | 'path'
+    | 'query'
+    | 'header'
+    | 'cookie'
+    | 'body'
+    | 'state'
+    | 'env'
+    | 'event'
+    | 'connection'
+    | 'message'
+    | 'channel'
+  >
+>;
+
+export type RequestBuilderConditionMethods = Assert<
+  Equal<
+    [
+      Parameters<MockSDKRequest['withBody']>[0],
+      Parameters<MockSDKRequest['withState']>[0],
+      Parameters<MockSDKRequest['withEnv']>[0],
+      Parameters<MockSDKRequest['withCondition']>,
+      ReturnType<MockSDKRequest['withCondition']>,
+    ],
+    [
+      Record<string, unknown>,
+      Record<string, unknown>,
+      Record<string, string>,
+      [TConditionType, string, unknown],
+      MockSDKRequest,
+    ]
+  >
+>;
+
+export type ApiErrorOptionsShape = Assert<
+  Equal<
+    IOASMockApiErrorOptions,
+    {
+      message: string;
+      status?: number;
+      details?: unknown;
+      cause?: unknown;
+      exampleId?: string;
+    }
+  >
+>;
+
+export type ValidationErrorOptionsShape = Assert<
+  Equal<IOASMockValidationErrorOptions, { message: string; cause?: unknown }>
+>;
+
+export type FireEventOptionsShape = Assert<
+  Equal<
+    IFireEventOptions,
+    {
+      payload?: Record<string, unknown>;
+      delay?: TDurationString | TDurationMs;
+      global?: boolean;
+    }
+  >
+>;
+
+export type PushMessageOptionsShape = Assert<
+  Equal<
+    IPushMessageOptions,
+    {
+      connectionId?: string;
+      payload?: unknown;
+      delay?: TDurationString | TDurationMs;
+    }
+  >
+>;
+
+export type DisconnectOptionsShape = Assert<
+  Equal<IDisconnectOptions, { code?: number; reason?: string; abrupt?: boolean }>
+>;
+
+export type ConsumerStreamShape = Assert<
+  Equal<IConsumerStream, { connectionId?: string; invocationId?: string; streamId?: string }>
+>;
+
+export type RequestConditionsShape = Assert<
+  Equal<Pick<IRequestConditions, 'path' | 'method'>, { path: string; method?: TMethod }>
+>;
+
+export type ResponseDataShape = Assert<
+  Equal<
+    Pick<
+      IResponseData,
+      'once' | 'validate' | 'ttl' | 'code' | 'body' | 'headers' | 'delay' | 'drop'
+    >,
+    {
+      once?: boolean;
+      validate?: boolean;
+      ttl?: TDurationString | TDurationSec;
+      code?: number;
+      body?: string | number | boolean | unknown[] | { [key: string]: unknown };
+      headers?: Record<string, string | string[]>;
+      delay?: TDurationString | TDurationMs;
+      drop?: TDropKind;
+    }
+  >
+>;
+
+export type AsyncExampleBuilderSurface = Assert<
+  Equal<
+    [
+      ReturnType<IAsyncExample['withConditions']>,
+      ReturnType<IAsyncExample['push']>,
+      Parameters<IAsyncExample['push']>[1],
+    ],
+    [IAsyncExample, Promise<string>, IAsyncPushOptions | undefined]
+  >
+>;
+
+export type ExampleIdsLedgerSurface = Assert<
+  Equal<
+    Pick<IExampleIds, 'size' | 'has' | 'remove' | 'reset'>,
+    {
+      readonly size: number;
+      has(id: string): boolean;
+      remove(id: string): boolean;
+      reset(): void;
+    }
+  >
+>;
+
+export type ExampleIdsAddReturnsThis = Assert<Equal<ReturnType<IExampleIds['add']>, IExampleIds>>;
+
 declare const sdk: MockSDK;
+
+class ScopedCustomMockSDK extends MockSDK {
+  protected override createScopeInstance(options?: IMockSDKOptions): ScopedCustomMockSDK {
+    return this.buildScope(ScopedCustomMockSDK, options);
+  }
+
+  custom(): string {
+    return 'custom';
+  }
+}
+
+declare const scopedSdk: ScopedCustomMockSDK;
+
+export type BaseCreateScopeReturnsMockSDK = Assert<
+  Equal<ReturnType<MockSDK['createScope']>, MockSDK>
+>;
+
+export type SubclassCreateScopeReturnsSubclass = Assert<
+  Equal<ReturnType<ScopedCustomMockSDK['createScope']>, ScopedCustomMockSDK>
+>;
+
+export function baseCreateScopeReturnsMockSDK(): MockSDK {
+  const scope = sdk.createScope();
+  void (true as Assert<Equal<typeof scope, MockSDK>>);
+  return scope;
+}
+
+export function subclassCreateScopeReturnsSubclass(): ScopedCustomMockSDK {
+  const scope = scopedSdk.createScope();
+  void (true as Assert<Equal<typeof scope, ScopedCustomMockSDK>>);
+  return scope;
+}
 
 export function onTypeRequestInfersRequestEnvelope(): void {
   sdk.onType('request', (envelope) => {
@@ -328,6 +632,19 @@ export function onLegacyPushInfersPushEnvelope(): void {
     const channel: string | undefined = envelope.push.channel;
     void channel;
   });
+}
+
+export function onLegacyStringOverloadsRemainCompatible(): Unsubscribe[] {
+  const handler = () => {};
+  return [
+    sdk.on('push', handler),
+    sdk.on('consumer', handler),
+    sdk.on('schedule', handler),
+    sdk.on('user.created', handler),
+    sdk.on('request', handler),
+    sdk.onEvent('request', handler),
+    sdk.onType('request', handler),
+  ];
 }
 
 export function onLegacyAliasRejectsEventHandler(): void {
@@ -426,11 +743,34 @@ export async function runInScopeAcceptsSyncScenario(): Promise<string> {
   });
 }
 
+export async function subclassRunInScopeInfersScopeAndResult(): Promise<number> {
+  return scopedSdk.runInScope(async (scope) => {
+    void (true as Assert<Equal<typeof scope, ScopedCustomMockSDK>>);
+    const value: string = scope.custom();
+    void value;
+    return 42;
+  });
+}
+
+export async function subclassRunInScopeAcceptsSyncScenario(): Promise<string> {
+  return scopedSdk.runInScope((scope) => {
+    void (true as Assert<Equal<typeof scope, ScopedCustomMockSDK>>);
+    return scope.custom();
+  });
+}
+
 export async function stateApiSurface(): Promise<void> {
   await sdk.state.set(
     { greeting: 'hello', 'orders.count': { increment: 1 }, obsolete: null },
     '/v1'
   );
+  const mixedStateValues: TStateValues = {
+    count: { increment: '2', append: [9] },
+    replaced: { value: 4, increment: 'ignored' },
+    extra: { value: 1, extra: true },
+    explicitNull: { value: null },
+  };
+  await sdk.state.set(mixedStateValues, '/v1');
   const namespace: TStateMap = await sdk.state.get('/v1');
   const all: TStateSnapshot = await sdk.state.list();
   await sdk.state.clearNamespace();
@@ -455,4 +795,60 @@ export function asyncChannelReplySurface(channel: IAsyncChannel): Promise<string
     .withDelay('250ms')
     .withDrop('close')
     .respondWithOnce({ body: { kind: 'pong' } });
+}
+
+export function requestBuilderConditionSurface(): Promise<string> {
+  return sdk
+    .onRequest('/orders', 'POST')
+    .withBody({ 'items.id': '1' })
+    .withState({ counter: { increment: 1 } })
+    .withEnv({ API_KEY: 'secret' })
+    .withCondition('query', 'id', '123')
+    .withHeaders({ authorization: 'Bearer token' })
+    .withCookies({ session: 'abc' })
+    .withSearchParams({ page: '1' })
+    .respondWith({ code: 201 });
+}
+
+export function asyncEventPushAcceptsResponseOptions(channel: IAsyncChannel): Promise<string> {
+  return channel
+    .onEvent('user.created')
+    .push({ ok: true }, { code: 201, headers: { 'x-reply': ['a', 'b'] } });
+}
+
+export function asyncEventPushRejectsDropOption(channel: IAsyncChannel): Promise<string> {
+  const example = channel.onEvent('user.created');
+  // @ts-expect-error drop is not supported on async push options
+  return example.push({ ok: true }, { drop: 'reset' });
+}
+
+export function apiErrorOptionsConstructors(): [OASMockApiError, OASMockValidationError] {
+  return [
+    new OASMockApiError({ message: 'failed', status: 400, details: {}, exampleId: 'ex-1' }),
+    new OASMockValidationError({ message: 'invalid', cause: new TypeError('bad') }),
+  ];
+}
+
+export function publicSubscriptionHandlersAcceptExpressionBodiedCallbacks(
+  stream: ManagementStream
+): void {
+  const events: IEventEnvelope[] = [];
+  const pushes: IPushEnvelope[] = [];
+  const all: IManageEnvelope[] = [];
+  sdk.onEvent('evt', (env) => events.push(env));
+  sdk.onType('push', (env) => pushes.push(env));
+  sdk.on('evt', (env) => events.push(env));
+  sdk.on('push', (env) => pushes.push(env));
+  sdk.on({ types: 'request' }, (env) => all.push(env));
+  stream.subscribe({ types: ['push'] }, (env) => all.push(env));
+  stream.onEventName('evt', (env) => events.push(env));
+  stream.onEnvelopeType('push', (env) => pushes.push(env));
+}
+
+export function consumerConstructors(sdk: MockSDK): MockSDKConsumer[] {
+  return [
+    new MockSDKConsumer({ sdk, connectionId: 'conn-1', channel: '/ch' }),
+    new MockSDKConsumer(sdk, 'conn-1', '/ch'),
+    new MockSDKConsumer(sdk, 'conn-1', '/ch', 'ws', [], '/hub/ws/account/qa'),
+  ];
 }

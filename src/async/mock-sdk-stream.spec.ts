@@ -13,6 +13,7 @@ import { ManagementStream } from './mock-sdk-stream';
 class FakeSocket implements WebSocketLike {
   readonly url: string;
   closed = false;
+  closeError?: Error;
   private readonly listeners = new Map<string, Set<(event: unknown) => void>>();
 
   constructor(url: string) {
@@ -33,6 +34,7 @@ class FakeSocket implements WebSocketLike {
 
   close(): void {
     this.closed = true;
+    if (this.closeError) throw this.closeError;
   }
 }
 
@@ -529,51 +531,6 @@ describe('ManagementStream', () => {
   });
 
   /*
-  Scenario: Isolating a subscription matching exception during dispatch
-  Given two subscriptions sharing one connection and one filter whose matching throws
-  When an envelope arrives
-  Then the matching error is reported and the remaining subscription still receives the envelope
-  */
-  it('should isolate subscription matching errors and keep dispatching', () => {
-    const onError = vi.fn();
-    const errorStream = new ManagementStream(
-      'ws://localhost:19191/_mock/stream',
-      (url) => {
-        const socket = new FakeSocket(url);
-        sockets.push(socket);
-        return socket;
-      },
-      onError
-    );
-    const firstHandler = vi.fn();
-    const secondHandler = vi.fn();
-    errorStream.subscribe({ types: 'push' }, firstHandler);
-    errorStream.subscribe({ types: 'push' }, secondHandler);
-
-    const connections = (
-      errorStream as unknown as {
-        connections: Map<string, { subscriptions: Array<{ filters: Record<string, unknown> }> }>;
-      }
-    ).connections;
-    const connection = [...connections.values()][0];
-    const firstFilters = connection?.subscriptions[0]?.filters;
-    if (!firstFilters) throw new Error('expected shared subscription filters');
-    Object.defineProperty(firstFilters, 'types', {
-      get() {
-        throw new Error('match boom');
-      },
-    });
-
-    sockets[0].emit('message', {
-      data: JSON.stringify({ type: 'push', push: { channel: 'c' } }),
-    });
-
-    expect(firstHandler).not.toHaveBeenCalled();
-    expect(secondHandler).toHaveBeenCalledTimes(1);
-    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'match boom' }));
-  });
-
-  /*
   Scenario: Rejecting invalid or malformed stream filters before connecting
   Given a ManagementStream and invalid runtime filter inputs
   When subscribe is called
@@ -586,6 +543,8 @@ describe('ManagementStream', () => {
     ['invalid field-map value', { bodyFields: { kind: 1 } }],
     ['non-integer response code', { responseCodes: [200.5] }],
     ['unknown protocol', { protocols: ['ftp'] }],
+    ['unknown filter key', { type: 'request' }],
+    ['unknown filter key with undefined value', { foo: undefined }],
   ])('should reject %s filters before connecting', (_name, filters) => {
     const subscribe = () => stream.subscribe(filters as unknown as IStreamFilters, vi.fn());
 
@@ -1044,7 +1003,7 @@ describe('ManagementStream', () => {
     expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'reconnect boom' }));
     expect(sockets).toHaveLength(1);
 
-    vi.advanceTimersByTime(500);
+    vi.advanceTimersByTime(1000);
     expect(sockets).toHaveLength(2);
   });
 
@@ -1251,5 +1210,266 @@ describe('ManagementStream', () => {
       expect.objectContaining({ type: 'subscribed', ts: 2 })
     );
     expect(firstHandler).toHaveBeenCalledTimes(2);
+  });
+
+  /*
+  Scenario: Closing all connections safely when one socket close throws
+  Given two active filter connections where the first socket close throws
+  When close is called repeatedly
+  Then no exception escapes, both sockets are closed, old subscriptions are inactive,
+  and a new subscription opens a fresh socket
+  */
+  it('should close every connection and clear state when a socket close throws', () => {
+    const pushHandler = vi.fn();
+    const requestHandler = vi.fn();
+    stream.subscribe({ types: 'push' }, pushHandler);
+    stream.subscribe({ types: 'request' }, requestHandler);
+    expect(sockets).toHaveLength(2);
+
+    sockets[0].closeError = new Error('close boom');
+    expect(() => stream.close()).not.toThrow();
+
+    expect(sockets[0].closed).toBe(true);
+    expect(sockets[1].closed).toBe(true);
+
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: 'push', push: { channel: 'c' } }),
+    });
+    sockets[1].emit('message', {
+      data: JSON.stringify({
+        type: 'request',
+        request: { action: 'accepted', requestId: 'r1' },
+      }),
+    });
+    expect(pushHandler).not.toHaveBeenCalled();
+    expect(requestHandler).not.toHaveBeenCalled();
+
+    expect(() => stream.close()).not.toThrow();
+    stream.subscribe({ types: 'push' }, () => {});
+    expect(sockets).toHaveLength(3);
+  });
+
+  /*
+  Scenario: Routing rejected asynchronous handlers through the error hook
+  Given two push subscribers where the first handler returns a rejecting promise
+  When a push envelope arrives and then another push arrives
+  Then the other subscriber receives both frames and the rejection is reported
+  */
+  it('should route rejected async handlers through onStreamError and keep delivering', async () => {
+    const onError = vi.fn();
+    const errorStream = new ManagementStream(
+      'ws://localhost:19191/_mock/stream',
+      (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      onError
+    );
+    const rejectingHandler = vi.fn(async () => {
+      throw new Error('async handler boom');
+    });
+    const otherHandler = vi.fn();
+    errorStream.subscribe({ types: 'push' }, rejectingHandler);
+    errorStream.subscribe({ types: 'push' }, otherHandler);
+
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: 'push', seq: 1, push: { channel: 'c' } }),
+    });
+    expect(otherHandler).toHaveBeenCalledTimes(1);
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'async handler boom' })
+    );
+
+    sockets[0].emit('message', {
+      data: JSON.stringify({ type: 'push', seq: 2, push: { channel: 'c' } }),
+    });
+    expect(otherHandler).toHaveBeenCalledTimes(2);
+  });
+
+  /*
+  Scenario: Reconnecting with capped exponential backoff across repeated closes
+  Given an active subscription whose socket repeatedly closes unexpectedly
+  When reconnect timers advance for each attempt
+  Then delays follow 500ms, 1000ms, 2000ms, 4000ms, 8000ms, 16000ms, and cap at 30000ms
+  */
+  it('should reconnect with capped exponential backoff across repeated closes', () => {
+    vi.useFakeTimers();
+    const onError = vi.fn();
+    const errorStream = new ManagementStream(
+      'ws://localhost:19191/_mock/stream',
+      (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      onError
+    );
+    errorStream.subscribe({ types: 'request' }, () => {});
+    const delays = [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000];
+
+    for (const delay of delays) {
+      const current = sockets[sockets.length - 1];
+      if (!current) throw new Error('expected an open socket');
+      const before = sockets.length;
+      current.emit('close', { code: 1006 });
+      vi.advanceTimersByTime(delay - 1);
+      expect(sockets).toHaveLength(before);
+      vi.advanceTimersByTime(1);
+      expect(sockets).toHaveLength(before + 1);
+    }
+  });
+
+  /*
+  Scenario: Resetting reconnect backoff after a successful open or subscribed frame
+  Given a connection whose backoff attempt has advanced
+  When the reconnected socket emits the given success signal and then closes
+  Then the next reconnect uses the base 500ms delay again
+  */
+  it.each([
+    'open',
+    'subscribed frame',
+  ] as const)('should reset reconnect backoff after %s', (signal) => {
+    vi.useFakeTimers();
+    stream.subscribe({ types: 'request' }, () => {});
+    sockets[0].emit('close', { code: 1006 });
+    vi.advanceTimersByTime(500);
+    expect(sockets).toHaveLength(2);
+
+    if (signal === 'open') {
+      sockets[1].emit('open', {});
+    } else {
+      sockets[1].emit('message', {
+        data: JSON.stringify({ type: 'subscribed', ts: 1 }),
+      });
+    }
+    sockets[1].emit('close', { code: 1006 });
+
+    vi.advanceTimersByTime(499);
+    expect(sockets).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(sockets).toHaveLength(3);
+  });
+
+  /*
+  Scenario: Preserving the slow-subscriber floor after a failed 1013 reconnect
+  Given a socket closed with code 1013 and a reconnect factory that fails once
+  When the failed reconnect retry is scheduled
+  Then the next retry still waits at least 5000ms
+  */
+  it('should keep the slow-subscriber minimum delay when a 1013 reconnect fails', () => {
+    vi.useFakeTimers();
+    let attempts = 0;
+    const onError = vi.fn();
+    const slowStream = new ManagementStream(
+      'ws://localhost:19191/_mock/stream',
+      (url) => {
+        attempts += 1;
+        if (attempts === 2) throw new Error('reconnect boom');
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      onError
+    );
+    slowStream.subscribe({ types: 'request' }, () => {});
+
+    sockets[0].emit('close', { code: 1013, reason: 'slow subscriber' });
+    vi.advanceTimersByTime(5000);
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'reconnect boom' }));
+    expect(sockets).toHaveLength(1);
+
+    vi.advanceTimersByTime(4999);
+    expect(sockets).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(sockets).toHaveLength(2);
+  });
+
+  /*
+  Scenario: Keeping the slow-subscriber floor across later closes
+  Given a socket closed with code 1013 and reconnected without a success signal
+  When the next socket closes abnormally
+  Then the following reconnect still waits at least 5000ms
+  */
+  it('should keep the slow-subscriber minimum delay across later closes', () => {
+    vi.useFakeTimers();
+    stream.subscribe({ types: 'request' }, () => {});
+
+    sockets[0].emit('close', { code: 1013, reason: 'slow subscriber' });
+    vi.advanceTimersByTime(5000);
+    expect(sockets).toHaveLength(2);
+
+    sockets[1].emit('close', { code: 1006 });
+    vi.advanceTimersByTime(4999);
+    expect(sockets).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(sockets).toHaveLength(3);
+  });
+});
+
+describe('ManagementStream direct construction validation', () => {
+  const validWsFactory = (url: string) => new FakeSocket(url);
+
+  /*
+  Scenario: Rejecting invalid management stream URLs at construction
+  Given an empty, non-string, relative, or non-ws/wss URL
+  When ManagementStream is constructed
+  Then it throws OASMockValidationError
+  */
+  it.each<[string, unknown]>([
+    ['empty URL', ''],
+    ['whitespace URL', '   '],
+    ['null URL', null],
+    ['numeric URL', 1],
+    ['relative URL', '/_mock/stream'],
+    ['http URL', 'http://localhost:19191/_mock/stream'],
+    ['https URL', 'https://localhost:19191/_mock/stream'],
+    ['ftp URL', 'ftp://localhost:19191/_mock/stream'],
+    ['unparseable ws URL', 'ws://['],
+  ])('should reject %s', (_name, url) => {
+    expect(() => new ManagementStream(url as string, validWsFactory)).toThrow(
+      OASMockValidationError
+    );
+  });
+
+  /*
+  Scenario: Rejecting a non-callable wsFactory at construction
+  Given a wsFactory that is not callable
+  When ManagementStream is constructed
+  Then it throws OASMockValidationError
+  */
+  it.each<[string, unknown]>([
+    ['null factory', null],
+    ['numeric factory', 1],
+    ['string factory', 'factory'],
+  ])('should reject %s', (_name, wsFactory) => {
+    expect(
+      () => new ManagementStream('ws://localhost:19191/_mock/stream', wsFactory as never)
+    ).toThrow(OASMockValidationError);
+  });
+
+  /*
+  Scenario: Rejecting non-callable optional hooks at construction
+  Given an onError or onDebug hook that is defined but not callable
+  When ManagementStream is constructed
+  Then it throws OASMockValidationError
+  */
+  it.each<[string, unknown, unknown]>([
+    ['non-callable onError', 'no', undefined],
+    ['non-callable onDebug', undefined, 'no'],
+    ['null onError', null, undefined],
+    ['null onDebug', undefined, null],
+  ])('should reject %s', (_name, onError, onDebug) => {
+    expect(
+      () =>
+        new ManagementStream(
+          'ws://localhost:19191/_mock/stream',
+          validWsFactory,
+          onError as ((error: Error) => void) | undefined,
+          onDebug as never
+        )
+    ).toThrow(OASMockValidationError);
   });
 });

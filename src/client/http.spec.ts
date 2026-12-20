@@ -557,5 +557,20 @@ describe('HTTP Client', () => {
         cause: error,
       });
     });
+
+    /*
+    Scenario: Guarding non-object generated client results
+    Given the generated client resolves with undefined
+    When createExample is called
+    Then it rejects with OASMockApiError instead of throwing a raw TypeError
+    */
+    it('should reject non-object generated results with OASMockApiError', async () => {
+      mockCreateExample.mockResolvedValue(undefined);
+      const client = createHttpClient('http://localhost:19191');
+
+      await expect(
+        client.createExample({ path: '/x', response: { code: 200 } })
+      ).rejects.toBeInstanceOf(OASMockApiError);
+    });
   });
 });

@@ -1,26 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import { OASMockValidationError } from '../../errors';
 import type { IStreamFilters } from '../../types';
-import type { INormalizedStreamFilters } from './filter-normalize';
-import {
-  clearGlobRegexCache,
-  GLOB_REGEX_CACHE_MAX_ENTRIES,
-  getGlobRegexCacheSize,
-  hasGlobRegexCacheEntry,
-  matchGlob,
-  normalizeStreamFilters,
-  validateStreamFilters,
-} from './filter-normalize';
+import { normalizeStreamFilters, parseStreamFilters } from './filter-normalize';
 
-describe('stream filter normalization', () => {
+describe('stream filter parsing and validation', () => {
   /*
   Scenario: Normalizing scalar filters and field maps
-  Given a filter object with scalar values and body/query field maps
-  When normalizeStreamFilters is called
+  Given a raw filter object with scalar values and body/query field maps
+  When parseStreamFilters is called
   Then every defined filter is converted into array or field-map form
   */
   it('should normalize scalar filters and field maps', () => {
-    const normalized = normalizeStreamFilters({
+    const normalized = parseStreamFilters({
       events: 'user.created',
       types: ['request', 'response'],
       methods: 'GET',
@@ -39,24 +30,24 @@ describe('stream filter normalization', () => {
 
   /*
   Scenario: Normalizing an empty event selector
-  Given a filter object with an empty event name
-  When normalizeStreamFilters is called
+  Given a raw filter object with an empty event name
+  When parseStreamFilters is called
   Then the empty event name is normalized to the wildcard
   */
   it('should normalize an empty event selector to wildcard', () => {
-    const normalized = normalizeStreamFilters({ events: ['', 'user.created'] });
+    const normalized = parseStreamFilters({ events: ['', 'user.created'] });
 
     expect(normalized).toEqual({ events: ['*', 'user.created'] });
   });
 
   /*
   Scenario: Dropping undefined and empty filter fields
-  Given a filter object with empty arrays and empty field maps
-  When normalizeStreamFilters is called
+  Given a raw filter object with empty arrays and empty field maps
+  When parseStreamFilters is called
   Then omitted fields are not present in the normalized result
   */
   it('should omit empty filters', () => {
-    const normalized = normalizeStreamFilters({
+    const normalized = parseStreamFilters({
       events: [],
       bodyFields: { kind: [] },
       queryFields: {},
@@ -66,40 +57,43 @@ describe('stream filter normalization', () => {
   });
 
   /*
-  Scenario: Rejecting an invalid protocol filter
-  Given a normalized filter with an unknown protocol
-  When validateStreamFilters is called
-  Then the protocol is rejected with a validation error
+  Scenario: Rejecting an unknown protocol in raw filter input
+  Given raw scalar and array protocol filters containing an unknown protocol
+  When parseStreamFilters is called
+  Then each input is rejected with the protocol validation message
   */
-  it('should reject invalid protocol filters', () => {
-    const validate = () => validateStreamFilters({ protocols: ['ftp'] });
+  it.each([
+    ['scalar protocol', { protocols: 'ftp' }],
+    ['array protocol', { protocols: ['http', 'ftp'] }],
+  ])('should reject an invalid %s filter', (_name, filters) => {
+    const parse = () => parseStreamFilters(filters);
 
-    expect(validate).toThrow(OASMockValidationError);
-    expect(validate).toThrow('Invalid protocol filter: ftp');
+    expect(parse).toThrow(OASMockValidationError);
+    expect(parse).toThrow('Invalid protocol filter: ftp');
   });
 
   /*
   Scenario: Rejecting a non-integer response code filter
-  Given a normalized filter with a fractional status code
-  When validateStreamFilters is called
+  Given raw response code input containing a fractional status code
+  When parseStreamFilters is called
   Then the response code is rejected with a validation error
   */
   it('should reject invalid response code filters', () => {
-    const validate = () => validateStreamFilters({ responseCodes: [200.5] });
+    const parse = () => parseStreamFilters({ responseCodes: [200.5] });
 
-    expect(validate).toThrow(OASMockValidationError);
-    expect(validate).toThrow('Invalid responseCode filter: 200.5');
+    expect(parse).toThrow(OASMockValidationError);
+    expect(parse).toThrow('Invalid responseCode filter: 200.5');
   });
 
   /*
   Scenario: Normalizing plural filters and field maps like the server parser
-  Given a filter object with padded plural values, blank entries, and raw events
-  When normalizeStreamFilters is called
+  Given a raw filter object with padded plural values, blank entries, and raw events
+  When parseStreamFilters is called
   Then plural and field-map values are trimmed, blanks are dropped, channels drop only blanks,
   and events keep raw values with an empty event mapped to wildcard
   */
   it('should trim plural filters and field values while preserving event and channel raw values', () => {
-    const normalized = normalizeStreamFilters({
+    const normalized = parseStreamFilters({
       events: ['', ' user.created '],
       channels: ['/a', '', ' /b '],
       types: [' request.* ', '', '   '],
@@ -129,8 +123,8 @@ describe('stream filter normalization', () => {
   /*
   Scenario: Rejecting null and non-object stream filter inputs
   Given null, undefined, primitive, and array filter inputs
-  When normalizeStreamFilters is called
-  Then each input throws OASMockValidationError
+  When parseStreamFilters is called
+  Then each input throws the object-shape validation message
   */
   it.each([
     ['null', null],
@@ -138,144 +132,143 @@ describe('stream filter normalization', () => {
     ['string', 'request'],
     ['array', []],
   ])('should reject %s filter input', (_name, value) => {
-    const normalize = () => normalizeStreamFilters(value as unknown as IStreamFilters);
+    const parse = () => parseStreamFilters(value);
 
-    expect(normalize).toThrow(OASMockValidationError);
+    expect(parse).toThrow(OASMockValidationError);
+    expect(parse).toThrow('Stream filters must be an object');
   });
 
   /*
-  Scenario: Rejecting structurally invalid filter fields during normalization
-  Given filter objects whose fields have non-string or non-object shapes
-  When normalizeStreamFilters is called
-  Then each input throws OASMockValidationError
+  Scenario: Rejecting structurally invalid raw filter fields
+  Given raw filter objects whose fields have non-string or non-object shapes
+  When parseStreamFilters is called
+  Then each input throws OASMockValidationError with the field-specific message
   */
-  it.each([
-    ['non-array types', { types: 123 }],
-    ['non-string type entry', { types: ['request', 1] }],
-    ['non-number response code entry', { responseCodes: [200, '500'] }],
-    ['array bodyFields', { bodyFields: [] }],
-    ['non-string queryFields value', { queryFields: { page: 1 } }],
-    ['object methods', { methods: {} }],
-    ['non-string channel entry', { channels: [1] }],
-  ])('should reject %s during normalization', (_name, filters) => {
-    const normalize = () => normalizeStreamFilters(filters as unknown as IStreamFilters);
+  it.each<[string, unknown, string]>([
+    ['non-scalar types', { types: 123 }, 'Invalid types filter: expected a string or string array'],
+    [
+      'non-string type entry',
+      { types: ['request', 1] },
+      'Invalid types filter: expected string entries',
+    ],
+    [
+      'non-number response code entry',
+      { responseCodes: [200, '500'] },
+      'Invalid responseCodes filter: expected number entries',
+    ],
+    [
+      'array bodyFields',
+      { bodyFields: [] },
+      'Invalid bodyFields filter: expected an object of string or string array values',
+    ],
+    [
+      'non-string queryFields value',
+      { queryFields: { page: 1 } },
+      'Invalid queryFields filter: expected string or string array values',
+    ],
+    [
+      'object methods',
+      { methods: {} },
+      'Invalid methods filter: expected a string or string array',
+    ],
+    [
+      'non-string channel entry',
+      { channels: [1] },
+      'Invalid channels filter: expected string entries',
+    ],
+  ])('should reject %s with a validation error', (_name, filters, expectedMessage) => {
+    const parse = () => parseStreamFilters(filters);
 
-    expect(normalize).toThrow(OASMockValidationError);
+    expect(parse).toThrow(OASMockValidationError);
+    expect(parse).toThrow(expectedMessage);
   });
 
   /*
-  Scenario: Validating all normalized string-list filter fields at runtime
-  Given filter objects where a string-list field is not a string array
-  When validateStreamFilters is called
-  Then each invalid field throws OASMockValidationError
+  Scenario: Rejecting invalid raw response-code and field-map shapes
+  Given raw non-array response codes or invalid field-map values
+  When parseStreamFilters is called
+  Then each shape is rejected before connecting
   */
-  it.each([
-    ['events', { events: 'user.created' }],
-    ['channels', { channels: [1] }],
-    ['types', { types: 'request' }],
-    ['methods', { methods: [null] }],
-    ['paths', { paths: {} }],
-    ['pathGlobs', { pathGlobs: [true] }],
-    ['pathPrefixes', { pathPrefixes: '/users' }],
-    ['protocols', { protocols: [123] }],
-  ])('should reject invalid %s field shape', (_name, filters) => {
-    const validate = () => validateStreamFilters(filters as unknown as INormalizedStreamFilters);
+  it.each<[string, unknown, string]>([
+    [
+      'non-array responseCodes',
+      { responseCodes: '200' },
+      'Invalid responseCodes filter: expected a number or number array',
+    ],
+    [
+      'array queryFields',
+      { queryFields: [] },
+      'Invalid queryFields filter: expected an object of string or string array values',
+    ],
+    [
+      'non-string queryFields entry',
+      { queryFields: { page: [1] } },
+      'Invalid queryFields filter: expected string or string array values',
+    ],
+  ])('should reject %s with a validation error', (_name, filters, expectedMessage) => {
+    const parse = () => parseStreamFilters(filters);
 
-    expect(validate).toThrow(OASMockValidationError);
+    expect(parse).toThrow(OASMockValidationError);
+    expect(parse).toThrow(expectedMessage);
   });
 
   /*
-  Scenario: Validating response code and field-map filter shapes at runtime
-  Given filter objects with invalid response code or body/query field values
-  When validateStreamFilters is called
-  Then each invalid shape throws OASMockValidationError
-  */
-  it.each([
-    ['non-array responseCodes', { responseCodes: '200' }],
-    ['non-number responseCodes entry', { responseCodes: [200, '500'] }],
-    ['array bodyFields', { bodyFields: [] }],
-    ['non-string bodyFields value', { bodyFields: { kind: 1 } }],
-    ['array queryFields', { queryFields: [] }],
-    ['non-string queryFields entry', { queryFields: { page: [1] } }],
-  ])('should reject invalid %s shape', (_name, filters) => {
-    const validate = () => validateStreamFilters(filters as unknown as INormalizedStreamFilters);
-
-    expect(validate).toThrow(OASMockValidationError);
-  });
-
-  /*
-  Scenario: Accepting string scalar and string-array field-map values in validation
+  Scenario: Accepting raw scalar and string-array field-map values
   Given body and query field maps using scalar and array string values
-  When validateStreamFilters is called
-  Then validation passes
+  When parseStreamFilters is called
+  Then the normalized filter maps contain trimmed string arrays
   */
   it('should accept string and string-array field-map values', () => {
-    const validate = () =>
-      validateStreamFilters({
-        bodyFields: { kind: 'checkout' },
-        queryFields: { page: ['1', '2'] },
-      } as unknown as INormalizedStreamFilters);
+    const normalized = parseStreamFilters({
+      bodyFields: { kind: 'checkout' },
+      queryFields: { page: ['1', '2'] },
+    });
 
-    expect(validate).not.toThrow();
+    expect(normalized).toEqual({
+      bodyFields: { kind: ['checkout'] },
+      queryFields: { page: ['1', '2'] },
+    });
   });
 
   /*
-  Scenario: Bounding the glob regex cache at its configured limit
-  Given more distinct glob patterns than the cache limit
-  When matchGlob is called for each pattern
-  Then the cache size never exceeds the configured maximum
+  Scenario: Rejecting unknown stream filter keys
+  Given raw filter objects with unknown or misspelled keys, including an explicit undefined value
+  When parseStreamFilters is called
+  Then each unknown key is rejected with a validation error naming the key
   */
-  it('should bound the glob regex cache size', () => {
-    clearGlobRegexCache();
-    const total = GLOB_REGEX_CACHE_MAX_ENTRIES + 10;
-    for (let index = 0; index < total; index += 1) {
-      matchGlob(`pattern-${index}*`, `pattern-${index}x`);
-    }
+  it.each<[string, unknown, string]>([
+    ['typo type key', { type: 'request' }, 'type'],
+    ['unknown key with undefined value', { foo: undefined }, 'foo'],
+    ['unknown key alongside a valid key', { types: 'request', typo: true }, 'typo'],
+  ])('should reject an unknown filter key for %s', (_name, filters, unknownKey) => {
+    const parse = () => parseStreamFilters(filters);
 
-    expect(getGlobRegexCacheSize()).toBe(GLOB_REGEX_CACHE_MAX_ENTRIES);
+    expect(parse).toThrow(OASMockValidationError);
+    expect(parse).toThrow(`Unknown stream filter: ${unknownKey}.`);
   });
 
   /*
-  Scenario: Evicting the least recently used glob regex
-  Given a full glob regex cache with one pattern refreshed by a cache hit
-  When one more distinct pattern is matched
-  Then the refreshed pattern remains cached while the least recently used entry is evicted
+  Scenario: Omitting known stream filter keys set to undefined
+  Given a raw filter object with an explicit undefined known key and a defined known key
+  When parseStreamFilters is called
+  Then the undefined known key is omitted and the defined key is normalized
   */
-  it('should evict the least recently used glob regex after refresh', () => {
-    clearGlobRegexCache();
-    for (let index = 0; index < GLOB_REGEX_CACHE_MAX_ENTRIES; index += 1) {
-      matchGlob(`lru-${index}*`, `lru-${index}x`);
-    }
-    matchGlob(`lru-0*`, 'lru-0x');
-    matchGlob('lru-new*', 'lru-newx');
+  it('should omit known filter keys with undefined values', () => {
+    const normalized = parseStreamFilters({ types: undefined, events: 'user.created' });
 
-    expect(getGlobRegexCacheSize()).toBe(GLOB_REGEX_CACHE_MAX_ENTRIES);
-    expect(hasGlobRegexCacheEntry('lru-0*')).toBe(true);
-    expect(hasGlobRegexCacheEntry('lru-1*')).toBe(false);
-    expect(hasGlobRegexCacheEntry('lru-new*')).toBe(true);
+    expect(normalized).toEqual({ events: ['user.created'] });
   });
 
   /*
-  Scenario: Matching a value against a glob pattern
-  Given a glob pattern containing a wildcard
-  When matchGlob is called for matching and non-matching values
-  Then only values matching the pattern are accepted
+  Scenario: Normalizing typed filter input through the compatibility wrapper
+  Given a typed filter object with scalar values
+  When normalizeStreamFilters is called
+  Then it produces the same normalized result as parseStreamFilters
   */
-  it('should match values against glob patterns', () => {
-    expect(matchGlob('users.*', 'users.created')).toBe(true);
-    expect(matchGlob('users.*', 'orders.created')).toBe(false);
-  });
-
-  /*
-  Scenario: Reusing cached glob patterns across repeated matches
-  Given multiple glob patterns including regex metacharacters
-  When matchGlob is called repeatedly for each pattern
-  Then results remain stable and patterns do not interfere with each other
-  */
-  it('should reuse cached glob patterns without changing results', () => {
-    expect(matchGlob('users.*', 'users.created')).toBe(true);
-    expect(matchGlob('users.*', 'users.deleted')).toBe(true);
-    expect(matchGlob('orders.*', 'users.created')).toBe(false);
-    expect(matchGlob('a.b[0]?', 'a.b[0]?')).toBe(true);
+  it('should normalize typed filter input through the wrapper', () => {
+    expect(normalizeStreamFilters({ methods: 'GET', protocols: 'http' })).toEqual({
+      methods: ['GET'],
+      protocols: ['http'],
+    });
   });
 });

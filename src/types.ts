@@ -8,6 +8,8 @@ import type {
   VALID_PROTOCOLS,
 } from './constants';
 
+export type { ConditionType, TConditionType } from './constants';
+
 /**
  * HTTP method used to match a mocked request.
  */
@@ -46,7 +48,7 @@ export interface IResponseData {
    * Time-to-live: number of seconds (server-native) or a duration string.
    * 0 or omitted means no expiration.
    */
-  ttl?: TDuration;
+  ttl?: TDurationString | TDurationSec;
 
   /**
    * HTTP status code of the mocked response (default 200).
@@ -68,7 +70,7 @@ export interface IResponseData {
    * Accepts integer milliseconds or a duration string ('500ms', '2s', '1m');
    * valid range 0..86400000 ms (24h). Overrides the server-wide --delay.
    */
-  delay?: TDuration;
+  delay?: TDurationString | TDurationMs;
 
   /**
    * Drop the transport instead of writing a response. Valid for sync response
@@ -80,7 +82,8 @@ export interface IResponseData {
 /**
  * Response data accepted by async reply examples. Reply delay and drop are
  * configured through the builder's `withDelay()`/`withDrop()` methods, so they
- * are omitted from reply response data.
+ * are omitted from reply response data. Passing defined `delay` or `drop`
+ * properties at runtime is rejected with `OASMockValidationError`.
  */
 export type IAsyncReplyResponse = Omit<IResponseData, 'delay' | 'drop'>;
 
@@ -153,9 +156,15 @@ export interface IExampleCleanupResult {
  */
 export interface IClearExamplesOptions {
   /**
-   * Maximum number of DELETE requests in flight per batch. Default 8.
+   * Number of DELETE requests in each fixed-size batch. Default 8.
    * Deletions run in fixed-size batches, so a slow request delays the next
    * batch instead of being replaced by a fresh one.
+   */
+  batchSize?: number;
+
+  /**
+   * @deprecated Use `batchSize`. Deprecated alias for `batchSize`; specifying
+   * both `batchSize` and `concurrency` rejects with `OASMockValidationError`.
    */
   concurrency?: number;
 
@@ -163,7 +172,7 @@ export interface IClearExamplesOptions {
    * Per-delete timeout in milliseconds or as a duration string (e.g. '30s').
    * Default 30000 ms; maximum 2147483647 ms (the setTimeout-safe limit).
    */
-  timeout?: TDuration;
+  timeout?: TDurationString | TDurationMs;
 }
 
 /**
@@ -229,9 +238,9 @@ export interface IRequestHistoryItem {
   delay?: number;
 
   /**
-   * Request body, when present.
+   * Request body, when present; `null` when the server recorded no body.
    */
-  body?: string | number | boolean | unknown[] | { [key: string]: unknown };
+  body?: string | number | boolean | unknown[] | { [key: string]: unknown } | null;
 
   /**
    * Request headers.
@@ -337,18 +346,24 @@ export type HeaderRecord = Record<string, string | string[]>;
 /**
  * A state value operation understood by the management state API.
  * Plain values replace, `null` deletes, and operator objects apply an operation.
- * Operator shapes are validated locally before the request is sent.
+ * Operator objects may contain multiple operator keys; the server applies only
+ * the highest-precedence present operator (`append` < `merge` < `increment` <
+ * `value`) and ignores the other payloads and unknown extra keys. `increment`
+ * accepts a finite number or a numeric string. Operator objects are validated
+ * locally before the request is sent.
  */
-export type TStateOperator =
-  | { value: unknown }
-  | { increment: number }
-  | { append: unknown[] }
-  | { merge: Record<string, unknown> };
+export type TStateOperator = {
+  value?: unknown;
+  increment?: number | string;
+  append?: unknown[];
+  merge?: Record<string, unknown>;
+};
 
 /**
  * A value entry accepted by `state.set()`.
- * Operator objects are checked at runtime so malformed operator shapes fail
- * before any network request is made.
+ * Operator objects (including co-present operator keys and extra keys) are
+ * checked at runtime so malformed winning operator payloads fail before any
+ * network request is made.
  */
 export type TStateWriteValue =
   | TStateOperator
@@ -402,10 +417,26 @@ export const SDKEvent = {
 export type SDKEvent = (typeof SDKEvent)[keyof typeof SDKEvent];
 
 /**
- * A duration: a number (server-native unit: milliseconds for delay/interval,
- * seconds for ttl) or a string like '500ms', '1s', '2m', '1h', '1d'.
+ * A documented duration string such as '500ms', '2s', '1m', '1h', or '1d'.
  */
-export type TDuration = number | string;
+export type TDurationString = string;
+
+/**
+ * A duration expressed in milliseconds (delays, intervals, timeouts).
+ */
+export type TDurationMs = number;
+
+/**
+ * A duration expressed in seconds (ttl values).
+ */
+export type TDurationSec = number;
+
+/**
+ * Legacy union of duration strings and numeric durations.
+ * Prefer context-specific types: TDurationString | TDurationMs for
+ * delays/intervals/timeouts and TDurationString | TDurationSec for ttl.
+ */
+export type TDuration = TDurationString | TDurationMs | TDurationSec;
 
 /**
  * AsyncAPI transport protocol used when targeting a channel.
@@ -421,12 +452,14 @@ export type TAsyncConditions = Record<string, unknown>;
 
 /**
  * Options accepted when registering an async example via push/pushOnce.
+ * Emission/interval `drop` is not accepted; configure reply drops on the reply
+ * builder via `onReply().withDrop()`.
  */
 export interface IAsyncPushOptions {
   /**
    * Time-to-live: number of seconds (server-native) or a duration string.
    */
-  ttl?: TDuration;
+  ttl?: TDurationString | TDurationSec;
   /**
    * When true (default), the payload is validated against the channel schema.
    */
@@ -435,6 +468,14 @@ export interface IAsyncPushOptions {
    * When true, the example is delivered only once then removed.
    */
   once?: boolean;
+  /**
+   * HTTP status code for the AsyncAPI response (integer 100..599; default 200).
+   */
+  code?: number;
+  /**
+   * Response headers; array values are joined with ', ' on the wire.
+   */
+  headers?: Record<string, string | string[]>;
 }
 
 /**
@@ -459,7 +500,7 @@ export interface IAsyncEventExample extends IAsyncExample {
   /**
    * Delays emission after the event fires (milliseconds or duration string).
    */
-  withDelay(timer: TDuration): this;
+  withDelay(timer: TDurationString | TDurationMs): this;
   /**
    * Registers a one-shot event-driven example (removed after first delivery).
    */
@@ -480,7 +521,7 @@ export interface IAsyncReplyExample {
   /**
    * Delays the reply write after matching (milliseconds or duration string).
    */
-  withDelay(timer: TDuration): this;
+  withDelay(timer: TDurationString | TDurationMs): this;
   /**
    * Drops the transport instead of writing a reply (reset or close).
    */
@@ -503,13 +544,13 @@ export interface IAsyncExampleRequest {
   channel: string;
   protocol?: TAsyncProtocol;
   conditions?: TAsyncConditions;
-  interval?: number;
-  delay?: TDuration;
+  interval?: TDurationMs;
+  delay?: TDurationString | TDurationMs;
   code?: number;
   headers?: Record<string, string | string[]>;
   drop?: TDropKind;
   once?: boolean;
-  ttl?: TDuration;
+  ttl?: TDurationString | TDurationSec;
   validate?: boolean;
   payload: unknown;
 }
@@ -523,7 +564,7 @@ export interface IFireEventOptions {
    * Delivery delay in whole milliseconds (integer) or a duration string
    * (rounded to whole ms). Any non-negative delay is accepted (no 24h cap).
    */
-  delay?: TDuration;
+  delay?: TDurationString | TDurationMs;
   /**
    * When true, the event broadcasts over all loaded schemas.
    */
@@ -543,7 +584,7 @@ export interface IPushMessageOptions {
    * Delivery delay in whole milliseconds (integer) or a duration string
    * (rounded to whole ms). Any non-negative delay is accepted (no 24h cap).
    */
-  delay?: TDuration;
+  delay?: TDurationString | TDurationMs;
 }
 
 /**
@@ -591,7 +632,7 @@ export interface IConsumer {
  */
 export interface IAsyncChannel {
   onEvent(event: SDKEvent | string): IAsyncEventExample;
-  onInterval(timer: TDuration): IAsyncExample;
+  onInterval(timer: TDurationString | TDurationMs): IAsyncExample;
   onReply(): IAsyncReplyExample;
   /**
    * Instantly pushes a message to consumers of this channel. Options accept a
@@ -599,7 +640,8 @@ export interface IAsyncChannel {
    */
   push(payload: unknown, options?: Omit<IPushMessageOptions, 'payload'>): Promise<void>;
   /**
-   * Fires a named event (same as MockSDK.fireEvent).
+   * Fires a named event globally (same as MockSDK.fireEvent()). This call is
+   * not scoped to the channel; use push() to target this channel's consumers.
    */
   fireEvent(name: string, opts?: IFireEventOptions): Promise<void>;
   getConsumerList(): Promise<IConsumer[]>;

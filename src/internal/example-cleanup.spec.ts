@@ -49,7 +49,7 @@ describe('resolveCleanupPlan', () => {
   Then the documented defaults are returned without parsing a timeout
   */
   it('should apply defaults', () => {
-    expect(resolveCleanupPlan()).toEqual({ concurrency: 8, timeoutMs: 30000 });
+    expect(resolveCleanupPlan()).toEqual({ batchSize: 8, timeoutMs: 30000 });
     expect(mockParseDurationToMs).not.toHaveBeenCalled();
   });
 
@@ -60,8 +60,8 @@ describe('resolveCleanupPlan', () => {
   Then the timeout is parsed through the duration helper
   */
   it('should accept a numeric timeout', () => {
-    expect(resolveCleanupPlan({ concurrency: 2, timeout: 50 })).toEqual({
-      concurrency: 2,
+    expect(resolveCleanupPlan({ batchSize: 2, timeout: 50 })).toEqual({
+      batchSize: 2,
       timeoutMs: 50,
     });
     expect(mockParseDurationToMs).toHaveBeenCalledWith(50);
@@ -75,10 +75,38 @@ describe('resolveCleanupPlan', () => {
   */
   it('should accept a duration string', () => {
     expect(resolveCleanupPlan({ timeout: '1s' })).toEqual({
-      concurrency: 8,
+      batchSize: 8,
       timeoutMs: 1000,
     });
     expect(mockParseDurationToMs).toHaveBeenCalledWith('1s');
+  });
+
+  /*
+  Scenario: Accepting the deprecated concurrency alias
+  Given only the deprecated concurrency option
+  When resolveCleanupPlan runs
+  Then concurrency is used as the batch size
+  */
+  it('should accept the deprecated concurrency alias', () => {
+    expect(resolveCleanupPlan({ concurrency: 2, timeout: 50 })).toEqual({
+      batchSize: 2,
+      timeoutMs: 50,
+    });
+  });
+
+  /*
+  Scenario: Rejecting ambiguous batch size aliases
+  Given both batchSize and the deprecated concurrency option
+  When resolveCleanupPlan runs
+  Then it rejects with OASMockValidationError explaining they are aliases
+  */
+  it('should reject when both batchSize and concurrency are supplied', () => {
+    expect(() => resolveCleanupPlan({ batchSize: 2, concurrency: 2 })).toThrow(
+      OASMockValidationError
+    );
+    expect(() => resolveCleanupPlan({ batchSize: 2, concurrency: 2 })).toThrow(
+      'batchSize and deprecated concurrency are aliases'
+    );
   });
 
   /*
@@ -92,7 +120,7 @@ describe('resolveCleanupPlan', () => {
     `${MAX_TIMER_MS}ms`,
   ] as const)('should accept the maximum timeout %s', (timeout) => {
     expect(resolveCleanupPlan({ timeout })).toEqual({
-      concurrency: 8,
+      batchSize: 8,
       timeoutMs: MAX_TIMER_MS,
     });
   });
@@ -104,8 +132,9 @@ describe('resolveCleanupPlan', () => {
   Then it throws a descriptive error
   */
   it.each<[string, IClearExamplesOptions, string]>([
-    ['zero concurrency', { concurrency: 0 }, 'concurrency must be a positive integer'],
-    ['fractional concurrency', { concurrency: 1.5 }, 'concurrency must be a positive integer'],
+    ['zero batchSize', { batchSize: 0 }, 'batchSize must be a positive integer'],
+    ['fractional batchSize', { batchSize: 1.5 }, 'batchSize must be a positive integer'],
+    ['zero deprecated concurrency', { concurrency: 0 }, 'batchSize must be a positive integer'],
     ['zero timeout', { timeout: 0 }, 'timeout must be a positive integer'],
     ['zero duration', { timeout: '0ms' }, 'timeout must be a positive integer'],
     ['malformed duration', { timeout: 'soon' }, 'Invalid duration: soon'],
@@ -152,7 +181,13 @@ describe('deletionError', () => {
   it('should build an OASMockApiError carrying status, details, and cause', () => {
     const cause = new Error('server failed');
     const details = { error: 'server failed' };
-    const error = deletionError('ex-1', ' (status 500)', cause, 500, details);
+    const error = deletionError({
+      exampleId: 'ex-1',
+      detail: ' (status 500)',
+      cause,
+      status: 500,
+      details,
+    });
 
     expect(error).toBeInstanceOf(OASMockApiError);
     expect(error).toMatchObject({
@@ -180,7 +215,7 @@ describe('cleanupExamples', () => {
     });
 
     const outcome = await cleanupExamples(['ok', 'bad'], deleteExample, {
-      concurrency: 2,
+      batchSize: 2,
       timeoutMs: 1000,
     });
 
@@ -200,7 +235,7 @@ describe('cleanupExamples', () => {
     const deleteExample = vi.fn(() => new Promise<void>(() => {}));
 
     const outcome = await cleanupExamples(['hung'], deleteExample, {
-      concurrency: 1,
+      batchSize: 1,
       timeoutMs: 10,
     });
 
@@ -214,12 +249,12 @@ describe('cleanupExamples', () => {
   });
 
   /*
-  Scenario: Keeping concurrency within the configured limit
-  Given three IDs and a concurrency of two
+  Scenario: Keeping each batch within the configured batch size
+  Given three IDs and a batch size of two
   When cleanupExamples runs
   Then at most two deletes are in flight before the next batch
   */
-  it('should respect the concurrency limit', async () => {
+  it('should respect the batch size limit', async () => {
     const resolvers: Array<() => void> = [];
     const deleteExample = vi.fn(
       () =>
@@ -229,7 +264,7 @@ describe('cleanupExamples', () => {
     );
 
     const cleanup = cleanupExamples(['a', 'b', 'c'], deleteExample, {
-      concurrency: 2,
+      batchSize: 2,
       timeoutMs: 1000,
     });
     expect(deleteExample).toHaveBeenCalledTimes(2);

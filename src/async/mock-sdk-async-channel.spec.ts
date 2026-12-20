@@ -6,17 +6,20 @@ Then they delegate to the SDK with the right parameters
 */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { MockSDK } from '../mock-sdk';
+import { OASMockValidationError } from '../errors';
+import type { IAsyncChannelActions } from '../internal/ports';
 import { MockSDKAsyncChannel } from './mock-sdk-async-channel';
 
-const mockPushToChannel = vi.fn();
-const mockFireEvent = vi.fn();
-const mockGetConsumerList = vi.fn();
-const mockSdk = {
+const mockAddAsyncExample = vi.fn<IAsyncChannelActions['addAsyncExample']>();
+const mockPushToChannel = vi.fn<IAsyncChannelActions['pushToChannel']>();
+const mockFireEvent = vi.fn<IAsyncChannelActions['fireEvent']>();
+const mockGetConsumerList = vi.fn<IAsyncChannelActions['getConsumerList']>();
+const mockSdk: IAsyncChannelActions = {
+  addAsyncExample: mockAddAsyncExample,
   pushToChannel: mockPushToChannel,
   fireEvent: mockFireEvent,
   getConsumerList: mockGetConsumerList,
-} as unknown as MockSDK;
+};
 
 describe('MockSDKAsyncChannel', () => {
   const channel = new MockSDKAsyncChannel(mockSdk, '/schema/user/updates', 'ws');
@@ -114,5 +117,84 @@ describe('MockSDKAsyncChannel', () => {
     await channel.getConsumerList();
 
     expect(mockGetConsumerList).toHaveBeenCalledWith('/schema/user/updates');
+  });
+});
+
+describe('MockSDKAsyncChannel validation', () => {
+  /*
+  Scenario: Rejecting invalid SDK actions at construction
+  Given an actions dependency missing callable required methods
+  When MockSDKAsyncChannel is constructed
+  Then it throws OASMockValidationError
+  */
+  it.each<[string, unknown]>([
+    ['null actions', null],
+    ['empty actions object', {}],
+    [
+      'missing addAsyncExample',
+      { pushToChannel: vi.fn(), fireEvent: vi.fn(), getConsumerList: vi.fn() },
+    ],
+    [
+      'missing pushToChannel',
+      { addAsyncExample: vi.fn(), fireEvent: vi.fn(), getConsumerList: vi.fn() },
+    ],
+    [
+      'missing fireEvent',
+      { addAsyncExample: vi.fn(), pushToChannel: vi.fn(), getConsumerList: vi.fn() },
+    ],
+    [
+      'missing getConsumerList',
+      { addAsyncExample: vi.fn(), pushToChannel: vi.fn(), fireEvent: vi.fn() },
+    ],
+    [
+      'non-callable fireEvent',
+      {
+        addAsyncExample: vi.fn(),
+        pushToChannel: vi.fn(),
+        fireEvent: 'no',
+        getConsumerList: vi.fn(),
+      },
+    ],
+  ])('should reject %s actions', (_name, actions) => {
+    expect(
+      () => new MockSDKAsyncChannel(actions as IAsyncChannelActions, '/schema/user/updates', 'ws')
+    ).toThrow(OASMockValidationError);
+  });
+
+  /*
+  Scenario: Rejecting invalid channel addresses and protocols at construction
+  Given an empty/whitespace address or an unsupported protocol
+  When MockSDKAsyncChannel is constructed
+  Then it throws OASMockValidationError
+  */
+  it.each<[string, string, 'ws' | 'http' | 'signalr']>([
+    ['empty address', '', 'ws'],
+    ['whitespace address', '   ', 'ws'],
+    ['unsupported protocol', '/schema/user/updates', 'ftp' as 'ws'],
+    ['empty protocol', '/schema/user/updates', '' as 'ws'],
+  ])('should reject %s', (_name, address, protocol) => {
+    expect(() => new MockSDKAsyncChannel(mockSdk, address, protocol)).toThrow(
+      OASMockValidationError
+    );
+  });
+
+  /*
+  Scenario: Rejecting malformed channel push options
+  Given null, array, string, or numeric options
+  When channel.push is called
+  Then it rejects with OASMockValidationError without delegating to the SDK
+  */
+  it.each<[string, unknown]>([
+    ['null', null],
+    ['array', []],
+    ['string', 'options'],
+    ['number', 1],
+  ])('push should reject %s options', async (_name, options) => {
+    const channel = new MockSDKAsyncChannel(mockSdk, '/schema/user/updates', 'ws');
+
+    await expect(
+      channel.push({ kind: 'ping' }, options as Parameters<typeof channel.push>[1])
+    ).rejects.toBeInstanceOf(OASMockValidationError);
+    expect(mockPushToChannel).not.toHaveBeenCalled();
   });
 });

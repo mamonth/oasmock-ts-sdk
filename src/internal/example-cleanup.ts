@@ -1,7 +1,9 @@
 import { EXAMPLE_CLEANUP_DEFAULTS, MAX_TIMER_MS } from '../constants';
 import { OASMockApiError, OASMockValidationError, toError } from '../errors';
-import type { IClearExamplesOptions, TDuration } from '../types';
+import type { IClearExamplesOptions, TDurationMs, TDurationString } from '../types';
 import { parseDurationToMs } from './duration';
+import { isRecord } from './guards';
+import { withTimeout } from './timeout';
 
 /**
  * Deletes a single example, honoring the provided abort signal.
@@ -12,7 +14,7 @@ export type TDeleteExample = (id: string, signal: AbortSignal) => Promise<void>;
  * Resolved cleanup limits shared by every batch.
  */
 export interface ICleanupPlan {
-  concurrency: number;
+  batchSize: number;
   timeoutMs: number;
 }
 
@@ -33,24 +35,28 @@ export interface ICleanupOutcome {
 }
 
 /**
- * Builds a deletion error that names the example it belongs to.
+ * Metadata used to build a deletion error naming the example it belongs to.
  */
-export function deletionError(
-  exampleId: string,
-  detail: string,
-  cause?: unknown,
-  status?: number,
-  details?: unknown
-): OASMockApiError {
-  const message = `Failed to delete example: ${exampleId}${detail}`;
-  return new OASMockApiError(message, status, details, cause, exampleId);
+export interface IDeletionErrorInit {
+  exampleId: string;
+  detail: string;
+  cause?: unknown;
+  status?: number;
+  details?: unknown;
 }
 
 /**
- * Checks whether a runtime value is a non-null, non-array object.
+ * Builds a deletion error that names the example it belongs to.
  */
-function isRecord(value: unknown): boolean {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+export function deletionError(init: IDeletionErrorInit): OASMockApiError {
+  const message = `Failed to delete example: ${init.exampleId}${init.detail}`;
+  return new OASMockApiError({
+    message,
+    status: init.status,
+    details: init.details,
+    cause: init.cause,
+    exampleId: init.exampleId,
+  });
 }
 
 /**
@@ -60,7 +66,7 @@ function resolvePositiveInteger(value: number | undefined, fallback: number, nam
   const resolved = value ?? fallback;
 
   if (!Number.isInteger(resolved) || resolved < 1) {
-    throw new OASMockValidationError(`${name} must be a positive integer`);
+    throw new OASMockValidationError({ message: `${name} must be a positive integer` });
   }
 
   return resolved;
@@ -69,7 +75,7 @@ function resolvePositiveInteger(value: number | undefined, fallback: number, nam
 /**
  * Resolves a duration to a positive integer number of milliseconds.
  */
-function resolveTimeout(value: TDuration | undefined): number {
+function resolveTimeout(value: TDurationString | TDurationMs | undefined): number {
   if (value === undefined) {
     return EXAMPLE_CLEANUP_DEFAULTS.TIMEOUT_MS;
   }
@@ -77,14 +83,35 @@ function resolveTimeout(value: TDuration | undefined): number {
   const timeoutMs = parseDurationToMs(value);
 
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1) {
-    throw new OASMockValidationError('timeout must be a positive integer number of milliseconds');
+    throw new OASMockValidationError({
+      message: 'timeout must be a positive integer number of milliseconds',
+    });
   }
 
   if (timeoutMs > MAX_TIMER_MS) {
-    throw new OASMockValidationError(`timeout must not exceed ${MAX_TIMER_MS} ms`);
+    throw new OASMockValidationError({ message: `timeout must not exceed ${MAX_TIMER_MS} ms` });
   }
 
   return timeoutMs;
+}
+
+/**
+ * Resolves the batch size, accepting the deprecated `concurrency` alias alone
+ * but rejecting ambiguous options that specify both.
+ */
+function resolveBatchSize(options: IClearExamplesOptions): number {
+  const { batchSize, concurrency } = options;
+  if (batchSize !== undefined && concurrency !== undefined) {
+    throw new OASMockValidationError({
+      message: 'batchSize and deprecated concurrency are aliases; specify only batchSize',
+    });
+  }
+
+  return resolvePositiveInteger(
+    batchSize ?? concurrency,
+    EXAMPLE_CLEANUP_DEFAULTS.BATCH_SIZE,
+    'batchSize'
+  );
 }
 
 /**
@@ -92,15 +119,12 @@ function resolveTimeout(value: TDuration | undefined): number {
  */
 export function resolveCleanupPlan(options: IClearExamplesOptions = {}): ICleanupPlan {
   if (!isRecord(options)) {
-    throw new OASMockValidationError('Cleanup options must be an object');
+    throw new OASMockValidationError({ message: 'Cleanup options must be an object' });
   }
+  const record = options as IClearExamplesOptions;
   return {
-    concurrency: resolvePositiveInteger(
-      options.concurrency,
-      EXAMPLE_CLEANUP_DEFAULTS.CONCURRENCY,
-      'concurrency'
-    ),
-    timeoutMs: resolveTimeout(options.timeout),
+    batchSize: resolveBatchSize(record),
+    timeoutMs: resolveTimeout(record.timeout),
   };
 }
 
@@ -121,47 +145,20 @@ function chunk<T>(items: readonly T[], size: number): T[][] {
  * Runs one delete with a hard timeout. The timeout rejects independently of
  * the transport so a client that ignores the abort signal cannot hang cleanup.
  */
-async function deleteWithTimeout(
+function deleteWithTimeout(
   id: string,
   deleteExample: TDeleteExample,
   timeoutMs: number
 ): Promise<void> {
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timedOut = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      reject(deletionError(id, ` (timed out after ${timeoutMs}ms)`));
-      controller.abort();
-    }, timeoutMs);
-  });
-
-  try {
-    await Promise.race([deleteExample(id, controller.signal), timedOut]);
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
-  }
+  return withTimeout(
+    (signal) => deleteExample(id, signal),
+    timeoutMs,
+    () => deletionError({ exampleId: id, detail: ` (timed out after ${timeoutMs}ms)` })
+  );
 }
 
 /**
- * Captures the outcome of one delete without failing the whole batch.
- */
-async function attemptDelete(
-  id: string,
-  deleteExample: TDeleteExample,
-  timeoutMs: number
-): Promise<{ id: string; error?: Error }> {
-  try {
-    await deleteWithTimeout(id, deleteExample, timeoutMs);
-    return { id };
-  } catch (reason) {
-    return { id, error: toError(reason) };
-  }
-}
-
-/**
- * Deletes every given example in bounded concurrent batches.
+ * Deletes every given example in fixed-size concurrent batches.
  * Each attempt settles independently; a 404 is handled by `deleteExample` and
  * failures are returned for the caller to report.
  */
@@ -173,16 +170,18 @@ export async function cleanupExamples(
   const deleted: string[] = [];
   const failures: ICleanupFailure[] = [];
 
-  for (const batch of chunk([...ids], plan.concurrency)) {
-    const attempts = await Promise.all(
-      batch.map((id) => attemptDelete(id, deleteExample, plan.timeoutMs))
+  for (const batch of chunk([...ids], plan.batchSize)) {
+    const settled = await Promise.allSettled(
+      batch.map((id) => deleteWithTimeout(id, deleteExample, plan.timeoutMs))
     );
 
-    for (const { id, error } of attempts) {
-      if (error === undefined) {
+    for (const [index, result] of settled.entries()) {
+      const id = batch[index];
+      if (id === undefined) continue;
+      if (result.status === 'fulfilled') {
         deleted.push(id);
       } else {
-        failures.push({ id, error });
+        failures.push({ id, error: toError(result.reason) });
       }
     }
   }

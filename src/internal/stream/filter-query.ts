@@ -4,24 +4,28 @@ import {
   REQUEST_CAPTURE_TYPE,
   REQUEST_CONTEXT_CAPTURE_TARGETS,
 } from './envelope-metadata';
-import { type INormalizedStreamFilters, matchGlob } from './filter-normalize';
+import {
+  type INormalizedStreamFilters,
+  STREAM_FILTER_FIELD_SPECS,
+  type TStreamFilterQuerySpec,
+} from './filter-normalize';
+import { couldMatchTypeFilters, matchesTypePattern } from './type-pattern';
 
-interface IQueryParamSpec {
-  readonly name: string;
-  readonly values: (filters: INormalizedStreamFilters) => string[] | undefined;
-}
-
-function includesWildcard(values: string[]): boolean {
-  return values.includes('*');
+interface QueryEntry {
+  name: string;
+  values: string[];
 }
 
 function nonEmpty(values: string[] | undefined): string[] | undefined {
   return values && values.length > 0 ? values : undefined;
 }
 
+function includesWildcard(values: string[]): boolean {
+  return values.includes('*');
+}
+
 function couldMatchEvent(filters: INormalizedStreamFilters): boolean {
-  if (!filters.types) return true;
-  return filters.types.some((pattern) => pattern === '*' || matchGlob(pattern, 'event'));
+  return couldMatchTypeFilters(filters.types, ['event']);
 }
 
 function couldMatchEnvelopeType(
@@ -29,11 +33,7 @@ function couldMatchEnvelopeType(
   type: string,
   action: string
 ): boolean {
-  if (!filters.types) return true;
-  return filters.types.some(
-    (pattern) =>
-      pattern === '*' || matchGlob(pattern, type) || matchGlob(pattern, `${type}.${action}`)
-  );
+  return couldMatchTypeFilters(filters.types, [type, `${type}.${action}`]);
 }
 
 function needsRequestContext(filters: INormalizedStreamFilters): boolean {
@@ -44,7 +44,7 @@ function needsRequestContext(filters: INormalizedStreamFilters): boolean {
 
 function coversRequestEnvelopes(types: string[]): boolean {
   return types.some(
-    (type) => type === REQUEST_CAPTURE_TYPE || matchGlob(type, REQUEST_ACCEPTED_TYPE)
+    (type) => type === REQUEST_CAPTURE_TYPE || matchesTypePattern(type, [REQUEST_ACCEPTED_TYPE])
   );
 }
 
@@ -76,48 +76,55 @@ function projectChannels(filters: INormalizedStreamFilters): string[] | undefine
   return channels && !includesWildcard(channels) ? channels : undefined;
 }
 
-const QUERY_PARAM_SPECS: readonly IQueryParamSpec[] = [
-  { name: 'events', values: projectEvents },
-  { name: 'types', values: projectTypes },
-  { name: 'channels', values: projectChannels },
-  { name: 'methods', values: (filters) => nonEmpty(filters.methods ?? []) },
-  { name: 'paths', values: (filters) => nonEmpty(filters.paths ?? []) },
-  { name: 'path_globs', values: (filters) => nonEmpty(filters.pathGlobs ?? []) },
-  { name: 'path_prefixes', values: (filters) => nonEmpty(filters.pathPrefixes ?? []) },
-  { name: 'protocols', values: (filters) => nonEmpty(filters.protocols ?? []) },
-  {
-    name: 'response_codes',
-    values: (filters) => filters.responseCodes?.map(String),
-  },
-];
+const SPECIAL_PROJECTORS: Partial<
+  Record<
+    keyof INormalizedStreamFilters,
+    (filters: INormalizedStreamFilters) => string[] | undefined
+  >
+> = {
+  events: projectEvents,
+  types: projectTypes,
+  channels: projectChannels,
+};
 
-const FIELD_MAP_PARAM_SPECS: ReadonlyArray<{
-  prefix: string;
-  pick: (filters: INormalizedStreamFilters) => Record<string, string[]> | undefined;
-}> = [
-  { prefix: 'body', pick: (filters) => filters.bodyFields },
-  { prefix: 'query', pick: (filters) => filters.queryFields },
-];
+function projectParamField(
+  filters: INormalizedStreamFilters,
+  spec: { readonly key: keyof INormalizedStreamFilters; readonly query: TStreamFilterQuerySpec }
+): string[] | undefined {
+  const special = SPECIAL_PROJECTORS[spec.key];
+  if (special) return special(filters);
 
-interface QueryEntry {
-  name: string;
-  values: string[];
+  if (spec.query.kind === 'number-param') {
+    const values = filters[spec.key] as number[] | undefined;
+    return nonEmpty((values ?? []).map(String));
+  }
+  return nonEmpty(filters[spec.key] as string[] | undefined);
 }
 
-function buildFieldMapEntries(filters: INormalizedStreamFilters): QueryEntry[] {
-  return FIELD_MAP_PARAM_SPECS.flatMap(({ prefix, pick }) =>
-    Object.entries(pick(filters) ?? {}).flatMap(([field, values]) =>
-      values.length > 0 ? [{ name: `${prefix}.${field}`, values }] : []
-    )
+function buildFieldMapEntries(
+  prefix: string,
+  fields: Record<string, string[]> | undefined
+): QueryEntry[] {
+  return Object.entries(fields ?? {}).flatMap(([field, values]) =>
+    values.length > 0 ? [{ name: `${prefix}.${field}`, values }] : []
   );
 }
 
 function buildQueryEntries(filters: INormalizedStreamFilters): QueryEntry[] {
-  const paramEntries = QUERY_PARAM_SPECS.flatMap(({ name, values }) => {
-    const resolved = values(filters);
-    return resolved && resolved.length > 0 ? [{ name, values: resolved }] : [];
-  });
-  return [...paramEntries, ...buildFieldMapEntries(filters)];
+  const entries: QueryEntry[] = [];
+  for (const spec of STREAM_FILTER_FIELD_SPECS) {
+    if (spec.query.kind === 'field-map') {
+      const fields = filters[spec.key] as Record<string, string[]> | undefined;
+      entries.push(...buildFieldMapEntries(spec.query.prefix, fields));
+      continue;
+    }
+
+    const values = projectParamField(filters, spec);
+    if (values && values.length > 0) {
+      entries.push({ name: spec.query.name, values });
+    }
+  }
+  return entries;
 }
 
 /**

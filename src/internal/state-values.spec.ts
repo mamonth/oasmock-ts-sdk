@@ -73,14 +73,34 @@ describe('validateStateValues', () => {
   */
   it.each<[string, TStateValues, string]>([
     [
-      'non-numeric increment',
-      { count: { increment: '1' as unknown as number } },
-      'Invalid state value for "count": increment must be a finite number',
+      'whitespace-padded string increment',
+      { count: { increment: ' 2 ' } },
+      'Invalid state value for "count": increment must be a finite number or numeric string',
+    ],
+    [
+      'empty string increment',
+      { count: { increment: '' } },
+      'Invalid state value for "count": increment must be a finite number or numeric string',
+    ],
+    [
+      'non-numeric string increment',
+      { count: { increment: '2px' } },
+      'Invalid state value for "count": increment must be a finite number or numeric string',
+    ],
+    [
+      'null increment',
+      { count: { increment: null as unknown as number } },
+      'Invalid state value for "count": increment must be a finite number or numeric string',
+    ],
+    [
+      'boolean increment',
+      { count: { increment: true as unknown as number } },
+      'Invalid state value for "count": increment must be a finite number or numeric string',
     ],
     [
       'non-finite increment',
       { count: { increment: Number.POSITIVE_INFINITY } },
-      'Invalid state value for "count": increment must be a finite number',
+      'Invalid state value for "count": increment must be a finite number or numeric string',
     ],
     [
       'non-array append',
@@ -110,5 +130,114 @@ describe('validateStateValues', () => {
   ])('should reject %s', (_label, values, message) => {
     expect(() => validateStateValues(values)).toThrow(OASMockValidationError);
     expect(() => validateStateValues(values)).toThrow(message);
+  });
+});
+
+describe('validateStateValues (strict input contract)', () => {
+  /*
+  Scenario: Rejecting an empty state write map
+  Given an empty values object
+  When validateStateValues is called
+  Then it throws OASMockValidationError because the server requires at least one value
+  */
+  it('should reject an empty values map', () => {
+    expect(() => validateStateValues({})).toThrow(OASMockValidationError);
+    expect(() => validateStateValues({})).toThrow('at least one entry is required');
+  });
+
+  /*
+  Scenario: Accepting mixed operators, ignored payloads, and extra keys
+  Given operator objects with co-present keys, invalid non-winning payloads, or extra keys
+  When validateStateValues is called
+  Then valid server-compatible operator forms pass validation
+  */
+  it.each<[string, TStateValues]>([
+    ['increment with append', { x: { increment: 1, append: [9] } }],
+    ['increment with invalid append', { x: { increment: 1, append: 'nope' as unknown as [] } }],
+    ['value with invalid increment', { x: { value: 4, increment: 'nope' } }],
+    [
+      'increment with invalid merge and append',
+      { x: { increment: '2', append: 'x', merge: null } },
+    ],
+    ['value with extra key', { x: { value: 1, extra: true } }],
+    ['merge with extra key', { x: { merge: { a: 1 }, extra: true } }],
+    ['explicit null value', { x: { value: null } }],
+    ['numeric string increment', { x: { increment: '2.5' } }],
+    ['exponent numeric string increment', { x: { increment: '1e3' } }],
+  ])('should accept %s', (_name, values) => {
+    expect(() => validateStateValues(values)).not.toThrow();
+  });
+
+  /*
+  Scenario: Validating only the winning operator payload
+  Given operator objects with multiple co-present keys
+  When validateStateValues is called
+  Then only the highest-precedence operator (append < merge < increment < value) is validated
+  */
+  it.each<[string, TStateValues, string]>([
+    [
+      'append loses to invalid merge',
+      { x: { append: [], merge: null } },
+      'Invalid state value for "x": merge must be a non-null plain object',
+    ],
+    [
+      'append loses to invalid increment',
+      { x: { append: [], increment: ' 2 ' } },
+      'Invalid state value for "x": increment must be a finite number or numeric string',
+    ],
+    [
+      'merge loses to invalid increment',
+      { x: { merge: { a: 1 }, increment: 'nope' } },
+      'Invalid state value for "x": increment must be a finite number or numeric string',
+    ],
+    [
+      'increment loses to undefined value',
+      { x: { increment: 1, value: undefined } },
+      'Invalid state value for "x": value must not be undefined',
+    ],
+    [
+      'append loses to non-JSON value',
+      { x: { append: [], value: () => {} } },
+      'Invalid state value for "x": value must be JSON-serializable',
+    ],
+  ])('should reject when %s', (_name, values, message) => {
+    expect(() => validateStateValues(values)).toThrow(OASMockValidationError);
+    expect(() => validateStateValues(values)).toThrow(message);
+  });
+
+  /*
+  Scenario: Rejecting non-JSON-serializable state values
+  Given values containing undefined, non-finite numbers, functions, symbols, bigints, or Dates
+  When validateStateValues is called
+  Then it throws OASMockValidationError locally
+  */
+  it.each<[string, unknown]>([
+    ['undefined in array', { list: [1, undefined] }],
+    ['undefined in object', { obj: { a: undefined } }],
+    ['NaN nested value', { n: { a: Number.NaN } }],
+    ['infinite nested value', { n: [Number.POSITIVE_INFINITY] }],
+    ['function value', { fn: () => {} }],
+    ['symbol value', { sym: Symbol('s') }],
+    ['bigint value', { big: 1n }],
+    ['Date value', { date: new Date() }],
+    ['operator value with function', { wrapped: { value: () => {} } }],
+    ['append with undefined', { items: { append: [undefined] } }],
+  ])('should reject %s', (_name, values) => {
+    const stateValues = values as TStateValues;
+    expect(() => validateStateValues(stateValues)).toThrow(OASMockValidationError);
+  });
+
+  /*
+  Scenario: Rejecting circular state values
+  Given a plain object state value referencing itself
+  When validateStateValues is called
+  Then it throws OASMockValidationError about circular references
+  */
+  it('should reject circular state values', () => {
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+
+    expect(() => validateStateValues({ circular })).toThrow(OASMockValidationError);
+    expect(() => validateStateValues({ circular })).toThrow('circular references');
   });
 });

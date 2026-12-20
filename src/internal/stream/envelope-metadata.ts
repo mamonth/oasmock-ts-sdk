@@ -1,13 +1,16 @@
-import type { STREAM_SELECTOR_TYPES } from '../../constants';
-import type { IManageEnvelope, IStreamEnvelopeMap } from '../../types';
+import type { IManageEnvelope } from '../../types';
+import { isRecord } from '../guards';
 import type { IStreamRequestContext } from './request-context-cache';
 
 export type TEnvelopeType = IManageEnvelope['type'];
+export type TStreamHostType = Exclude<TEnvelopeType, 'event' | 'subscribed'>;
 
 type EnvelopeByType<T extends TEnvelopeType> = Extract<IManageEnvelope, { type: T }>;
 type ContextLookup = (requestId: string | undefined) => IStreamRequestContext | undefined;
 
 interface IEnvelopeMetadata<T extends TEnvelopeType> {
+  readonly host?: true;
+  readonly payloadKey?: keyof EnvelopeByType<T> & string;
   readonly action?: (envelope: EnvelopeByType<T>) => string | undefined;
   readonly channel?: (envelope: EnvelopeByType<T>) => string | undefined;
   readonly protocol?: (
@@ -24,34 +27,36 @@ interface IEnvelopeMetadata<T extends TEnvelopeType> {
   readonly requestContextActions?: readonly string[];
 }
 
-type TSelectorEnvelopeKey = (typeof STREAM_SELECTOR_TYPES)[number];
-type TMetadataEnvelopeKey = Exclude<TEnvelopeType, 'event'>;
-type TAligned<A, B> = [A] extends [B] ? ([B] extends [A] ? unknown : never) : never;
-type EnvelopeMapAlignment = TAligned<keyof IStreamEnvelopeMap, TMetadataEnvelopeKey> &
-  TAligned<TSelectorEnvelopeKey, TMetadataEnvelopeKey>;
+type EnvelopeMetadataMap = { [K in TEnvelopeType]: IEnvelopeMetadata<K> };
 
-type EnvelopeMetadataMap = {
-  [K in TEnvelopeType]: IEnvelopeMetadata<K>;
-} & EnvelopeMapAlignment;
-
-const ENVELOPE_METADATA: EnvelopeMetadataMap = {
+const ENVELOPE_METADATA = {
   subscribed: {},
-  event: {},
+  event: {
+    payloadKey: 'event',
+  },
   push: {
+    host: true,
+    payloadKey: 'push',
     channel: (envelope) => envelope.push.channel,
   },
   consumer: {
+    host: true,
+    payloadKey: 'consumer',
     action: (envelope) => envelope.consumer.action,
     channel: (envelope) => envelope.consumer.channel,
     protocol: (envelope) => envelope.consumer.protocol,
     expandQueryType: true,
   },
   schedule: {
+    host: true,
+    payloadKey: 'schedule',
     action: (envelope) => envelope.schedule.action,
     channel: (envelope) => envelope.schedule.channel,
     expandQueryType: true,
   },
   request: {
+    host: true,
+    payloadKey: 'request',
     action: (envelope) => envelope.request.action,
     protocol: (envelope) => envelope.request.protocol,
     requestId: (envelope) => envelope.request.requestId,
@@ -68,6 +73,8 @@ const ENVELOPE_METADATA: EnvelopeMetadataMap = {
     expandQueryType: true,
   },
   response: {
+    host: true,
+    payloadKey: 'response',
     action: (envelope) => envelope.response.action,
     protocol: (_envelope, context) => context?.protocol,
     requestId: (envelope) => envelope.response.requestId,
@@ -76,6 +83,8 @@ const ENVELOPE_METADATA: EnvelopeMetadataMap = {
     requestContextActions: ['sent'],
   },
   example: {
+    host: true,
+    payloadKey: 'example',
     action: (envelope) => envelope.example.action,
     channel: (envelope) => envelope.example.channel,
     protocol: (envelope, context) => envelope.example.protocol ?? context?.protocol,
@@ -84,11 +93,26 @@ const ENVELOPE_METADATA: EnvelopeMetadataMap = {
     expandQueryType: true,
     requestContextActions: ['picked'],
   },
-};
+} satisfies EnvelopeMetadataMap;
+
+export const STREAM_CONTROL_TYPE = 'subscribed' as const;
 
 export const STREAM_ENVELOPE_TYPES: readonly TEnvelopeType[] = Object.keys(
   ENVELOPE_METADATA
 ) as TEnvelopeType[];
+
+function metadataForType(type: TEnvelopeType): IEnvelopeMetadata<TEnvelopeType> {
+  return ENVELOPE_METADATA[type] as IEnvelopeMetadata<TEnvelopeType>;
+}
+
+export const STREAM_HOST_TYPES: readonly TStreamHostType[] = STREAM_ENVELOPE_TYPES.filter(
+  (type) => metadataForType(type).host === true
+) as TStreamHostType[];
+
+export const STREAM_SELECTOR_TYPES: readonly (TStreamHostType | typeof STREAM_CONTROL_TYPE)[] = [
+  ...STREAM_HOST_TYPES,
+  STREAM_CONTROL_TYPE,
+];
 
 export interface IRequestContextCaptureTarget {
   readonly type: TEnvelopeType;
@@ -97,18 +121,35 @@ export interface IRequestContextCaptureTarget {
 
 export const REQUEST_CONTEXT_CAPTURE_TARGETS: readonly IRequestContextCaptureTarget[] =
   STREAM_ENVELOPE_TYPES.flatMap((type) =>
-    (ENVELOPE_METADATA[type].requestContextActions ?? []).map((action) => ({ type, action }))
+    (metadataForType(type).requestContextActions ?? []).map((action) => ({ type, action }))
   );
-
-type IEnvelopeDescriptor = IEnvelopeMetadata<TEnvelopeType>;
 
 function isEnvelopeType(type: string): type is TEnvelopeType {
   return Object.hasOwn(ENVELOPE_METADATA, type);
 }
 
-function descriptorFor(envelope: IManageEnvelope): IEnvelopeDescriptor | undefined {
+function descriptorForType(type: TEnvelopeType): IEnvelopeMetadata<TEnvelopeType> {
+  return metadataForType(type);
+}
+
+function descriptorFor(envelope: IManageEnvelope): IEnvelopeMetadata<TEnvelopeType> | undefined {
   if (!isEnvelopeType(envelope.type)) return undefined;
-  return ENVELOPE_METADATA[envelope.type] as unknown as IEnvelopeDescriptor;
+  return descriptorForType(envelope.type);
+}
+
+/**
+ * Validates the minimal inbound envelope shape before dispatch. Payload keys
+ * are derived from ENVELOPE_METADATA and shared with envelope extraction.
+ */
+export function malformedEnvelopeReason(value: unknown): string | undefined {
+  if (!isRecord(value)) return 'expected a JSON object';
+  if (typeof value.type !== 'string') return 'expected a string type';
+  if (!isEnvelopeType(value.type)) return `unknown envelope type: ${value.type}`;
+  const payloadKey = descriptorForType(value.type).payloadKey;
+  if (payloadKey && !isRecord(value[payloadKey])) {
+    return `expected ${payloadKey} to be an object`;
+  }
+  return undefined;
 }
 
 export function extractEnvelopeAction(envelope: IManageEnvelope): string | undefined {
@@ -157,9 +198,7 @@ export function resolveEnvelopeRequestContext(
 }
 
 export function expandQueryTypePattern(pattern: string): string {
-  const metadata = isEnvelopeType(pattern)
-    ? (ENVELOPE_METADATA[pattern] as unknown as IEnvelopeDescriptor)
-    : undefined;
+  const metadata = isEnvelopeType(pattern) ? descriptorForType(pattern) : undefined;
   return metadata?.expandQueryType ? `${pattern}.*` : pattern;
 }
 

@@ -1,6 +1,7 @@
 import { VALID_PROTOCOL_SET, VALID_PROTOCOLS } from '../../constants';
 import { OASMockValidationError } from '../../errors';
 import type { IStreamFilters } from '../../types';
+import { isRecord } from '../guards';
 
 export interface INormalizedStreamFilters {
   events?: string[];
@@ -16,34 +17,18 @@ export interface INormalizedStreamFilters {
   queryFields?: Record<string, string[]>;
 }
 
-const STRING_FILTER_FIELDS = [
-  'events',
-  'channels',
-  'types',
-  'methods',
-  'paths',
-  'pathGlobs',
-  'pathPrefixes',
-  'protocols',
-] as const;
+export type TStreamFilterQuerySpec =
+  | { readonly kind: 'param'; readonly name: string }
+  | { readonly kind: 'number-param'; readonly name: string }
+  | { readonly kind: 'field-map'; readonly prefix: string };
 
-const FIELD_MAP_FILTERS = ['bodyFields', 'queryFields'] as const;
-
-const TRIMMED_STRING_FILTER_FIELDS = [
-  'types',
-  'methods',
-  'paths',
-  'pathGlobs',
-  'pathPrefixes',
-  'protocols',
-] as const;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+export interface IStreamFilterFieldSpec {
+  readonly key: keyof INormalizedStreamFilters;
+  readonly query: TStreamFilterQuerySpec;
+  readonly requestFilter?: true;
+  readonly parse: (value: unknown) => unknown;
+  readonly validate?: (value: unknown) => void;
+  readonly validationOrder?: number;
 }
 
 function nonEmpty<T>(values: T[]): T[] | undefined {
@@ -66,20 +51,32 @@ function toInputList(value: unknown, field: string): string[] | undefined {
   return nonEmpty(list);
 }
 
+function normalizeStringEntries(
+  value: unknown,
+  field: string,
+  transform: (entries: string[]) => string[]
+): string[] | undefined {
+  const list = toInputList(value, field);
+  if (!list) return undefined;
+  return nonEmpty(transform(list));
+}
+
 function normalizeEvents(value: unknown): string[] | undefined {
-  const list = toInputList(value, 'events');
-  return list?.map((entry) => (entry === '' ? '*' : entry));
+  return normalizeStringEntries(value, 'events', (entries) =>
+    entries.map((entry) => (entry === '' ? '*' : entry))
+  );
 }
 
 function normalizeChannels(value: unknown): string[] | undefined {
-  const list = toInputList(value, 'channels');
-  return list ? nonEmpty(list.filter((entry) => entry !== '')) : undefined;
+  return normalizeStringEntries(value, 'channels', (entries) =>
+    entries.filter((entry) => entry !== '')
+  );
 }
 
 function normalizeTrimmedList(value: unknown, field: string): string[] | undefined {
-  const list = toInputList(value, field);
-  if (!list) return undefined;
-  return nonEmpty(list.map((entry) => entry.trim()).filter((entry) => entry.length > 0));
+  return normalizeStringEntries(value, field, (entries) =>
+    entries.map((entry) => entry.trim()).filter((entry) => entry.length > 0)
+  );
 }
 
 function normalizeResponseCodes(value: unknown): number[] | undefined {
@@ -120,62 +117,8 @@ function normalizeFieldMap(value: unknown, field: string): Record<string, string
   return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
-/**
- * Normalizes a user filter object into array/map form, mirroring the server's
- * query parser: plural fields and field-map values trim whitespace and drop
- * empty entries; events keep their raw values with '' mapped to the '*' glob.
- */
-export function normalizeStreamFilters(filters: IStreamFilters): INormalizedStreamFilters {
-  if (!isRecord(filters)) {
-    throw new OASMockValidationError('Stream filters must be an object');
-  }
-  const source = filters as unknown as Record<string, unknown>;
-  const trimmedFields = Object.fromEntries(
-    TRIMMED_STRING_FILTER_FIELDS.map((field) => [field, normalizeTrimmedList(source[field], field)])
-  );
-  const normalized: INormalizedStreamFilters = {
-    events: normalizeEvents(source.events),
-    channels: normalizeChannels(source.channels),
-    types: trimmedFields.types,
-    methods: trimmedFields.methods,
-    paths: trimmedFields.paths,
-    pathGlobs: trimmedFields.pathGlobs,
-    pathPrefixes: trimmedFields.pathPrefixes,
-    protocols: trimmedFields.protocols,
-    responseCodes: normalizeResponseCodes(source.responseCodes),
-    bodyFields: normalizeFieldMap(source.bodyFields, 'bodyFields'),
-    queryFields: normalizeFieldMap(source.queryFields, 'queryFields'),
-  };
-
-  return Object.fromEntries(
-    Object.entries(normalized).filter(([, value]) => value !== undefined)
-  ) as INormalizedStreamFilters;
-}
-
-function validateStringFilterFields(raw: Record<string, unknown>): void {
-  for (const field of STRING_FILTER_FIELDS) {
-    const value = raw[field];
-    if (value === undefined) continue;
-    if (!isStringArray(value)) invalidFilter(field, 'a string array');
-  }
-}
-
-function validateFieldMapFilters(raw: Record<string, unknown>): void {
-  for (const field of FIELD_MAP_FILTERS) {
-    const value = raw[field];
-    if (value === undefined) continue;
-    if (!isRecord(value)) invalidFilter(field, 'an object of string or string array values');
-    for (const entryValue of Object.values(value)) {
-      if (typeof entryValue === 'string') continue;
-      if (!isStringArray(entryValue)) invalidFilter(field, 'string or string array values');
-    }
-  }
-}
-
-function validateResponseCodeFilters(raw: Record<string, unknown>): void {
-  const value = raw.responseCodes;
-  if (value === undefined) return;
-  if (!Array.isArray(value)) invalidFilter('responseCodes', 'an integer array');
+function validateResponseCodeFilters(value: unknown): void {
+  if (!Array.isArray(value)) return;
   for (const code of value) {
     if (typeof code !== 'number' || !Number.isInteger(code)) {
       throw new OASMockValidationError(
@@ -185,79 +128,137 @@ function validateResponseCodeFilters(raw: Record<string, unknown>): void {
   }
 }
 
-function validateProtocolFilterValues(raw: Record<string, unknown>): void {
-  if (raw.protocols === undefined) return;
-  for (const protocol of raw.protocols as string[]) {
-    if (!VALID_PROTOCOL_SET.has(protocol)) {
+function validateProtocolFilterValues(value: unknown): void {
+  if (!Array.isArray(value)) return;
+  for (const protocol of value) {
+    if (typeof protocol !== 'string' || !VALID_PROTOCOL_SET.has(protocol)) {
       throw new OASMockValidationError(
-        `Invalid protocol filter: ${protocol}. Must be one of: ${VALID_PROTOCOLS.join(', ')}`
+        `Invalid protocol filter: ${String(protocol)}. Must be one of: ${VALID_PROTOCOLS.join(', ')}`
       );
     }
   }
 }
 
 /**
- * Validates filter shapes and values the server rejects before upgrade.
+ * Single source of truth for stream filter field definitions: input parser,
+ * query-name/projection metadata, request-filter applicability, and value
+ * validators. Tables in filter-query/filter-match derive from this list.
  */
-export function validateStreamFilters(filters: INormalizedStreamFilters): void {
+export const STREAM_FILTER_FIELD_SPECS: readonly IStreamFilterFieldSpec[] = [
+  {
+    key: 'events',
+    query: { kind: 'param', name: 'events' },
+    parse: normalizeEvents,
+  },
+  {
+    key: 'types',
+    query: { kind: 'param', name: 'types' },
+    parse: (value) => normalizeTrimmedList(value, 'types'),
+  },
+  {
+    key: 'channels',
+    query: { kind: 'param', name: 'channels' },
+    parse: normalizeChannels,
+  },
+  {
+    key: 'methods',
+    query: { kind: 'param', name: 'methods' },
+    requestFilter: true,
+    parse: (value) => normalizeTrimmedList(value, 'methods'),
+  },
+  {
+    key: 'paths',
+    query: { kind: 'param', name: 'paths' },
+    requestFilter: true,
+    parse: (value) => normalizeTrimmedList(value, 'paths'),
+  },
+  {
+    key: 'pathGlobs',
+    query: { kind: 'param', name: 'path_globs' },
+    requestFilter: true,
+    parse: (value) => normalizeTrimmedList(value, 'pathGlobs'),
+  },
+  {
+    key: 'pathPrefixes',
+    query: { kind: 'param', name: 'path_prefixes' },
+    requestFilter: true,
+    parse: (value) => normalizeTrimmedList(value, 'pathPrefixes'),
+  },
+  {
+    key: 'protocols',
+    query: { kind: 'param', name: 'protocols' },
+    parse: (value) => normalizeTrimmedList(value, 'protocols'),
+    validate: validateProtocolFilterValues,
+    validationOrder: 1,
+  },
+  {
+    key: 'responseCodes',
+    query: { kind: 'number-param', name: 'response_codes' },
+    parse: normalizeResponseCodes,
+    validate: validateResponseCodeFilters,
+    validationOrder: 0,
+  },
+  {
+    key: 'bodyFields',
+    query: { kind: 'field-map', prefix: 'body' },
+    requestFilter: true,
+    parse: (value) => normalizeFieldMap(value, 'bodyFields'),
+  },
+  {
+    key: 'queryFields',
+    query: { kind: 'field-map', prefix: 'query' },
+    requestFilter: true,
+    parse: (value) => normalizeFieldMap(value, 'queryFields'),
+  },
+];
+
+const STREAM_FILTER_KEYS = STREAM_FILTER_FIELD_SPECS.map((spec) => spec.key);
+const STREAM_FILTER_KEY_SET = new Set<string>(STREAM_FILTER_KEYS);
+
+function assertKnownFilterKeys(source: Record<string, unknown>): void {
+  for (const key of Object.keys(source)) {
+    if (!STREAM_FILTER_KEY_SET.has(key)) {
+      throw new OASMockValidationError(
+        `Unknown stream filter: ${key}. Allowed filters: ${STREAM_FILTER_KEYS.join(', ')}`
+      );
+    }
+  }
+}
+
+const VALIDATED_FILTER_FIELD_SPECS = STREAM_FILTER_FIELD_SPECS.filter(
+  (spec): spec is IStreamFilterFieldSpec & { validate: (value: unknown) => void } =>
+    spec.validate !== undefined
+).sort((left, right) => (left.validationOrder ?? 0) - (right.validationOrder ?? 0));
+
+/**
+ * Parses and validates unknown stream-filter input in one pass, mirroring the
+ * server query parser: plural fields and field-map values trim whitespace and
+ * drop empty entries; events keep raw values with '' mapped to the '*' glob.
+ * Unknown keys and invalid shapes/values throw OASMockValidationError before
+ * any connection.
+ */
+export function parseStreamFilters(filters: unknown): INormalizedStreamFilters {
   if (!isRecord(filters)) {
     throw new OASMockValidationError('Stream filters must be an object');
   }
-  const raw = filters as unknown as Record<string, unknown>;
-  validateStringFilterFields(raw);
-  validateFieldMapFilters(raw);
-  validateResponseCodeFilters(raw);
-  validateProtocolFilterValues(raw);
-}
-
-export const GLOB_REGEX_CACHE_MAX_ENTRIES = 512;
-
-const GLOB_REGEX_CACHE = new Map<string, RegExp>();
-
-function compileGlobRegex(pattern: string): RegExp {
-  return new RegExp(
-    `^${pattern
-      .split('*')
-      .map((segment) => segment.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-      .join('.*')}$`
-  );
-}
-
-function compileGlob(pattern: string): RegExp {
-  const cached = GLOB_REGEX_CACHE.get(pattern);
-  if (cached) {
-    GLOB_REGEX_CACHE.delete(pattern);
-    GLOB_REGEX_CACHE.set(pattern, cached);
-    return cached;
+  const source = filters;
+  assertKnownFilterKeys(source);
+  const normalized: Record<string, unknown> = {};
+  for (const spec of STREAM_FILTER_FIELD_SPECS) {
+    const parsed = spec.parse(source[spec.key]);
+    if (parsed !== undefined) normalized[spec.key] = parsed;
   }
-
-  const regex = compileGlobRegex(pattern);
-  if (GLOB_REGEX_CACHE.size >= GLOB_REGEX_CACHE_MAX_ENTRIES) {
-    const leastRecentlyUsed = GLOB_REGEX_CACHE.keys().next().value;
-    if (leastRecentlyUsed !== undefined) GLOB_REGEX_CACHE.delete(leastRecentlyUsed);
+  for (const spec of VALIDATED_FILTER_FIELD_SPECS) {
+    if (normalized[spec.key] !== undefined) {
+      spec.validate(normalized[spec.key]);
+    }
   }
-  GLOB_REGEX_CACHE.set(pattern, regex);
-  return regex;
+  return normalized as INormalizedStreamFilters;
 }
 
 /**
- * Matches a value against a glob pattern where '*' matches any sequence.
+ * Backwards-compatible typed wrapper around parseStreamFilters.
  */
-export function matchGlob(pattern: string, value: string): boolean {
-  return compileGlob(pattern).test(value);
-}
-
-/** Internal test helper: current number of cached glob regexes. */
-export function getGlobRegexCacheSize(): number {
-  return GLOB_REGEX_CACHE.size;
-}
-
-/** Internal test helper: whether a glob pattern currently has a cached regex. */
-export function hasGlobRegexCacheEntry(pattern: string): boolean {
-  return GLOB_REGEX_CACHE.has(pattern);
-}
-
-/** Internal test helper: clears cached glob regexes. */
-export function clearGlobRegexCache(): void {
-  GLOB_REGEX_CACHE.clear();
+export function normalizeStreamFilters(filters: IStreamFilters): INormalizedStreamFilters {
+  return parseStreamFilters(filters);
 }

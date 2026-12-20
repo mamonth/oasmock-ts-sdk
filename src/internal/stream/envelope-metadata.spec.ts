@@ -7,6 +7,7 @@ import {
   extractEnvelopeChannel,
   extractEnvelopeOwnRequestContext,
   extractEnvelopeRequestId,
+  malformedEnvelopeReason,
   REQUEST_ACCEPTED_TYPE,
   REQUEST_CAPTURE_TYPE,
   REQUEST_CONTEXT_CAPTURE_TARGETS,
@@ -456,5 +457,43 @@ describe('stream envelope metadata', () => {
     expect(
       resolveEnvelopeRequestContext(unknownEnvelope, () => ({ method: 'GET' }))
     ).toBeUndefined();
+  });
+
+  /*
+  Scenario: Rejecting malformed envelope shapes with descriptive reasons
+  Given non-object values, missing or unknown types, and missing payload objects
+  When malformedEnvelopeReason validates each value
+  Then it reports the exact structural reason
+  */
+  it.each<[string, unknown, string]>([
+    ['null', null, 'expected a JSON object'],
+    ['array', [], 'expected a JSON object'],
+    ['missing type', {}, 'expected a string type'],
+    ['non-string type', { type: 1 }, 'expected a string type'],
+    ['unknown type', { type: 'unknown' }, 'unknown envelope type: unknown'],
+    ['missing event payload', { type: 'event' }, 'expected event to be an object'],
+    ['non-object push payload', { type: 'push', push: 'x' }, 'expected push to be an object'],
+    ['missing response payload', { type: 'response' }, 'expected response to be an object'],
+  ])('should report malformed %s envelopes', (_name, value, expected) => {
+    expect(malformedEnvelopeReason(value)).toBe(expected);
+  });
+
+  /*
+  Scenario: Accepting valid envelope payload shapes
+  Given subscribed and payload-bearing envelopes with object payloads
+  When malformedEnvelopeReason validates each value
+  Then no malformed reason is returned
+  */
+  it.each<[string, unknown]>([
+    ['subscribed control frame', { type: 'subscribed', ts: 1 }],
+    ['event envelope', { type: 'event', event: { name: 'user.created' } }],
+    ['push envelope', { type: 'push', push: { channel: 'c' } }],
+    ['consumer envelope', { type: 'consumer', consumer: {} }],
+    ['schedule envelope', { type: 'schedule', schedule: {} }],
+    ['request envelope', { type: 'request', request: {} }],
+    ['response envelope', { type: 'response', response: {} }],
+    ['example envelope', { type: 'example', example: {} }],
+  ])('should accept %s envelopes', (_name, value) => {
+    expect(malformedEnvelopeReason(value)).toBeUndefined();
   });
 });

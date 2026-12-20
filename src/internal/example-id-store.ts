@@ -18,7 +18,7 @@ export class ExampleIdStore implements IExampleIds {
 
   add(id: string): this {
     if (!id) {
-      throw new OASMockValidationError('Example ID is required');
+      throw new OASMockValidationError({ message: 'Example ID is required' });
     }
     this.ids.add(id);
     return this;
@@ -26,6 +26,16 @@ export class ExampleIdStore implements IExampleIds {
 
   remove(id: string): boolean {
     return this.ids.delete(id);
+  }
+
+  snapshot(): string[] {
+    return [...this.ids];
+  }
+
+  removeMany(ids: Iterable<string>): void {
+    for (const id of ids) {
+      this.ids.delete(id);
+    }
   }
 
   reset(): void {

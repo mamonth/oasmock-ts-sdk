@@ -1,5 +1,11 @@
-import { extractErrorReason, OASMockApiError } from '../errors';
-import { normalizeBaseUrl, stateNamespacePath } from '../internal/url';
+import { OASMockApiError } from '../errors';
+import {
+  assertNoApiError,
+  type IApiResult,
+  normalizeUnexpectedApiError,
+} from '../internal/api-result';
+import { isRecord } from '../internal/guards';
+import { normalizeBaseUrl, resolveStateNamespaceTarget } from '../internal/url';
 import {
   clearAllState as clearAllStateCall,
   clearStateNamespace as clearStateNamespaceCall,
@@ -29,24 +35,28 @@ import type {
 
 export { OASMockApiError } from '../errors';
 
-interface ApiResult {
-  error?: unknown;
-  response?: { status?: number };
-}
-
-function throwApiError(result: ApiResult, fallback: string): never {
-  throw new OASMockApiError(
-    extractErrorReason(result.error) ?? fallback,
-    result.response?.status,
-    result.error,
-    result.error
-  );
-}
-
-function assertNoError(result: ApiResult, fallback: string): void {
-  if (result.error !== undefined) {
-    throwApiError(result, fallback);
+/**
+ * Runs one generated-client call, normalizing unexpected client throws (such
+ * as invalid JSON on a 200 response) into OASMockApiError.
+ */
+async function executeGenerated<T>(
+  operation: () => T,
+  fallback: string,
+  checkError = true
+): Promise<Awaited<T>> {
+  let result: Awaited<T>;
+  try {
+    result = await operation();
+  } catch (cause) {
+    throw normalizeUnexpectedApiError(cause, fallback);
   }
+  if (!isRecord(result)) {
+    throw new OASMockApiError({ message: fallback, details: result });
+  }
+  if (checkError) {
+    assertNoApiError(result as IApiResult, fallback);
+  }
+  return result;
 }
 
 /**
@@ -68,25 +78,28 @@ export function createHttpClient(baseUrl: string, options?: IHttpClientOptions) 
   );
 
   function stateNamespaceOptions(namespace: string) {
-    const options = { client, path: { namespace } };
-    return namespace.includes('/') ? { ...options, url: stateNamespacePath(namespace) } : options;
+    return { client, ...resolveStateNamespaceTarget(namespace).options };
   }
 
   return {
     async createExample(data: AddExampleRequest) {
-      const result = await createExample({
-        client,
-        body: data,
-      });
-      assertNoError(result, 'Failed to create example');
+      const result = await executeGenerated(
+        () => createExample({ client, body: data }),
+        'Failed to create example'
+      );
       return result.data;
     },
     async deleteExample(exampleId: string, signal?: AbortSignal) {
-      const result = await deleteExampleCall({
-        client,
-        path: { exampleId },
-        ...(signal !== undefined ? { signal } : {}),
-      });
+      const result = await executeGenerated(
+        () =>
+          deleteExampleCall({
+            client,
+            path: { exampleId },
+            ...(signal !== undefined ? { signal } : {}),
+          }),
+        'Failed to delete example',
+        false
+      );
       return { status: result.response?.status, error: result.error };
     },
     async getRequests(params?: GetRequestsData['query']) {
@@ -94,46 +107,66 @@ export function createHttpClient(baseUrl: string, options?: IHttpClientOptions) 
       if (params !== undefined) {
         options.query = params;
       }
-      const result = await getRequests(options);
-      assertNoError(result, 'Failed to retrieve request history');
+      const result = await executeGenerated(
+        () => getRequests(options),
+        'Failed to retrieve request history'
+      );
       return result.data;
     },
     async listState() {
-      const result = await listStateCall({ client });
-      assertNoError(result, 'Failed to list state');
+      const result = await executeGenerated(
+        () => listStateCall({ client }),
+        'Failed to list state'
+      );
       return result.data;
     },
     async getStateNamespace(namespace: string) {
-      const result = await getStateNamespaceCall(stateNamespaceOptions(namespace));
-      assertNoError(result, 'Failed to get state');
+      const result = await executeGenerated(
+        () => getStateNamespaceCall(stateNamespaceOptions(namespace)),
+        'Failed to get state'
+      );
       return result.data;
     },
     async setStateValues(namespace: string, values: StateWriteRequest['values']) {
-      const options = namespace ? { ...stateNamespaceOptions(namespace), body: { values } } : null;
-      const result = options
-        ? await setStateValueCall(options)
-        : await setEmptyNamespaceStateCall({ client, body: { values } });
-      assertNoError(result, 'Failed to set state');
+      const target = resolveStateNamespaceTarget(namespace);
+      const result =
+        target.namespace === ''
+          ? await executeGenerated(
+              () => setEmptyNamespaceStateCall({ client, body: { values } }),
+              'Failed to set state'
+            )
+          : await executeGenerated(
+              () => setStateValueCall({ client, ...target.options, body: { values } }),
+              'Failed to set state'
+            );
       return result.data;
     },
     async clearStateNamespace(namespace: string) {
-      const result = await clearStateNamespaceCall(stateNamespaceOptions(namespace));
-      assertNoError(result, 'Failed to clear state');
+      const result = await executeGenerated(
+        () => clearStateNamespaceCall(stateNamespaceOptions(namespace)),
+        'Failed to clear state'
+      );
       return result.data;
     },
     async clearAllState() {
-      const result = await clearAllStateCall({ client });
-      assertNoError(result, 'Failed to clear state');
+      const result = await executeGenerated(
+        () => clearAllStateCall({ client }),
+        'Failed to clear state'
+      );
       return result.data;
     },
     async fireEvent(body: FireEventRequest) {
-      const result = await fireEventCall({ client, body });
-      assertNoError(result, 'Failed to fire event');
+      const result = await executeGenerated(
+        () => fireEventCall({ client, body }),
+        'Failed to fire event'
+      );
       return result.data;
     },
     async postMessage(body: MessagesRequest) {
-      const result = await postMessage({ client, body });
-      assertNoError(result, 'Failed to push message');
+      const result = await executeGenerated(
+        () => postMessage({ client, body }),
+        'Failed to push message'
+      );
       return result.data;
     },
     async listConsumers(channel?: string) {
@@ -141,8 +174,10 @@ export function createHttpClient(baseUrl: string, options?: IHttpClientOptions) 
       if (channel !== undefined) {
         options.query = { channel };
       }
-      const result = await listConsumers(options);
-      assertNoError(result, 'Failed to list consumers');
+      const result = await executeGenerated(
+        () => listConsumers(options),
+        'Failed to list consumers'
+      );
       return result.data;
     },
     async disconnectConsumer(connectionId: string, query?: DisconnectConsumerData['query']) {
@@ -150,8 +185,10 @@ export function createHttpClient(baseUrl: string, options?: IHttpClientOptions) 
       if (query !== undefined) {
         options.query = query;
       }
-      const result = await disconnectConsumerCall(options);
-      assertNoError(result, 'Failed to disconnect consumer');
+      const result = await executeGenerated(
+        () => disconnectConsumerCall(options),
+        'Failed to disconnect consumer'
+      );
       return result.data;
     },
   };

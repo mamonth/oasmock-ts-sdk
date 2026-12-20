@@ -7,10 +7,15 @@ export { MockSDKAsyncEventExample, MockSDKAsyncExample } from './async/mock-sdk-
 export { MockSDKAsyncReplyExample } from './async/mock-sdk-async-reply';
 export { MockSDKConsumer } from './async/mock-sdk-consumer';
 export { ManagementStream } from './async/mock-sdk-stream';
+export type {
+  IOASMockApiErrorOptions,
+  IOASMockValidationErrorOptions,
+} from './errors';
 export { OASMockApiError, OASMockValidationError } from './errors';
 export { MockSDK } from './mock-sdk';
 export { MockSDKRequest } from './mock-sdk-request';
 export type {
+  ConditionType,
   CookieRecord,
   HeaderRecord,
   IAsyncChannel,
@@ -48,9 +53,13 @@ export type {
   ISubscribedEnvelope,
   TAsyncConditions,
   TAsyncProtocol,
+  TConditionType,
   TConsumerProtocol,
   TDropKind,
   TDuration,
+  TDurationMs,
+  TDurationSec,
+  TDurationString,
   THistoryDirection,
   THistoryMethod,
   TMethod,

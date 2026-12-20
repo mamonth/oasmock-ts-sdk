@@ -193,6 +193,19 @@ describe('resolveDeliveryDelayMs', () => {
   });
 
   /*
+  Scenario: Accepting large safe-integer delivery delays beyond timer bounds
+  Given large non-negative integer milliseconds within the safe integer range
+  When resolveDeliveryDelayMs is called
+  Then the value is preserved without a 24-hour or timer cap
+  */
+  it.each([
+    [2_147_483_648],
+    [Number.MAX_SAFE_INTEGER],
+  ])('should preserve large delivery delay %s', (value) => {
+    expect(resolveDeliveryDelayMs(value)).toBe(value);
+  });
+
+  /*
   Scenario: Rounding delivery duration strings to whole milliseconds
   Given a duration string representing a fraction of a millisecond
   When resolveDeliveryDelayMs is called
@@ -271,5 +284,47 @@ describe('resolveTtlSeconds', () => {
   */
   it('should throw for sub-second ttl', () => {
     expect(() => resolveTtlSeconds('500ms')).toThrow('ttl must be a whole number of seconds');
+  });
+});
+
+describe('duration boundaries', () => {
+  /*
+  Scenario: Accepting the exact 24-hour example delay boundary
+  Given 86400000 ms as a number or duration string
+  When resolveDelayMs is called
+  Then the maximum bound is accepted
+  */
+  it.each([
+    86_400_000,
+    '86400000ms',
+    '24h',
+  ] as const)('should accept the maximum delay %s', (value) => {
+    expect(resolveDelayMs(value)).toBe(86_400_000);
+  });
+
+  /*
+  Scenario: Accepting zero ttl seconds
+  Given zero as a number or a zero-second duration string
+  When resolveTtlSeconds is called
+  Then zero is accepted as a whole number of seconds
+  */
+  it.each([0, '0s'] as const)('should accept zero ttl %s', (value) => {
+    expect(resolveTtlSeconds(value)).toBe(0);
+  });
+
+  /*
+  Scenario: Rejecting non-finite and fractional numeric boundaries
+  Given NaN, Infinity, fractional delays, and fractional ttl
+  When duration resolvers are called
+  Then they throw OASMockValidationError
+  */
+  it.each<[string, () => number]>([
+    ['NaN delay', () => resolveDelayMs(Number.NaN)],
+    ['infinite delivery delay', () => resolveDeliveryDelayMs(Number.POSITIVE_INFINITY)],
+    ['fractional delay', () => resolveDelayMs(1.5)],
+    ['fractional ttl', () => resolveTtlSeconds(1.5)],
+    ['fractional negative ttl', () => resolveTtlSeconds(-1.5)],
+  ])('should reject %s', (_name, call) => {
+    expect(call).toThrow(OASMockValidationError);
   });
 });
