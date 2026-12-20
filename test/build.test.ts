@@ -14,6 +14,7 @@ import {
   CJS_ARTIFACT,
   CJS_TYPES_ARTIFACT,
   ESM_ARTIFACT,
+  parsePackedTarballFilename,
   runCommand,
   TYPE_SCRIPT,
   TYPES_ARTIFACT,
@@ -167,18 +168,13 @@ async function preparePackedConsumer(): Promise<string> {
       '--pack-destination',
       packDir,
     ]);
-    const [packed] = JSON.parse(stdout) as Array<{ filename: string }>;
-    if (!packed) {
-      throw new Error('npm pack did not report a tarball filename');
+    const filename = parsePackedTarballFilename(stdout);
+    const tarballPath = join(packDir, filename);
+    if (!existsSync(tarballPath)) {
+      throw new Error(`npm pack reported a missing tarball: ${tarballPath}`);
     }
 
-    await runCommand('tar', [
-      '-xzf',
-      join(packDir, packed.filename),
-      '--strip-components=1',
-      '-C',
-      unpackDir,
-    ]);
+    await runCommand('tar', ['-xzf', tarballPath, '--strip-components=1', '-C', unpackDir]);
 
     await Promise.all(
       PACKAGE_CONSUMER_FORMATS.map(async (format) => {
