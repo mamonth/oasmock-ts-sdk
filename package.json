@@ -5,6 +5,7 @@
   "license": "MIT",
   "author": "Andrew Tereshko <andrew.tereshko@gmail.com>",
   "type": "module",
+  "sideEffects": false,
   "engines": {
     "node": ">=22"
   },
@@ -13,9 +14,16 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "import": "./dist/oasmock-sdk.esm.js",
-      "require": "./dist/oasmock-sdk.cjs",
-      "types": "./dist/index.d.ts"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/oasmock-sdk.esm.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/oasmock-sdk.cjs"
+      },
+      "types": "./dist/index.d.ts",
+      "default": "./dist/oasmock-sdk.esm.js"
     }
   },
   "files": [
@@ -28,6 +36,7 @@
     "prepare": "npm run generate",
     "build": "rm -rf dist && vite build",
     "typecheck": "tsc --noEmit",
+    "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
     "lint": "biome check .",
     "format": "biome format --write .",
     "test": "vitest run",
@@ -35,7 +44,7 @@
     "test:watch": "vitest",
     "test:integration": "vitest run --config vitest.config.integration.ts",
     "test:all": "npm test && npm run test:integration",
-    "ci": "npm run lint && npm run typecheck && npm test && npm run build && npm run test:integration",
+    "ci": "npm run lint && npm run typecheck && npm test && npm run build && npm run typecheck:test && npm run test:integration",
     "prepublishOnly": "npm run ci"
   },
   "devDependencies": {
@@ -44,7 +53,7 @@
     "@types/node": "^25.5.0",
     "@typescript/native": "npm:typescript@^7.0.2",
     "@vitest/coverage-v8": "^4.1.0",
-    "oasmock": "^0.1.2",
+    "oasmock": ">=0.1.3",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vite": "^8.0.1",
     "vite-plugin-dts": "^4.5.4",

@@ -1,135 +1,65 @@
-import type { RequestHistoryItem as GeneratedRequestHistoryItem } from './client/generated/types.gen';
-import type { HttpClient } from './client/http';
-import { createHttpClient } from './client/http';
+import { MockSDKAsyncChannel } from './async/mock-sdk-async-channel';
+import { ManagementStream } from './async/mock-sdk-stream';
+import { DEFAULT_ASYNC_PROTOCOL } from './constants';
+import { toConditionKey } from './internal/condition-key';
+import { ExampleService } from './internal/example-service';
 import {
-  CONDITION_KEY_PREFIXES,
-  type ConditionType,
-  DEFAULT_ASYNC_PROTOCOL,
-  PREFIXED_CONDITION_TYPES,
-  VALID_CONDITION_TYPES,
-} from './constants';
-import { parseDurationToMs } from './internal/duration';
-import {
-  cleanupExamples,
-  deletionError,
-  errorMessage,
-  resolveCleanupPlan,
-} from './internal/example-cleanup';
-import { ExampleIdStore } from './internal/example-id-store';
-import {
-  type IAsyncExampleRequestParams,
-  mapAsyncExampleToRequest,
-  mapConditionsToAddExampleRequest,
   mapHistoryOptionsToGetRequestsData,
-} from './internal/mappers';
-import { normalizeBaseUrl } from './internal/url';
-import { MockSDKAsyncChannel } from './mock-sdk-async-channel';
-import { MockSDKConsumer } from './mock-sdk-consumer';
+  mapRequestHistoryResponse,
+  mapValidatedHistoryOptionsToGetRequestsData,
+  validateHistoryOptions,
+} from './internal/history-mapper';
+import { mapAsyncExampleToRequest, mapConditionsToAddExampleRequest } from './internal/mappers';
+import { MessagingService } from './internal/messaging-service';
+import { runScenarioAndCleanup, unwrapOutcome } from './internal/run-scope';
+import {
+  buildStreamUrl,
+  deriveScopeContext,
+  type IInternalMockSDKOptions,
+  type IMockSDKContext,
+  INTERNAL_CONTEXT,
+  resolveSdkContext,
+} from './internal/sdk-context';
+import { StateService } from './internal/state-service';
+import { buildEventFilters, buildTypeFilters } from './internal/stream/filter-builders';
 import { MockSDKRequest } from './mock-sdk-request';
-import { ManagementStream } from './mock-sdk-stream';
 import type {
   IAsyncChannel,
+  IAsyncExampleRequest,
   IClearExamplesOptions,
   IConsumer,
-  IConsumerEnvelope,
   IDisconnectOptions,
   IEventEnvelope,
   IExampleCleanupResult,
   IExampleIds,
   IFireEventOptions,
   IGetRequestHistoryOptions,
+  IManageEnvelope,
   IMockSDKOptions,
-  IPushEnvelope,
   IPushMessageOptions,
   IRequestConditions,
   IRequestHistoryItem,
   IResponseData,
-  IScheduleEnvelope,
+  IStateApi,
+  IStreamEnvelopeMap,
+  IStreamFilters,
   TAsyncProtocol,
   TMethod,
-  TStreamHostType,
-  TWebSocketFactory,
   Unsubscribe,
-  WebSocketLike,
 } from './types';
 
-const PREFIXED_CONDITION_KEY = new Set<string>(PREFIXED_CONDITION_TYPES);
+type TIndexedThis<T> = T & Record<string, unknown>;
 
-/**
- * Shared transport and defaults used by an SDK instance and its scopes.
- */
-interface IMockSDKContext {
-  readonly baseUrl: string;
-  readonly client: HttpClient;
-  readonly wsFactory: TWebSocketFactory;
-  readonly trackExamples: boolean;
-}
+const LEGACY_STREAM_TYPES = [
+  'push',
+  'consumer',
+  'schedule',
+] as const satisfies readonly (keyof IStreamEnvelopeMap)[];
+type TLegacyStreamType = (typeof LEGACY_STREAM_TYPES)[number];
+const LEGACY_STREAM_TYPE_SET = new Set<string>(LEGACY_STREAM_TYPES);
 
-/**
- * Construction channel for scopes: carries a prebuilt context through the public
- * options object without exposing it on `IMockSDKOptions`.
- */
-const INTERNAL_CONTEXT = Symbol('oasmock.internalContext');
-
-type TContextOptions = IMockSDKOptions & { [INTERNAL_CONTEXT]: IMockSDKContext };
-
-/**
- * Builds a fresh context for a root client.
- */
-function buildContext(baseUrl: string, options?: IMockSDKOptions): IMockSDKContext {
-  return {
-    baseUrl,
-    client: createHttpClient(baseUrl),
-    wsFactory: options?.wsFactory ?? defaultWsFactory,
-    trackExamples: options?.trackExamples !== false,
-  };
-}
-
-/**
- * Narrows options to the internal context carrier when a scope supplies one.
- */
-function hasInternalContext(options: IMockSDKOptions | undefined): options is TContextOptions {
-  return options !== undefined && INTERNAL_CONTEXT in options;
-}
-
-/**
- * Attaches a shared context to the options passed to a scope constructor.
- */
-function withInternalContext(context: IMockSDKContext): TContextOptions {
-  return { [INTERNAL_CONTEXT]: context };
-}
-
-/**
- * Throws if the given TTL is defined but is not a non-negative integer.
- */
-function assertValidTtl(ttl: number | undefined): void {
-  if (ttl !== undefined && (!Number.isInteger(ttl) || ttl < 0)) {
-    throw new Error('ttl must be a non-negative integer');
-  }
-}
-
-/**
- * Builds the management-stream WebSocket URL from a base URL.
- */
-function buildStreamUrl(baseUrl: string): string {
-  return `${normalizeBaseUrl(baseUrl).replace(/^http/, 'ws')}/stream`;
-}
-
-/**
- * Treats 2xx and already-absent (404) examples as successfully deleted.
- */
-function isDeleteSuccess(status: number | undefined): boolean {
-  return status === 404 || (status !== undefined && status >= 200 && status < 300);
-}
-
-/**
- * Default WebSocket factory: uses the global WebSocket (browser/Node 22+).
- */
-function defaultWsFactory(url: string): WebSocketLike {
-  if (typeof WebSocket === 'undefined') {
-    throw new Error('WebSocket is not available; provide a wsFactory option to MockSDK');
-  }
-  return new WebSocket(url) as WebSocketLike;
+function isLegacyStreamType(value: string): value is TLegacyStreamType {
+  return LEGACY_STREAM_TYPE_SET.has(value);
 }
 
 /**
@@ -139,33 +69,22 @@ function defaultWsFactory(url: string): WebSocketLike {
  */
 export class MockSDK {
   private readonly context: IMockSDKContext;
-  private readonly examples: ExampleIdStore;
+  private readonly examples: ExampleService;
+  private readonly stateService: StateService;
+  private readonly messaging: MessagingService;
   private stream?: ManagementStream;
 
   /**
    * Creates a client bound to the OASMock server at `baseUrl`.
    */
   constructor(baseUrl: string, options?: IMockSDKOptions) {
-    this.context = hasInternalContext(options)
-      ? options[INTERNAL_CONTEXT]
-      : buildContext(baseUrl, options);
-    this.examples = new ExampleIdStore();
-  }
-
-  private get client(): HttpClient {
-    return this.context.client;
-  }
-
-  private get baseUrl(): string {
-    return this.context.baseUrl;
-  }
-
-  private get wsFactory(): TWebSocketFactory {
-    return this.context.wsFactory;
-  }
-
-  private get trackExamples(): boolean {
-    return this.context.trackExamples;
+    this.context = resolveSdkContext(baseUrl, options);
+    this.examples = new ExampleService({
+      client: this.context.client,
+      trackExamples: this.context.trackExamples,
+    });
+    this.stateService = new StateService(this.context.client);
+    this.messaging = new MessagingService(this.context.client);
   }
 
   /**
@@ -173,7 +92,22 @@ export class MockSDK {
    * Mutations are local only and never issue network requests.
    */
   get exampleIds(): IExampleIds {
-    return this.examples;
+    return this.examples.exampleIds;
+  }
+
+  /**
+   * Closes every management stream socket opened by this instance. Safe to
+   * call repeatedly and to subscribe again afterward.
+   */
+  close(): void {
+    this.stream?.close();
+  }
+
+  /**
+   * Releases management stream resources. Alias for close().
+   */
+  dispose(): void {
+    this.close();
   }
 
   /**
@@ -182,26 +116,62 @@ export class MockSDK {
    * never affects examples created through this instance or sibling scopes.
    * Server-side mock state is still shared.
    *
-   * Always returns a base `MockSDK` (not `this`): a subclass that must return a
-   * scope of its own type overrides `createScopeInstance()`.
+   * Returns a base `MockSDK` by default. A subclass that returns a scope of its
+   * own type overrides `createScopeInstance()` and calls
+   * `this.buildScope(MySDK, options)`; the return type follows that override.
    */
-  createScope(options?: IMockSDKOptions): MockSDK {
-    return this.createScopeInstance(options);
+  createScope(options?: IMockSDKOptions): ReturnType<TIndexedThis<this>['createScopeInstance']> {
+    return this.createScopeInstance(options) as ReturnType<
+      TIndexedThis<this>['createScopeInstance']
+    >;
   }
 
   /**
    * Builds the scope as a base `MockSDK` over this instance's shared context.
-   * Override this hook when a subclass must return a scope of its own type.
+   * Override this protected hook when a subclass must return a scope of its own
+   * type, for example `return this.buildScope(MySDK, options);`.
    */
   protected createScopeInstance(options?: IMockSDKOptions): MockSDK {
-    const context: IMockSDKContext = {
-      baseUrl: this.baseUrl,
-      client: this.client,
-      wsFactory: options?.wsFactory ?? this.wsFactory,
-      trackExamples: options?.trackExamples ?? this.trackExamples,
-    };
+    return this.buildScope(MockSDK, options);
+  }
 
-    return new MockSDK(context.baseUrl, withInternalContext(context));
+  /**
+   * Runs a scenario inside a fresh scope, always clearing scoped examples and
+   * closing scoped management streams afterwards. Returns the scenario result.
+   * The scope always has example tracking enabled so its cleanup ledger
+   * captures examples created in the scenario, even when this instance was
+   * constructed with `{ trackExamples: false }`.
+   * When both the scenario and cleanup fail, rejects with an `AggregateError`
+   * containing both errors. The callback scope follows this instance's
+   * `createScope()` return type.
+   */
+  async runInScope<T>(
+    scenario: (scope: ReturnType<this['createScope']>) => Promise<T> | T
+  ): Promise<T> {
+    const scope = this.createScope({ trackExamples: true });
+    const outcome = await runScenarioAndCleanup(scenario, scope);
+    return unwrapOutcome(outcome);
+  }
+
+  /**
+   * Builds a scope client of the given class over a context inherited from
+   * this instance. External subclasses override `createScopeInstance()` and
+   * call this helper to preserve their scope type while sharing transport and
+   * isolating example ledgers.
+   */
+  protected buildScope<T extends MockSDK>(
+    ScopeType: new (baseUrl: string, options?: IMockSDKOptions) => T,
+    options?: IMockSDKOptions
+  ): T {
+    const context = deriveScopeContext(this.context, options);
+    const scopeOptions: IInternalMockSDKOptions =
+      typeof options === 'object' && options !== null ? { ...options } : {};
+    Object.defineProperty(scopeOptions, INTERNAL_CONTEXT, {
+      value: context,
+      enumerable: false,
+      configurable: true,
+    });
+    return new ScopeType(context.baseUrl, scopeOptions);
   }
 
   /**
@@ -232,19 +202,30 @@ export class MockSDK {
   };
 
   /**
+   * Management state API facade: read/write/clear runtime-expression state,
+   * optionally scoped to a schema-prefix namespace.
+   */
+  readonly state: IStateApi = {
+    list: () => this.stateService.list(),
+    get: (namespace) => this.stateService.get(namespace),
+    set: (values, namespace) => this.stateService.set(values, namespace),
+    clearNamespace: (namespace) => this.stateService.clearNamespace(namespace),
+    clearAll: () => this.stateService.clearAll(),
+  };
+
+  /**
    * Registers a mock example for the given request conditions and response data.
    * Returns the unique ID of the created example.
    */
   async setExample(conditions: IRequestConditions, responseData: IResponseData): Promise<string> {
-    assertValidTtl(responseData.ttl);
-    return this.addExample(mapConditionsToAddExampleRequest(conditions, responseData));
+    return this.examples.add(mapConditionsToAddExampleRequest(conditions, responseData));
   }
 
   /**
    * Registers an async (AsyncAPI) example from builder parameters.
    */
-  async addAsyncExample(params: IAsyncExampleRequestParams): Promise<string> {
-    return this.addExample(mapAsyncExampleToRequest(params));
+  async addAsyncExample(params: IAsyncExampleRequest): Promise<string> {
+    return this.examples.add(mapAsyncExampleToRequest(params));
   }
 
   /**
@@ -252,162 +233,153 @@ export class MockSDK {
    * the ID on success or 404.
    */
   async deleteExample(exampleId: string): Promise<void> {
-    await this.deleteRemoteExample(exampleId);
-    this.examples.remove(exampleId);
+    await this.examples.delete(exampleId);
   }
 
   /**
-   * Deletes every example snapshotted from this client's ledger in bounded
-   * concurrent batches. A 404 counts as success. Successfully deleted IDs leave
-   * the ledger; failed IDs stay tracked for a later retry, as do IDs added while
-   * cleanup is in flight. If any explicit deletion error occurs (neither 2xx nor
-   * 404), the returned promise rejects with an AggregateError after the remaining
-   * attempts settle; every entry names the example it belongs to.
+   * Deletes every example snapshotted from this client's ledger in fixed-size
+   * batches sized by `batchSize` (default 8; `concurrency` is a deprecated
+   * alias, and specifying both rejects). A 404 counts as success. Successfully
+   * deleted IDs leave the ledger; failed IDs stay tracked for a later retry, as
+   * do IDs added while cleanup is in flight. If any explicit deletion error
+   * occurs (neither 2xx nor 404), the returned promise rejects with an
+   * AggregateError after the remaining attempts settle; every entry is an
+   * OASMockApiError naming the example it belongs to and carrying its
+   * `exampleId`.
    */
   async clearExamples(options: IClearExamplesOptions = {}): Promise<IExampleCleanupResult> {
-    const plan = resolveCleanupPlan(options);
-    const snapshot = [...this.examples];
-    const outcome = await cleanupExamples(
-      snapshot,
-      (id, signal) => this.deleteRemoteExample(id, signal),
-      plan
-    );
-
-    for (const id of outcome.deleted) {
-      this.examples.remove(id);
-    }
-
-    if (outcome.failures.length > 0) {
-      throw new AggregateError(
-        outcome.failures.map((failure) => failure.error),
-        `Failed to delete ${outcome.failures.length} example(s)`
-      );
-    }
-
-    return { deleted: outcome.deleted };
-  }
-
-  /**
-   * Deletes one example on the server. Success is decided by the HTTP status
-   * alone: 2xx and 404 count, everything else throws. Every thrown error names
-   * the example so bulk cleanup can attribute failures.
-   */
-  private async deleteRemoteExample(exampleId: string, signal?: AbortSignal): Promise<void> {
-    if (!exampleId) {
-      throw new Error('Example ID is required');
-    }
-
-    let response: Awaited<ReturnType<HttpClient['deleteExample']>>;
-    try {
-      response = await this.client.deleteExample(exampleId, signal);
-    } catch (cause) {
-      throw deletionError(exampleId, `: ${errorMessage(cause)}`, cause);
-    }
-
-    if (!isDeleteSuccess(response.status)) {
-      throw deletionError(exampleId, ` (status ${response.status ?? 'unknown'})`, response.error);
-    }
+    return this.examples.clear(options);
   }
 
   /**
    * Fires a named event, broadcasting it over all loaded schemas by default.
+   * This operation is global; it is not scoped to a channel.
    */
   async fireEvent(name: string, options: IFireEventOptions = {}): Promise<void> {
-    if (!name) {
-      throw new Error('Event name is required');
-    }
-    const response = await this.client.fireEvent({
-      name,
-      ...(options.payload !== undefined ? { payload: options.payload } : {}),
-      ...(options.delay !== undefined ? { delay: parseDurationToMs(options.delay) } : {}),
-      ...(options.global !== undefined ? { global: options.global } : { global: true }),
-    });
-    if (!response?.success) {
-      throw new Error(`Failed to fire event: ${response?.name ?? 'Unknown error'}`);
-    }
+    return this.messaging.fireEvent(name, options);
   }
 
   /**
    * Pushes a message to channel consumers (targeted or broadcast).
    */
   async pushToChannel(channel: string, options: IPushMessageOptions = {}): Promise<void> {
-    if (!channel) {
-      throw new Error('Channel is required');
-    }
-    const response = await this.client.postMessage({
-      channel,
-      ...(options.connectionId !== undefined ? { connectionId: options.connectionId } : {}),
-      ...(options.payload !== undefined
-        ? { payload: options.payload as Parameters<HttpClient['postMessage']>[0]['payload'] }
-        : {}),
-      ...(options.delay !== undefined ? { delay: parseDurationToMs(options.delay) } : {}),
-    });
-    if (!response?.success) {
-      throw new Error('Failed to push message');
-    }
+    return this.messaging.pushToChannel(channel, options);
   }
 
   /**
    * Lists the currently connected consumers, optionally filtered by channel.
    */
   async getConsumerList(channel?: string): Promise<IConsumer[]> {
-    const response = await this.client.listConsumers(channel);
-    return (response?.consumers ?? []).map(
-      (item) =>
-        new MockSDKConsumer(
-          this,
-          item.connectionId ?? '',
-          item.channel ?? '',
-          item.protocol ?? 'ws',
-          item.streams,
-          item.path
-        )
-    );
+    return this.messaging.getConsumerList(channel);
   }
 
   /**
    * Force-disconnects a consumer, with optional close control.
    */
   async disconnectConsumer(connectionId: string, options: IDisconnectOptions = {}): Promise<void> {
-    if (!connectionId) {
-      throw new Error('Connection ID is required');
-    }
-    const query = {
-      ...(options.code !== undefined ? { code: options.code } : {}),
-      ...(options.reason !== undefined ? { reason: options.reason } : {}),
-      ...(options.abrupt !== undefined ? { abrupt: options.abrupt } : {}),
-    };
-    const response = await this.client.disconnectConsumer(
-      connectionId,
-      Object.keys(query).length > 0 ? query : undefined
-    );
-    if (!response?.success) {
-      throw new Error(`Failed to disconnect consumer: ${connectionId}`);
-    }
+    return this.messaging.disconnectConsumer(connectionId, options);
   }
 
   /**
    * Subscribes to `event` envelopes by event name. Returns an unsubscribe fn.
+   * An empty event selector (`''`) means wildcard (all events); an explicit
+   * `'*'` (or `SDKEvent.ANY`) is preferred for clarity.
    */
-  on(event: string, handler: (envelope: IEventEnvelope) => void): Unsubscribe;
+  onEvent(
+    event: string,
+    handler: (envelope: IEventEnvelope) => void,
+    options?: Omit<IStreamFilters, 'types'>
+  ): Unsubscribe {
+    return this.getStream().subscribe(
+      buildEventFilters(event, options),
+      handler as Parameters<ManagementStream['subscribe']>[1]
+    );
+  }
+
   /**
-   * Subscribes to push/consumer/schedule envelopes. Returns an unsubscribe fn.
+   * Subscribes to envelopes of a domain or control type
+   * (`push`, `consumer`, `schedule`, `request`, `response`, `example`, `subscribed`).
+   * Rejects empty, whitespace-only, or unknown kinds with
+   * `OASMockValidationError` before opening a subscription.
+   * Returns an unsubscribe fn.
    */
-  on(
-    kind: TStreamHostType,
-    handler: (envelope: IPushEnvelope | IConsumerEnvelope | IScheduleEnvelope) => void
+  onType<K extends keyof IStreamEnvelopeMap>(
+    kind: K,
+    handler: (envelope: IStreamEnvelopeMap[K]) => void,
+    options?: Omit<IStreamFilters, 'types'>
+  ): Unsubscribe {
+    const filters = buildTypeFilters(kind, options);
+    return this.getStream().subscribe(
+      filters,
+      handler as Parameters<ManagementStream['subscribe']>[1]
+    );
+  }
+
+  /**
+   * Legacy compatibility alias for `'push'`, `'consumer'`, and `'schedule'`.
+   *
+   * Ambiguous with event names because plain string selectors are dispatched
+   * by value: these legacy aliases are treated as envelope types, whereas
+   * strings like `'request'` are treated as event names.
+   *
+   * @deprecated Use `onType(kind, handler, options?)` for domain/control
+   * envelope types and `onEvent(event, handler, options?)` for event names.
+   */
+  on<K extends TLegacyStreamType>(
+    kind: K,
+    handler: (envelope: IStreamEnvelopeMap[K]) => void,
+    options?: Omit<IStreamFilters, 'types'>
   ): Unsubscribe;
-  on(selector: string, handler: (envelope: never) => void): Unsubscribe {
-    if (selector === 'push' || selector === 'consumer' || selector === 'schedule') {
-      return this.getStream().onEnvelopeType(
-        selector,
-        handler as Parameters<ManagementStream['onEnvelopeType']>[1]
+  /**
+   * Subscribes to `event` envelopes by event name. Any string outside the
+   * legacy aliases is an event name.
+   *
+   * Ambiguous with envelope types because plain string selectors are
+   * dispatched by value: `'request'` is treated as an event name while legacy
+   * aliases (`'push'`, `'consumer'`, `'schedule'`) are treated as envelope
+   * types.
+   *
+   * @deprecated Use `onEvent(event, handler, options?)` for event names and
+   * `onType(kind, handler, options?)` for domain/control envelope types.
+   */
+  on<E extends string>(
+    event: E extends TLegacyStreamType ? never : E,
+    handler: (envelope: IEventEnvelope) => void,
+    options?: Omit<IStreamFilters, 'types'>
+  ): Unsubscribe;
+  /**
+   * Subscribes with a filter object narrowed to a single envelope type (scalar
+   * or one-element readonly array), inferring the matching envelope shape.
+   */
+  on<K extends keyof IStreamEnvelopeMap>(
+    filters: IStreamFilters & { types: K | readonly [K] },
+    handler: (envelope: IStreamEnvelopeMap[K]) => void
+  ): Unsubscribe;
+  /**
+   * Subscribes with a full filter object (e.g. `{ types: ['request', 'response'] }`).
+   */
+  on(filters: IStreamFilters, handler: (envelope: IManageEnvelope) => void): Unsubscribe;
+  on(
+    selectorOrFilters: string | IStreamFilters,
+    handler: (envelope: never) => void,
+    options?: Omit<IStreamFilters, 'types'>
+  ): Unsubscribe {
+    if (typeof selectorOrFilters !== 'string') {
+      return this.getStream().subscribe(
+        selectorOrFilters,
+        handler as Parameters<ManagementStream['subscribe']>[1]
       );
     }
-    return this.getStream().onEventName(
-      selector,
-      handler as Parameters<ManagementStream['onEventName']>[1]
-    );
+
+    if (isLegacyStreamType(selectorOrFilters)) {
+      return this.onType(
+        selectorOrFilters,
+        handler as (envelope: IStreamEnvelopeMap[TLegacyStreamType]) => void,
+        options
+      );
+    }
+
+    return this.onEvent(selectorOrFilters, handler as (envelope: IEventEnvelope) => void, options);
   }
 
   /**
@@ -415,30 +387,14 @@ export class MockSDK {
    */
   private getStream(): ManagementStream {
     if (!this.stream) {
-      this.stream = new ManagementStream(buildStreamUrl(this.baseUrl), this.wsFactory);
+      this.stream = new ManagementStream(
+        buildStreamUrl(this.context.baseUrl),
+        this.context.wsFactory,
+        this.context.onStreamError,
+        this.context.onStreamDebug
+      );
     }
     return this.stream;
-  }
-
-  /**
-   * Shares the success/ID validation across sync and async example creation.
-   */
-  private async addExample(request: Parameters<HttpClient['createExample']>[0]): Promise<string> {
-    const response = await this.client.createExample(request);
-
-    if (!response?.success) {
-      throw new Error(`Failed to set example: ${response?.message ?? 'Unknown error'}`);
-    }
-
-    if (!response.id) {
-      throw new Error('Example created but no ID returned');
-    }
-
-    if (this.trackExamples) {
-      this.examples.add(response.id);
-    }
-
-    return response.id;
   }
 
   /**
@@ -446,29 +402,35 @@ export class MockSDK {
    * filtered by path, method, or time range.
    */
   async getRequestList(options?: IGetRequestHistoryOptions): Promise<IRequestHistoryItem[]> {
-    const query = mapHistoryOptionsToGetRequestsData(options);
-    const response = await this.client.getRequests(query);
-    const items = response?.data ?? [];
-
-    return items.map(
-      (item: GeneratedRequestHistoryItem): IRequestHistoryItem => ({
-        ts: item.ts ?? Date.now(),
-        url: item.url ?? '',
-        method: (item.method as TMethod) ?? 'GET',
-        body: item.body,
-        headers: (item.headers as Record<string, string | string[]>) ?? {},
-      })
-    );
+    return this.getRequestListByQuery(mapHistoryOptionsToGetRequestsData(options));
   }
 
   /**
    * Returns the most recent request matching the given history options, if any.
+   * Validates caller-supplied options, then always requests `order: 'desc'`,
+   * `limit: 1`, and omits `offset` regardless of valid supplied values.
    */
   async getLastRequest(
     options?: IGetRequestHistoryOptions
   ): Promise<IRequestHistoryItem | undefined> {
-    const requests = await this.getRequestList({ ...options, limit: 1 });
+    const validated = validateHistoryOptions(options);
+    const query: IGetRequestHistoryOptions = {
+      ...(validated ?? {}),
+      order: 'desc',
+      limit: 1,
+    };
+    delete query.offset;
+    const requests = await this.getRequestListByQuery(
+      mapValidatedHistoryOptionsToGetRequestsData(query)
+    );
     return requests[0];
+  }
+
+  private async getRequestListByQuery(
+    query: ReturnType<typeof mapValidatedHistoryOptionsToGetRequestsData>
+  ): Promise<IRequestHistoryItem[]> {
+    const response = await this.context.client.getRequests(query);
+    return mapRequestHistoryResponse(response);
   }
 
   /**
@@ -477,18 +439,6 @@ export class MockSDK {
    * condition types.
    */
   static toConditionKey(type: string, value: string): string {
-    const normalizedType = type.toLowerCase();
-
-    if (!VALID_CONDITION_TYPES.includes(normalizedType as ConditionType)) {
-      throw new Error(
-        `Invalid condition type: ${type}. Must be one of: ${VALID_CONDITION_TYPES.join(', ')}`
-      );
-    }
-
-    if (PREFIXED_CONDITION_KEY.has(normalizedType)) {
-      return `${CONDITION_KEY_PREFIXES[normalizedType.toUpperCase() as keyof typeof CONDITION_KEY_PREFIXES]}${value}}`;
-    }
-
-    return `${CONDITION_KEY_PREFIXES.REQUEST}${normalizedType}.${value}}`;
+    return toConditionKey(type, value);
   }
 }

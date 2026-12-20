@@ -38,6 +38,9 @@ Check one interface at a time.
 - MUST call one interface per test exclusively
 - All dependencies including public interface calls within the project codebase MUST be mocked or stubbed
 - Private interfaces SHOULD NOT be tested directly, although their coverage MUST be implemented indirectly
+- Tests MUST assert observable behavior and contracts, not internal realization: do not assert on private state, call counts, cache internals, or hidden symbols
+- Pure internal algorithm modules MAY be unit-tested directly when that is the clearest interface, without mocking internal collaborators
+- Stateful wiring behavior MUST be covered through public/package boundary tests rather than unit tests of private collaborators
 - MUST be placed near the tested module with a `.spec.ts` filename suffix (i.e. `module.spec.ts`)
 - SHOULD use parallel execution when conflicts are completely impossible
 - SHOULD contain one assertion (or one logical group of assertions) per test

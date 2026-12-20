@@ -1,0 +1,28 @@
+asyncapi: 3.0.0
+info:
+  title: Test SignalR API
+  version: 1.0.0
+x-signalr:
+  path: /hub
+channels:
+  updates:
+    address: updates
+    messages:
+      update:
+        payload:
+          type: object
+          properties:
+            kind:
+              type: string
+        examples:
+          - name: initial
+            payload:
+              kind: initial
+    bindings:
+      ws:
+        method: GET
+operations:
+  receiveUpdates:
+    action: receive
+    channel:
+      $ref: '#/channels/updates'

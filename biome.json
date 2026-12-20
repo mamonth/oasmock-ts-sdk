@@ -1,7 +1,14 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.4.8/schema.json",
   "files": {
-    "includes": ["**", "!**/node_modules", "!**/dist", "!**/generated", "!**/coverage"]
+    "includes": [
+      "**",
+      "!**/node_modules",
+      "!**/dist",
+      "!**/generated",
+      "!**/coverage",
+      "!**/.project-graph-cache.json"
+    ]
   },
   "formatter": {
     "enabled": true,

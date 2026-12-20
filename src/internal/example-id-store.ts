@@ -1,4 +1,5 @@
 import type { IExampleIds } from '../types';
+import { assertRequiredString } from './guards';
 
 /**
  * In-memory ledger of example IDs created through an SDK instance or scope.
@@ -16,12 +17,22 @@ export class ExampleIdStore implements IExampleIds {
   }
 
   add(id: string): this {
-    this.ids.add(id);
+    this.ids.add(assertRequiredString(id, 'Example ID is required'));
     return this;
   }
 
   remove(id: string): boolean {
     return this.ids.delete(id);
+  }
+
+  snapshot(): string[] {
+    return [...this.ids];
+  }
+
+  removeMany(ids: Iterable<string>): void {
+    for (const id of ids) {
+      this.ids.delete(id);
+    }
   }
 
   reset(): void {
