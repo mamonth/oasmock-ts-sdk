@@ -6,6 +6,7 @@ Then the matching selector fields are merged while type selectors stay pinned
 */
 
 import { describe, expect, it } from 'vitest';
+import { OASMockValidationError } from '../../errors';
 import { buildEventFilters, buildTypeFilters } from './filter-builders';
 
 describe('buildEventFilters', () => {
@@ -44,9 +45,40 @@ describe('buildEventFilters', () => {
       types: ['event'],
     });
   });
+
+  /*
+  Scenario: Rejecting a non-string event selector
+  Given a non-string event selector value
+  When buildEventFilters is called
+  Then it throws OASMockValidationError while empty string remains accepted
+  */
+  it.each<[string, unknown]>([
+    ['number', 42],
+    ['null', null],
+  ])('should reject a non-string %s event selector', (_name, event) => {
+    expect(() => buildEventFilters(event as string)).toThrow(OASMockValidationError);
+  });
 });
 
 describe('buildTypeFilters', () => {
+  /*
+  Scenario: Building a type filter for every valid selector kind
+  Given each known domain or control envelope type kind
+  When buildTypeFilters is called
+  Then the filter pins types to that single kind
+  */
+  it.each([
+    'push',
+    'consumer',
+    'schedule',
+    'request',
+    'response',
+    'example',
+    'subscribed',
+  ])('should build a type-only filter for %s', (kind) => {
+    expect(buildTypeFilters(kind)).toEqual({ types: [kind] });
+  });
+
   /*
   Scenario: Building a type filter with options
   Given a type kind and extra filters
@@ -73,5 +105,21 @@ describe('buildTypeFilters', () => {
   */
   it('should build a type-only filter', () => {
     expect(buildTypeFilters('push')).toEqual({ types: ['push'] });
+  });
+
+  /*
+  Scenario: Rejecting invalid type selectors
+  Given empty, whitespace, non-string, or unknown type kind values
+  When buildTypeFilters is called
+  Then it throws OASMockValidationError without producing a filter
+  */
+  it.each<[string, unknown]>([
+    ['empty', ''],
+    ['whitespace', '   '],
+    ['non-string', 42],
+    ['unknown', 'unknown'],
+    ['typo', 'requst'],
+  ])('should reject %s type selectors', (_name, kind) => {
+    expect(() => buildTypeFilters(kind as string)).toThrow(OASMockValidationError);
   });
 });

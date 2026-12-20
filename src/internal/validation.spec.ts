@@ -318,6 +318,8 @@ describe('validateResponseData', () => {
     ['string code', { code: '200' }],
     ['non-boolean once', { code: 200, once: 'yes' }],
     ['non-boolean validate', { code: 200, validate: 1 }],
+    ['unknown key', { code: 200, typo: true }],
+    ['unknown key with undefined value', { code: 200, typo: undefined }],
   ])('should reject %s', (_name, data) => {
     expect(() => validateResponseData(data)).toThrow(OASMockValidationError);
   });

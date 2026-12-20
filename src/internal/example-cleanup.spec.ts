@@ -169,6 +169,24 @@ describe('resolveCleanupPlan', () => {
       OASMockValidationError
     );
   });
+
+  /*
+  Scenario: Rejecting unknown cleanup option keys
+  Given cleanup options with an unknown key, optionally mapped to undefined
+  When resolveCleanupPlan runs
+  Then it rejects with OASMockValidationError naming the key and allowed keys
+  */
+  it.each<[string, Record<string, unknown>]>([
+    ['unknown key', { batchSize: 2, typo: true }],
+    ['unknown key with undefined value', { timeout: 50, typo: undefined }],
+  ])('should reject %s', (_name, options) => {
+    expect(() => resolveCleanupPlan(options as unknown as IClearExamplesOptions)).toThrow(
+      OASMockValidationError
+    );
+    expect(() => resolveCleanupPlan(options as unknown as IClearExamplesOptions)).toThrow(
+      /Unknown cleanup option key: "typo"\. Allowed keys: batchSize, concurrency, timeout/
+    );
+  });
 });
 
 describe('deletionError', () => {

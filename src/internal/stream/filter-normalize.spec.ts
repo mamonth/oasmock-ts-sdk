@@ -260,6 +260,65 @@ describe('stream filter parsing and validation', () => {
   });
 
   /*
+  Scenario: Rejecting empty normalized type filters
+  Given a supplied types filter that yields no entries after trimming
+  When parseStreamFilters is called
+  Then it throws OASMockValidationError instead of becoming unfiltered
+  */
+  it.each<[string, unknown]>([
+    ['empty array', []],
+    ['blank strings', ['', '   ']],
+    ['scalar empty', ''],
+  ])('should reject %s types input', (_name, types) => {
+    const parse = () => parseStreamFilters({ types });
+
+    expect(parse).toThrow(OASMockValidationError);
+  });
+
+  /*
+  Scenario: Rejecting type filters with unknown base types or malformed syntax
+  Given types filters with a misspelled base type or empty dot segments
+  When parseStreamFilters is called
+  Then each input throws OASMockValidationError
+  */
+  it.each([
+    'requst',
+    'requst.accepted',
+    '.request',
+    'request.',
+    'request..accepted',
+  ])('should reject malformed or unknown type token %j', (token) => {
+    const parse = () => parseStreamFilters({ types: [token] });
+
+    expect(parse).toThrow(OASMockValidationError);
+  });
+
+  /*
+  Scenario: Accepting known types, wildcard patterns, and type.action tokens
+  Given types filters with known envelope types, wildcard globs, and dotted action patterns
+  When parseStreamFilters is called
+  Then the normalized types preserve every valid entry
+  */
+  it('should accept known types, wildcards, and type.action tokens', () => {
+    const types = [
+      'event',
+      'push',
+      'consumer',
+      'schedule',
+      'request',
+      'response',
+      'example',
+      'subscribed',
+      '*',
+      'request.*',
+      'request.other',
+      'consumer.connected',
+    ];
+
+    expect(parseStreamFilters({ types })).toEqual({ types });
+  });
+
+  /*
   Scenario: Normalizing typed filter input through the compatibility wrapper
   Given a typed filter object with scalar values
   When normalizeStreamFilters is called

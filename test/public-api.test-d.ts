@@ -294,6 +294,10 @@ export type AsyncChannelOnReplyReturnsReplyExample = Assert<
   Equal<ReturnType<IAsyncChannel['onReply']>, IAsyncReplyExample>
 >;
 
+export type AsyncChannelOmitsFireEvent = Assert<
+  Equal<Extract<keyof IAsyncChannel, 'fireEvent'>, never>
+>;
+
 export type StreamEnvelopeMapKeys = Assert<
   Equal<
     keyof IStreamEnvelopeMap,
@@ -349,6 +353,10 @@ export type AsyncExampleRequestDurationFields = Assert<
       ttl?: TDurationString | TDurationSec;
     }
   >
+>;
+
+export type AsyncExampleRequestKindField = Assert<
+  Equal<IAsyncExampleRequest['kind'], 'event' | 'interval' | 'reply' | undefined>
 >;
 
 export type AsyncConditionsPreserved = Assert<Equal<TAsyncConditions, Record<string, unknown>>>;

@@ -65,6 +65,24 @@ describe('normalizeAsyncExampleRequest', () => {
       payload: {},
     });
   });
+
+  /*
+  Scenario: Rejecting unknown async example request keys
+  Given a request with an unknown top-level key, optionally mapped to undefined
+  When normalizeAsyncExampleRequest is called
+  Then it throws OASMockValidationError naming the key and allowed keys
+  */
+  it.each<[string, Record<string, unknown>]>([
+    ['unknown key', { channel: '/ch', payload: {}, typo: true }],
+    ['unknown key with undefined value', { channel: '/ch', payload: {}, typo: undefined }],
+  ])('should reject %s', (_name, request) => {
+    expect(() => normalizeAsyncExampleRequest(request as unknown as IAsyncExampleRequest)).toThrow(
+      OASMockValidationError
+    );
+    expect(() => normalizeAsyncExampleRequest(request as unknown as IAsyncExampleRequest)).toThrow(
+      /Unknown async example request key: "typo"\. Allowed keys: .*channel/
+    );
+  });
 });
 
 describe('normalizeAsyncExampleRequest validation', () => {
@@ -328,5 +346,192 @@ describe('normalizeAsyncExampleRequest normalization', () => {
         payload: {},
       } as IAsyncExampleRequest)
     ).toThrow('drop is valid only for reply/response examples');
+  });
+});
+
+describe('normalizeAsyncExampleRequest kind discriminator', () => {
+  /*
+  Scenario: Rejecting invalid async example kind values
+  Given a kind that is unknown, empty, or not a string
+  When normalizeAsyncExampleRequest is called
+  Then it throws OASMockValidationError
+  */
+  it.each<[string, unknown]>([
+    ['unknown kind', 'cron'],
+    ['empty kind', ''],
+    ['null kind', null],
+    ['number kind', 1],
+  ])('should reject %s', (_name, kind) => {
+    expect(() =>
+      normalizeAsyncExampleRequest({
+        channel: '/ch',
+        kind: kind as IAsyncExampleRequest['kind'],
+        payload: {},
+      })
+    ).toThrow(OASMockValidationError);
+  });
+
+  /*
+  Scenario: Normalizing explicit valid trigger kinds and stripping kind
+  Given requests with explicit event, interval, and reply kinds
+  When normalizeAsyncExampleRequest is called
+  Then the kind is omitted from normalized output and trigger fields are preserved
+  */
+  it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
+    [
+      'interval',
+      { channel: '/ch', kind: 'interval', interval: 1000, payload: {} },
+      { channel: '/ch', protocol: 'ws', interval: 1000, payload: {} },
+    ],
+    [
+      'event',
+      {
+        channel: '/ch',
+        kind: 'event',
+        conditions: { '{$event.name}': 'user.created' },
+        payload: {},
+      },
+      {
+        channel: '/ch',
+        protocol: 'ws',
+        conditions: { '{$event.name}': 'user.created' },
+        payload: {},
+      },
+    ],
+    [
+      'reply',
+      {
+        channel: '/ch',
+        kind: 'reply',
+        conditions: { '{$request.body.id}': '1' },
+        drop: 'reset',
+        payload: {},
+      },
+      {
+        channel: '/ch',
+        protocol: 'ws',
+        conditions: { '{$request.body.id}': '1' },
+        drop: 'reset',
+        payload: {},
+      },
+    ],
+  ])('should normalize explicit %s kind without leaking kind', (_name, request, expected) => {
+    const normalized = normalizeAsyncExampleRequest(request as unknown as IAsyncExampleRequest);
+
+    expect(normalized).toEqual(expected);
+    expect(normalized).not.toHaveProperty('kind');
+  });
+
+  /*
+  Scenario: Normalizing interval kind with empty conditions object
+  Given an interval kind request with an empty conditions object
+  When normalizeAsyncExampleRequest is called
+  Then empty conditions normalize to omitted and interval remains valid
+  */
+  it('should omit empty conditions for explicit interval kind', () => {
+    expect(
+      normalizeAsyncExampleRequest({
+        channel: '/ch',
+        kind: 'interval',
+        interval: 1000,
+        conditions: {},
+        payload: {},
+      })
+    ).toEqual({ channel: '/ch', protocol: 'ws', interval: 1000, payload: {} });
+  });
+
+  /*
+  Scenario: Rejecting inconsistent explicit kind requests
+  Given kind requests with missing intervals, forbidden drops, or invalid conditions
+  When normalizeAsyncExampleRequest is called
+  Then it throws OASMockValidationError
+  */
+  it.each<[string, Record<string, unknown>]>([
+    ['interval kind without interval', { kind: 'interval' }],
+    [
+      'interval kind with conditions',
+      { kind: 'interval', interval: 1000, conditions: { '{$event.name}': 'x' } },
+    ],
+    ['interval kind with drop', { kind: 'interval', interval: 1000, drop: 'reset' }],
+    [
+      'event kind with interval',
+      { kind: 'event', interval: 1000, conditions: { '{$event.name}': 'user.created' } },
+    ],
+    ['event kind without event conditions', { kind: 'event' }],
+    [
+      'event kind with reply conditions',
+      { kind: 'event', conditions: { '{$request.body.id}': '1' } },
+    ],
+    [
+      'event kind with drop',
+      { kind: 'event', conditions: { '{$event.name}': 'user.created' }, drop: 'reset' },
+    ],
+    ['reply kind with interval', { kind: 'reply', interval: 1000 }],
+    [
+      'reply kind with event conditions',
+      { kind: 'reply', conditions: { '{$event.name}': 'user.created' } },
+    ],
+    ['reply kind with literal-only conditions', { kind: 'reply', conditions: { static: 'value' } }],
+  ])('should reject %s', (_name, trigger) => {
+    expect(() =>
+      normalizeAsyncExampleRequest({
+        channel: '/ch',
+        ...trigger,
+        payload: {},
+      } as unknown as IAsyncExampleRequest)
+    ).toThrow(OASMockValidationError);
+  });
+
+  /*
+  Scenario: Validating explicit kind conditions with existing error messages
+  Given explicit event or reply kinds with mixed or protocol-invalid conditions
+  When normalizeAsyncExampleRequest is called
+  Then shared condition validation errors are surfaced
+  */
+  it.each<[string, Record<string, unknown>, RegExp]>([
+    [
+      'event kind with mixed contexts',
+      { kind: 'event', conditions: { '{$event.name}': 'x', '{$request.body.id}': '1' } },
+      /Event examples cannot mix reply contexts/,
+    ],
+    [
+      'reply kind with event context',
+      { kind: 'reply', conditions: { '{$event.name}': 'x' } },
+      /Reply examples cannot use the event context/,
+    ],
+    [
+      'reply kind with connection on HTTP',
+      {
+        kind: 'reply',
+        protocol: 'http',
+        conditions: { '{$request.body.id}': '1', '{$connection.id}': 'c1' },
+      },
+      /Connection conditions \(\{\$connection\.\*\}\) are not supported on HTTP targets/,
+    ],
+  ])('should reject %s', (_name, trigger, message) => {
+    expect(() =>
+      normalizeAsyncExampleRequest({
+        channel: '/ch',
+        ...trigger,
+        payload: {},
+      } as unknown as IAsyncExampleRequest)
+    ).toThrow(message);
+  });
+
+  /*
+  Scenario: Allowing drop for explicit reply kind
+  Given a reply kind request with an unconditional reply and drop
+  When normalizeAsyncExampleRequest is called
+  Then drop is normalized
+  */
+  it('should allow drop on explicit reply kind', () => {
+    expect(
+      normalizeAsyncExampleRequest({
+        channel: '/ch',
+        kind: 'reply',
+        drop: 'close',
+        payload: {},
+      })
+    ).toEqual({ channel: '/ch', protocol: 'ws', drop: 'close', payload: {} });
   });
 });

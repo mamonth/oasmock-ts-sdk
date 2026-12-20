@@ -16,7 +16,7 @@ import type {
   TConsumerProtocol,
   TMethod,
 } from '../types';
-import { assertRecord, assertRequiredCallableMethods, isRecord } from './guards';
+import { assertKnownKeys, assertRecord, assertRequiredCallableMethods, isRecord } from './guards';
 import { assertHeaderRecord } from './headers';
 import type {
   IAsyncChannelActions,
@@ -88,7 +88,6 @@ const ASYNC_EXAMPLE_REGISTRAR_METHODS = ['addAsyncExample'] as const;
 const ASYNC_CHANNEL_ACTION_METHODS = [
   'addAsyncExample',
   'pushToChannel',
-  'fireEvent',
   'getConsumerList',
 ] as const;
 const EXAMPLE_REGISTRAR_METHODS = ['setExample'] as const;
@@ -221,11 +220,27 @@ export function validateOptionalBoolean(value: unknown, label: string): void {
   }
 }
 
+const RESPONSE_DATA_KEYS = [
+  'once',
+  'validate',
+  'ttl',
+  'code',
+  'body',
+  'headers',
+  'delay',
+  'drop',
+] as const;
+
 /**
  * Validates sync response data before mapping it to the wire format.
  */
 export function validateResponseData(value: unknown): IResponseData {
   const data = assertRecord<IResponseData>(value, 'Response data');
+  assertKnownKeys(
+    data as unknown as Record<string, unknown>,
+    RESPONSE_DATA_KEYS,
+    'response data key'
+  );
   if (data.code !== undefined) validateSyncResponseCode(data.code);
   validateOptionalBoolean(data.once, 'Response data once');
   validateOptionalBoolean(data.validate, 'Response data validate');

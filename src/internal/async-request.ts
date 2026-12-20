@@ -7,7 +7,7 @@ import {
   validateReplyConditions,
 } from './async-conditions';
 import { resolveDelayMs, resolveIntervalMs, resolveTtlSeconds } from './duration';
-import { assertRequiredString, isRecord } from './guards';
+import { assertKnownKeys, assertRequiredString, isRecord } from './guards';
 import { normalizeHeaders } from './headers';
 import {
   validateAsyncProtocol,
@@ -20,7 +20,7 @@ import {
  * Async example request with validated and resolved wire-ready values.
  */
 export interface INormalizedAsyncExampleRequest
-  extends Omit<IAsyncExampleRequest, 'delay' | 'ttl' | 'drop' | 'headers'> {
+  extends Omit<IAsyncExampleRequest, 'delay' | 'ttl' | 'drop' | 'headers' | 'kind'> {
   delay?: number;
   ttl?: number;
   drop?: TDropKind;
@@ -124,6 +124,87 @@ function resolveDuration<T>(
   return value !== undefined ? resolver(value) : undefined;
 }
 
+const ASYNC_EXAMPLE_KINDS = ['event', 'interval', 'reply'] as const;
+type TAsyncExampleKind = (typeof ASYNC_EXAMPLE_KINDS)[number];
+const ASYNC_EXAMPLE_KIND_SET = new Set<string>(ASYNC_EXAMPLE_KINDS);
+
+const ASYNC_EXAMPLE_REQUEST_KEYS = [
+  'channel',
+  'protocol',
+  'conditions',
+  'interval',
+  'delay',
+  'code',
+  'headers',
+  'drop',
+  'once',
+  'ttl',
+  'validate',
+  'payload',
+  'kind',
+] as const;
+
+const EXPLICIT_KIND_MESSAGES = {
+  eventIntervalUnsupported: 'Event examples cannot declare an interval',
+  replyIntervalUnsupported: 'Reply examples cannot declare an interval',
+  intervalRequired: 'Interval examples require an interval',
+} as const;
+
+function resolveAsyncExampleKind(value: unknown): TAsyncExampleKind | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !ASYNC_EXAMPLE_KIND_SET.has(value)) {
+    throw new OASMockValidationError({
+      message: `Invalid async example kind: ${String(value)}. Must be one of: ${ASYNC_EXAMPLE_KINDS.join(', ')}`,
+    });
+  }
+  return value as TAsyncExampleKind;
+}
+
+function resolveExplicitKindDrop(
+  kind: TAsyncExampleKind,
+  conditions: TAsyncConditions | undefined,
+  interval: number | undefined,
+  protocol: TAsyncProtocol,
+  rawDrop: TDropKind | undefined
+): TDropKind | undefined {
+  if (kind === 'interval') {
+    if (interval === undefined) {
+      throw new OASMockValidationError({ message: EXPLICIT_KIND_MESSAGES.intervalRequired });
+    }
+    assertIntervalConditionsAllowed(interval, conditions);
+    return rawDrop !== undefined ? resolveExampleDrop(rawDrop, true) : undefined;
+  }
+  if (kind === 'event') {
+    if (interval !== undefined) {
+      throw new OASMockValidationError({
+        message: EXPLICIT_KIND_MESSAGES.eventIntervalUnsupported,
+      });
+    }
+    validateEventConditions(conditions, eventIdentityName(conditions ?? {}), protocol);
+    return rawDrop !== undefined ? resolveExampleDrop(rawDrop, true) : undefined;
+  }
+  if (interval !== undefined) {
+    throw new OASMockValidationError({
+      message: EXPLICIT_KIND_MESSAGES.replyIntervalUnsupported,
+    });
+  }
+  validateReplyConditions(conditions, protocol);
+  return rawDrop !== undefined ? resolveExampleDrop(rawDrop, false) : undefined;
+}
+
+function inferKindDrop(
+  conditions: TAsyncConditions | undefined,
+  interval: number | undefined,
+  protocol: TAsyncProtocol,
+  rawDrop: TDropKind | undefined
+): TDropKind | undefined {
+  assertIntervalConditionsAllowed(interval, conditions);
+  const isEvent = conditions !== undefined && validateConditions(conditions, protocol);
+  return rawDrop !== undefined
+    ? resolveExampleDrop(rawDrop, interval !== undefined || isEvent)
+    : undefined;
+}
+
 /**
  * Validates and normalizes a low-level async example request using the same
  * invariants as the AsyncAPI builders. Returns resolved delay/ttl/interval and
@@ -135,6 +216,11 @@ export function normalizeAsyncExampleRequest(
   if (!isRecord(params)) {
     throw new OASMockValidationError({ message: 'Async example request must be an object' });
   }
+  assertKnownKeys(
+    params as unknown as Record<string, unknown>,
+    ASYNC_EXAMPLE_REQUEST_KEYS,
+    'async example request key'
+  );
   const {
     channel,
     conditions: rawConditions,
@@ -146,9 +232,11 @@ export function normalizeAsyncExampleRequest(
     protocol: rawProtocol,
     once: rawOnce,
     validate: rawValidate,
+    kind: rawKind,
     ...rest
   } = params;
   assertRequiredString(channel, 'Channel must be a non-empty string');
+  const kind = resolveAsyncExampleKind(rawKind);
   const protocol =
     rawProtocol === undefined ? DEFAULT_ASYNC_PROTOCOL : validateAsyncProtocol(rawProtocol);
   if (params.code !== undefined) validateAsyncResponseCode(params.code);
@@ -157,13 +245,10 @@ export function normalizeAsyncExampleRequest(
   const headers = normalizeHeaders(rawHeaders, 'Response headers');
   const conditions = normalizeConditions(rawConditions);
   const interval = resolveDuration(resolveRequestIntervalMs, rawInterval);
-  assertIntervalConditionsAllowed(interval, conditions);
-
-  const isEvent = conditions !== undefined && validateConditions(conditions, protocol);
   const drop =
-    rawDrop !== undefined
-      ? resolveExampleDrop(rawDrop, interval !== undefined || isEvent)
-      : undefined;
+    kind === undefined
+      ? inferKindDrop(conditions, interval, protocol, rawDrop)
+      : resolveExplicitKindDrop(kind, conditions, interval, protocol, rawDrop);
 
   const normalized: INormalizedAsyncExampleRequest = { channel, ...rest, protocol };
   assignResolved(normalized, 'conditions', conditions);

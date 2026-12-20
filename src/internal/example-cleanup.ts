@@ -2,8 +2,10 @@ import { EXAMPLE_CLEANUP_DEFAULTS, MAX_TIMER_MS } from '../constants';
 import { OASMockApiError, OASMockValidationError, toError } from '../errors';
 import type { IClearExamplesOptions, TDurationMs, TDurationString } from '../types';
 import { parseDurationToMs } from './duration';
-import { isRecord } from './guards';
+import { assertKnownKeys, isRecord } from './guards';
 import { withTimeout } from './timeout';
+
+const CLEANUP_OPTION_KEYS = ['batchSize', 'concurrency', 'timeout'] as const;
 
 /**
  * Deletes a single example, honoring the provided abort signal.
@@ -121,6 +123,7 @@ export function resolveCleanupPlan(options: IClearExamplesOptions = {}): ICleanu
   if (!isRecord(options)) {
     throw new OASMockValidationError({ message: 'Cleanup options must be an object' });
   }
+  assertKnownKeys(options, CLEANUP_OPTION_KEYS, 'cleanup option key');
   const record = options as IClearExamplesOptions;
   return {
     batchSize: resolveBatchSize(record),

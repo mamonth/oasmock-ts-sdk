@@ -108,16 +108,22 @@ describe('ExampleIdStore', () => {
   });
 
   /*
-  Scenario: Rejecting an empty example ID
-  Given an empty example ID
+  Scenario: Rejecting an invalid example ID
+  Given an empty example ID, whitespace-only ID, or non-string runtime value
   When add is called
   Then it throws an OASMockValidationError and leaves the store empty
   */
-  it('should reject an empty example ID', () => {
+  it.each<[string, unknown]>([
+    ['empty', ''],
+    ['whitespace-only', '   '],
+    ['null', null],
+    ['number', 123],
+    ['undefined', undefined],
+  ])('should reject an invalid example ID: %s', (_name, id) => {
     const store = new ExampleIdStore();
 
-    expect(() => store.add('')).toThrow(OASMockValidationError);
-    expect(() => store.add('')).toThrow('Example ID is required');
+    expect(() => store.add(id as string)).toThrow(OASMockValidationError);
+    expect(() => store.add(id as string)).toThrow('Example ID is required');
     expect(store.size).toBe(0);
   });
 });

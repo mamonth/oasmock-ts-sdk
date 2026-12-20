@@ -9,12 +9,16 @@ import type {
 import { assertActionSuccess } from './api-result';
 import { mapConsumerListResponse } from './consumer-mapper';
 import { resolveDeliveryDelayMs } from './duration';
-import { assertRecord, assertRequiredString, isRecord } from './guards';
+import { assertKnownKeys, assertRecord, assertRequiredString, isRecord } from './guards';
 
 type TMessagingClient = Pick<
   HttpClient,
   'fireEvent' | 'postMessage' | 'listConsumers' | 'disconnectConsumer'
 >;
+
+const EVENT_OPTION_KEYS = ['payload', 'delay', 'global'] as const;
+const PUSH_OPTION_KEYS = ['connectionId', 'payload', 'delay'] as const;
+const DISCONNECT_OPTION_KEYS = ['code', 'reason', 'abrupt'] as const;
 
 /**
  * Owns event firing, channel pushes, and consumer listing/disconnect calls.
@@ -28,6 +32,11 @@ export class MessagingService {
   async fireEvent(name: string, options: IFireEventOptions = {}): Promise<void> {
     assertRequiredString(name, 'Event name is required');
     const opts = assertRecord<IFireEventOptions>(options, 'Event options');
+    assertKnownKeys(
+      opts as unknown as Record<string, unknown>,
+      EVENT_OPTION_KEYS,
+      'event option key'
+    );
     if (opts.payload !== undefined && !isRecord(opts.payload)) {
       throw new OASMockValidationError({ message: 'Event payload must be a non-null object' });
     }
@@ -49,6 +58,11 @@ export class MessagingService {
   async pushToChannel(channel: string, options: IPushMessageOptions = {}): Promise<void> {
     assertRequiredString(channel, 'Channel is required');
     const opts = assertRecord<IPushMessageOptions>(options, 'Push message options');
+    assertKnownKeys(
+      opts as unknown as Record<string, unknown>,
+      PUSH_OPTION_KEYS,
+      'push message option key'
+    );
     if (opts.connectionId !== undefined) {
       assertRequiredString(opts.connectionId, 'Connection ID must be a non-empty string');
     }
@@ -80,6 +94,11 @@ export class MessagingService {
   async disconnectConsumer(connectionId: string, options: IDisconnectOptions = {}): Promise<void> {
     assertRequiredString(connectionId, 'Connection ID is required');
     const opts = assertRecord<IDisconnectOptions>(options, 'Disconnect options');
+    assertKnownKeys(
+      opts as unknown as Record<string, unknown>,
+      DISCONNECT_OPTION_KEYS,
+      'disconnect option key'
+    );
     if (opts.code !== undefined && !Number.isInteger(opts.code)) {
       throw new OASMockValidationError({ message: 'Disconnect code must be an integer' });
     }

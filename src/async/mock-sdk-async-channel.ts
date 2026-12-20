@@ -6,7 +6,6 @@ import type {
   IAsyncChannel,
   IAsyncReplyExample,
   IConsumer,
-  IFireEventOptions,
   IPushMessageOptions,
   TAsyncProtocol,
   TDurationMs,
@@ -76,14 +75,6 @@ export class MockSDKAsyncChannel implements IAsyncChannel {
         ? {}
         : assertRecord<Omit<IPushMessageOptions, 'payload'>>(options, 'Push message options');
     return this.sdk.pushToChannel(this.channel, { ...opts, payload });
-  }
-
-  /**
-   * Fires a named event globally (same as MockSDK.fireEvent()). This call is
-   * not scoped to the channel; use push() to target this channel's consumers.
-   */
-  fireEvent(name: string, opts: IFireEventOptions = {}): Promise<void> {
-    return this.sdk.fireEvent(name, opts);
   }
 
   /**

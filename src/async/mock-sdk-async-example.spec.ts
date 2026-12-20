@@ -59,6 +59,7 @@ describe('MockSDKAsyncEventExample', () => {
     expect(mockAddAsyncExample).toHaveBeenCalledWith({
       channel: '/schema/user/updates',
       protocol: 'ws',
+      kind: 'event',
       conditions: { '{$event.name}': 'user.created' },
       interval: undefined,
       delay: undefined,
@@ -666,5 +667,63 @@ describe('MockSDKAsyncExample direct construction validation', () => {
           interval: 1000,
         })
     ).toThrow(OASMockValidationError);
+  });
+});
+
+describe('MockSDKAsyncExample kind and unknown push options', () => {
+  /*
+  Scenario: Rejecting unknown async push options before registration
+  Given event or interval push/pushOnce calls with an unknown option key
+  When the builder method is called
+  Then it rejects with OASMockValidationError naming the key and allowed keys
+  */
+  it.each<[string, () => MockSDKAsyncExample, 'push' | 'pushOnce']>([
+    ['event push', () => eventExample('user.created'), 'push'],
+    ['event pushOnce', () => eventExample('user.created'), 'pushOnce'],
+    ['interval push', () => intervalExample(1000), 'push'],
+  ])('should reject unknown push options for %s', async (_name, makeExample, method) => {
+    const example = makeExample();
+    const options = { typo: true } as unknown as Parameters<typeof example.push>[1];
+    const result =
+      method === 'push'
+        ? example.push({ ok: true }, options)
+        : (example as MockSDKAsyncEventExample).pushOnce({ ok: true }, options);
+
+    await expect(result).rejects.toBeInstanceOf(OASMockValidationError);
+    await expect(result).rejects.toThrow(
+      /Unknown async push option key: "typo"\. Allowed keys: .*drop/
+    );
+    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+  });
+
+  /*
+  Scenario: Rejecting unknown push options with undefined values
+  Given an async push option object with an unknown key mapped to undefined
+  When push is called
+  Then it rejects with OASMockValidationError before addAsyncExample
+  */
+  it('should reject unknown push options with undefined values', async () => {
+    const example = eventExample('user.created');
+    const options = { typo: undefined } as unknown as Parameters<typeof example.push>[1];
+
+    await expect(example.push({}, options)).rejects.toBeInstanceOf(OASMockValidationError);
+    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+  });
+
+  /*
+  Scenario: Passing explicit trigger kinds to addAsyncExample
+  Given interval and event builders
+  When push is called
+  Then addAsyncExample receives the explicit client-side kind discriminator
+  */
+  it.each<[string, () => MockSDKAsyncExample, 'event' | 'interval']>([
+    ['event builder', () => eventExample('user.created'), 'event'],
+    ['interval builder', () => intervalExample(1000), 'interval'],
+  ])('should pass explicit %s kind', async (_name, makeExample, kind) => {
+    mockAddAsyncExample.mockResolvedValue('example-1');
+
+    await makeExample().push({ ok: true });
+
+    expect(firstAsyncExampleRequest().kind).toBe(kind);
   });
 });

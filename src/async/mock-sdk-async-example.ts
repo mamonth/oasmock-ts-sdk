@@ -2,7 +2,7 @@ import { OASMockValidationError } from '../errors';
 import { assertEventContextPresent } from '../internal/async-conditions';
 import { ASYNC_REQUEST_MESSAGES } from '../internal/async-request';
 import { resolveIntervalMs } from '../internal/duration';
-import { assertRecord, assertRequiredString } from '../internal/guards';
+import { assertKnownKeys, assertRecord, assertRequiredString } from '../internal/guards';
 import type { IAsyncExampleRegistrar } from '../internal/ports';
 import {
   validateAsyncExampleRegistrar,
@@ -19,6 +19,8 @@ import {
   type TDurationMs,
   type TDurationString,
 } from '../types';
+
+const ASYNC_PUSH_OPTION_KEYS = ['ttl', 'validate', 'once', 'code', 'headers', 'drop'] as const;
 
 type AsyncTrigger = { kind: 'event'; name?: string } | { kind: 'interval'; interval: number };
 
@@ -117,6 +119,11 @@ export class MockSDKAsyncExample implements IAsyncExample {
       opts,
       'Async push options'
     );
+    assertKnownKeys(
+      options as unknown as Record<string, unknown>,
+      ASYNC_PUSH_OPTION_KEYS,
+      'async push option key'
+    );
     if (options.drop !== undefined) {
       throw new OASMockValidationError({
         message: ASYNC_REQUEST_MESSAGES.dropEmissionUnsupported,
@@ -129,6 +136,7 @@ export class MockSDKAsyncExample implements IAsyncExample {
     return this.sdk.addAsyncExample({
       channel: this.channel,
       protocol: this.protocol,
+      kind: this.trigger.kind === 'event' ? 'event' : 'interval',
       conditions,
       interval: this.trigger.kind === 'interval' ? this.trigger.interval : undefined,
       delay: this.delay,

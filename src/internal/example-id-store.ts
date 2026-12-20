@@ -1,5 +1,5 @@
-import { OASMockValidationError } from '../errors';
 import type { IExampleIds } from '../types';
+import { assertRequiredString } from './guards';
 
 /**
  * In-memory ledger of example IDs created through an SDK instance or scope.
@@ -17,10 +17,7 @@ export class ExampleIdStore implements IExampleIds {
   }
 
   add(id: string): this {
-    if (!id) {
-      throw new OASMockValidationError({ message: 'Example ID is required' });
-    }
-    this.ids.add(id);
+    this.ids.add(assertRequiredString(id, 'Example ID is required'));
     return this;
   }
 

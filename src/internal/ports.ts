@@ -2,7 +2,6 @@ import type {
   IAsyncExampleRequest,
   IConsumer,
   IDisconnectOptions,
-  IFireEventOptions,
   IPushMessageOptions,
   IRequestConditions,
   IResponseData,
@@ -19,7 +18,6 @@ export interface IAsyncExampleRegistrar {
 
 export interface IAsyncChannelActions extends IAsyncExampleRegistrar {
   pushToChannel(channel: string, options?: IPushMessageOptions): Promise<void>;
-  fireEvent(name: string, options?: IFireEventOptions): Promise<void>;
   getConsumerList(channel?: string): Promise<IConsumer[]>;
 }
 

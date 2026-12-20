@@ -12,12 +12,10 @@ import { MockSDKAsyncChannel } from './mock-sdk-async-channel';
 
 const mockAddAsyncExample = vi.fn<IAsyncChannelActions['addAsyncExample']>();
 const mockPushToChannel = vi.fn<IAsyncChannelActions['pushToChannel']>();
-const mockFireEvent = vi.fn<IAsyncChannelActions['fireEvent']>();
 const mockGetConsumerList = vi.fn<IAsyncChannelActions['getConsumerList']>();
 const mockSdk: IAsyncChannelActions = {
   addAsyncExample: mockAddAsyncExample,
   pushToChannel: mockPushToChannel,
-  fireEvent: mockFireEvent,
   getConsumerList: mockGetConsumerList,
 };
 
@@ -92,20 +90,6 @@ describe('MockSDKAsyncChannel', () => {
   });
 
   /*
-  Scenario: Firing an event through the channel sugar
-  Given the channel
-  When fireEvent is called
-  Then delegates to the SDK
-  */
-  it('should delegate fireEvent to the SDK', async () => {
-    mockFireEvent.mockResolvedValue(undefined);
-
-    await channel.fireEvent('user.created', { payload: { n: 1 } });
-
-    expect(mockFireEvent).toHaveBeenCalledWith('user.created', { payload: { n: 1 } });
-  });
-
-  /*
   Scenario: Listing channel consumers
   Given the channel
   When getConsumerList is called
@@ -130,30 +114,12 @@ describe('MockSDKAsyncChannel validation', () => {
   it.each<[string, unknown]>([
     ['null actions', null],
     ['empty actions object', {}],
+    ['missing addAsyncExample', { pushToChannel: vi.fn(), getConsumerList: vi.fn() }],
+    ['missing pushToChannel', { addAsyncExample: vi.fn(), getConsumerList: vi.fn() }],
+    ['missing getConsumerList', { addAsyncExample: vi.fn(), pushToChannel: vi.fn() }],
     [
-      'missing addAsyncExample',
-      { pushToChannel: vi.fn(), fireEvent: vi.fn(), getConsumerList: vi.fn() },
-    ],
-    [
-      'missing pushToChannel',
-      { addAsyncExample: vi.fn(), fireEvent: vi.fn(), getConsumerList: vi.fn() },
-    ],
-    [
-      'missing fireEvent',
-      { addAsyncExample: vi.fn(), pushToChannel: vi.fn(), getConsumerList: vi.fn() },
-    ],
-    [
-      'missing getConsumerList',
-      { addAsyncExample: vi.fn(), pushToChannel: vi.fn(), fireEvent: vi.fn() },
-    ],
-    [
-      'non-callable fireEvent',
-      {
-        addAsyncExample: vi.fn(),
-        pushToChannel: vi.fn(),
-        fireEvent: 'no',
-        getConsumerList: vi.fn(),
-      },
+      'non-callable getConsumerList',
+      { addAsyncExample: vi.fn(), pushToChannel: vi.fn(), getConsumerList: 'no' },
     ],
   ])('should reject %s actions', (_name, actions) => {
     expect(

@@ -16,7 +16,7 @@ npm install oasmock-sdk
   - `getLastRequest()` locally validates its options like `getRequestList()`, then always requests `order: 'desc'`, `limit: 1` and omits `offset` regardless of valid caller-supplied `order`, `limit`, and `offset` (previously forwarded).
   - Consumer records with a missing/empty `connectionId` or `channel`, or an invalid/missing `protocol`, now reject with `OASMockApiError` even where the generated schema marks some of those fields optional.
   - Response header arrays in sync and async examples are normalized to a single comma-separated string (`', '` join) on the wire.
-  - Local validation is stricter and rejects malformed inputs with `OASMockValidationError` instead of raw `TypeError`s (e.g. non-object options/conditions/field maps, invalid `MockSDK` base URLs that are not absolute `http://`/`https://` URLs or contain query/hash components, unknown or mistyped constructor/scope options, non-string durations/namespaces, timeouts above `2147483647` ms). `null`/`undefined` constructor and scope options remain accepted as "no options".
+  - Local validation is stricter and rejects malformed inputs with `OASMockValidationError` instead of raw `TypeError`s (e.g. non-object options/conditions/field maps, invalid `MockSDK` base URLs that are not absolute `http://`/`https://` URLs or contain query/hash components, unknown or mistyped constructor/scope options, non-string durations/namespaces, timeouts above `2147483647` ms). `null`/`undefined` constructor and scope options remain accepted as "no options". Unknown keys in test-facing option objects (`clearExamples`, `fireEvent`, `pushToChannel`, `disconnectConsumer`, `addAsyncExample`, async `push()` options, and sync/async response data) are also rejected with `OASMockValidationError`, including keys mapped to `undefined`; `IAsyncExampleRequest.kind` is an optional client-side validation discriminator that is never sent to the server.
   - Request builders expose typed `withBody()`, `withState()`, `withEnv()`, and `withCondition()` helpers (alongside the existing escape hatch), and async `push()` options accept `code` and `headers` alongside `ttl`/`validate`/`once` (`drop` is reply-builder only and rejected on push options).
   - `ManagementStream.onEnvelopeType()` is now generic over the envelope type and infers the handler's envelope shape; existing handlers annotated with a wider envelope union remain assignable.
 
@@ -55,9 +55,10 @@ Each SDK instance keeps a client-based ledger of the examples it created.
 own ledger, providing client-based ledger isolation so concurrent tests can
 clean up only their own examples. Server-side mock state is still shared.
 
-`runInScope()` is the recommended helper: it creates a scope, awaits your
-scenario, always runs `scope.clearExamples()` and closes scoped management
-streams (even when cleanup fails), and returns the scenario result:
+`runInScope()` is the recommended helper: it creates a scope (with example
+tracking enabled, even if the root disabled it), awaits your scenario, always
+runs `scope.clearExamples()` and closes scoped management streams (even when
+cleanup fails), and returns the scenario result:
 
 ```typescript
 import { MockSDK } from 'oasmock-sdk'
@@ -179,7 +180,7 @@ off()        // unsubscribe; the connection closes when its last handler is remo
 offEvents()  // unsubscribe the event subscription too
 ```
 
-`IAsyncChannel.fireEvent()` is the same global operation as `MockSDK.fireEvent()` and is not scoped to the channel; use `IAsyncChannel.push()` for channel-targeted delivery.
+`IAsyncChannel.push()` delivers a message to the bound channel's consumers. `mockSDK.fireEvent(...)` remains a global event operation; channel-scoped event firing is not currently supported (`POST /_mock/events` has no channel parameter).
 
 ### v0.1.3 features
 

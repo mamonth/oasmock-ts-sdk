@@ -42,6 +42,7 @@ describe('MockSDKAsyncReplyExample', () => {
     expect(mockAddAsyncExample).toHaveBeenCalledWith({
       channel: '/schema/user/updates',
       protocol: 'http',
+      kind: 'reply',
       conditions: undefined,
       delay: undefined,
       code: 201,
@@ -359,5 +360,43 @@ describe('MockSDKAsyncReplyExample direct construction validation', () => {
     expect(() => new MockSDKAsyncReplyExample(sdk, channel, protocol)).toThrow(
       OASMockValidationError
     );
+  });
+});
+
+describe('MockSDKAsyncReplyExample unknown response data keys', () => {
+  /*
+  Scenario: Rejecting unknown reply response data keys
+  Given response data with an unknown key, optionally mapped to undefined
+  When respondWith and respondWithOnce are called
+  Then both reject with OASMockValidationError before addAsyncExample
+  */
+  it.each<[string, Record<string, unknown>]>([
+    ['unknown key', { body: {}, typo: true }],
+    ['unknown key with undefined value', { body: {}, typo: undefined }],
+  ])('should reject %s', async (_name, data) => {
+    const example = replyExample();
+    const message = /Unknown reply response data key: "typo"\. Allowed keys: .*delay, drop/;
+
+    await expect(example.respondWith(data as never)).rejects.toBeInstanceOf(OASMockValidationError);
+    await expect(example.respondWith(data as never)).rejects.toThrow(message);
+    await expect(example.respondWithOnce(data as never)).rejects.toBeInstanceOf(
+      OASMockValidationError
+    );
+    await expect(example.respondWithOnce(data as never)).rejects.toThrow(message);
+    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+  });
+
+  /*
+  Scenario: Preserving delay and drop guidance for reply response data
+  Given reply response data with a defined delay or drop property
+  When respondWith is called
+  Then the dedicated guidance message is still thrown
+  */
+  it.each<[string, Record<string, unknown>, RegExp]>([
+    ['delay', { body: {}, delay: '1s' }, /use withDelay\(\) instead/],
+    ['drop', { body: {}, drop: 'reset' }, /use withDrop\(\) instead/],
+  ])('should keep the dedicated %s guidance message', async (_name, data, message) => {
+    await expect(replyExample().respondWith(data as never)).rejects.toThrow(message);
+    expect(mockAddAsyncExample).not.toHaveBeenCalled();
   });
 });

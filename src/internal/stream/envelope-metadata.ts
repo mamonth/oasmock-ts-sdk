@@ -114,6 +114,16 @@ export const STREAM_SELECTOR_TYPES: readonly (TStreamHostType | typeof STREAM_CO
   STREAM_CONTROL_TYPE,
 ];
 
+/**
+ * Set view of STREAM_ENVELOPE_TYPES for fast membership checks.
+ */
+export const STREAM_ENVELOPE_TYPE_SET: ReadonlySet<string> = new Set(STREAM_ENVELOPE_TYPES);
+
+/**
+ * Set view of STREAM_SELECTOR_TYPES for fast membership checks.
+ */
+export const STREAM_SELECTOR_TYPE_SET: ReadonlySet<string> = new Set(STREAM_SELECTOR_TYPES);
+
 export interface IRequestContextCaptureTarget {
   readonly type: TEnvelopeType;
   readonly action: string;

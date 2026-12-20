@@ -2,6 +2,7 @@ import { VALID_PROTOCOL_SET, VALID_PROTOCOLS } from '../../constants';
 import { OASMockValidationError } from '../../errors';
 import type { IStreamFilters } from '../../types';
 import { isRecord } from '../guards';
+import { STREAM_ENVELOPE_TYPE_SET, STREAM_ENVELOPE_TYPES } from './envelope-metadata';
 
 export interface INormalizedStreamFilters {
   events?: string[];
@@ -79,6 +80,13 @@ function normalizeTrimmedList(value: unknown, field: string): string[] | undefin
   );
 }
 
+function normalizeTypes(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  const types = normalizeTrimmedList(value, 'types');
+  if (!types) invalidFilter('types', 'at least one non-empty type');
+  return types;
+}
+
 function normalizeResponseCodes(value: unknown): number[] | undefined {
   if (value === undefined) return undefined;
   if (typeof value === 'number') return [value];
@@ -139,6 +147,29 @@ function validateProtocolFilterValues(value: unknown): void {
   }
 }
 
+function invalidTypeFilter(token: string, expected: string): never {
+  throw new OASMockValidationError(`Invalid types filter: ${token}. ${expected}`);
+}
+
+function validateTypeFilterToken(token: string): void {
+  const segments = token.split('.');
+  if (segments.some((segment) => segment.length === 0)) {
+    invalidTypeFilter(token, 'Expected non-empty dot-separated type segments');
+  }
+  if (token.includes('*')) return;
+  const baseType = segments[0] ?? '';
+  if (!STREAM_ENVELOPE_TYPE_SET.has(baseType)) {
+    invalidTypeFilter(token, `Base type must be one of: ${STREAM_ENVELOPE_TYPES.join(', ')}`);
+  }
+}
+
+function validateTypeFilterValues(value: unknown): void {
+  if (!Array.isArray(value)) return;
+  for (const type of value) {
+    if (typeof type === 'string') validateTypeFilterToken(type);
+  }
+}
+
 /**
  * Single source of truth for stream filter field definitions: input parser,
  * query-name/projection metadata, request-filter applicability, and value
@@ -153,7 +184,8 @@ export const STREAM_FILTER_FIELD_SPECS: readonly IStreamFilterFieldSpec[] = [
   {
     key: 'types',
     query: { kind: 'param', name: 'types' },
-    parse: (value) => normalizeTrimmedList(value, 'types'),
+    parse: normalizeTypes,
+    validate: validateTypeFilterValues,
   },
   {
     key: 'channels',

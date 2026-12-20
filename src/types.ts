@@ -452,6 +452,7 @@ export type TAsyncConditions = Record<string, unknown>;
 
 /**
  * Options accepted when registering an async example via push/pushOnce.
+ * Unknown option keys reject locally with `OASMockValidationError`.
  * Emission/interval `drop` is not accepted; configure reply drops on the reply
  * builder via `onReply().withDrop()`.
  */
@@ -553,6 +554,12 @@ export interface IAsyncExampleRequest {
   ttl?: TDurationString | TDurationSec;
   validate?: boolean;
   payload: unknown;
+  /**
+   * Optional client-side trigger discriminator used to validate request
+   * consistency before sending. It is not sent to the server. When omitted,
+   * the trigger kind is inferred from `interval`/`conditions` as before.
+   */
+  kind?: 'event' | 'interval' | 'reply';
 }
 
 /**
@@ -639,11 +646,6 @@ export interface IAsyncChannel {
    * target connection and delivery delay; payload is the message to deliver.
    */
   push(payload: unknown, options?: Omit<IPushMessageOptions, 'payload'>): Promise<void>;
-  /**
-   * Fires a named event globally (same as MockSDK.fireEvent()). This call is
-   * not scoped to the channel; use push() to target this channel's consumers.
-   */
-  fireEvent(name: string, opts?: IFireEventOptions): Promise<void>;
   getConsumerList(): Promise<IConsumer[]>;
 }
 
@@ -853,7 +855,9 @@ export interface IMockSDKOptions {
   /**
    * When true (default), example IDs created through this instance are tracked
    * in `exampleIds` for later bulk cleanup. The ledger grows until IDs are
-   * deleted or cleared; disable tracking for long-lived instances.
+   * deleted or cleared; disable tracking for long-lived instances. Scopes
+   * inherit this setting, except that `runInScope()` always creates its scope
+   * with tracking enabled so the scenario's examples are cleaned up.
    */
   trackExamples?: boolean;
 

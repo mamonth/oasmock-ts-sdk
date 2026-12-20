@@ -406,4 +406,28 @@ describe('mapAsyncExampleToRequest', () => {
 
     expect(() => mapAsyncExampleToRequest({ channel: '/ch', payload: {} })).toThrow(failure);
   });
+
+  /*
+  Scenario: Omitting the client-side kind discriminator from the wire request
+  Given params with an explicit kind discriminator and normalized fields
+  When mapAsyncExampleToRequest is called
+  Then the mapped wire request does not contain kind
+  */
+  it('should omit kind from the wire request', () => {
+    mockNormalizeAsyncExampleRequest.mockReturnValue({
+      channel: '/ch',
+      protocol: 'ws',
+      payload: {},
+      kind: 'event',
+    } as never);
+
+    const result = mapAsyncExampleToRequest({ channel: '/ch', kind: 'event', payload: {} });
+
+    expect(mockNormalizeAsyncExampleRequest).toHaveBeenCalledWith({
+      channel: '/ch',
+      kind: 'event',
+      payload: {},
+    });
+    expect(result).not.toHaveProperty('kind');
+  });
 });

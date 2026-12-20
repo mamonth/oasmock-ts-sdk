@@ -7,7 +7,13 @@ Then membership and validation errors follow the shared local-validation contrac
 
 import { describe, expect, it } from 'vitest';
 import { OASMockValidationError } from '../errors';
-import { assertRecord, assertRequiredString, isPlainObject, isRecord } from './guards';
+import {
+  assertKnownKeys,
+  assertRecord,
+  assertRequiredString,
+  isPlainObject,
+  isRecord,
+} from './guards';
 
 describe('isRecord', () => {
   /*
@@ -117,5 +123,35 @@ describe('assertRequiredString', () => {
   ])('should reject %s', (_name, value) => {
     expect(() => assertRequiredString(value, 'Value is required')).toThrow(OASMockValidationError);
     expect(() => assertRequiredString(value, 'Value is required')).toThrow('Value is required');
+  });
+});
+
+describe('assertKnownKeys', () => {
+  /*
+  Scenario: Accepting records with only allowed keys
+  Given a record whose own enumerable keys are all allowed
+  When assertKnownKeys is called
+  Then it does not throw
+  */
+  it('should accept allowed keys', () => {
+    expect(() => assertKnownKeys({ allowed: 1 }, ['allowed'], 'test option')).not.toThrow();
+  });
+
+  /*
+  Scenario: Rejecting unknown and undefined-valued keys
+  Given a record with an unknown own key, optionally mapped to undefined
+  When assertKnownKeys is called
+  Then OASMockValidationError names the key and allowed keys
+  */
+  it.each<[string, Record<string, unknown>]>([
+    ['unknown key', { allowed: 1, typo: true }],
+    ['unknown key with undefined value', { allowed: 1, typo: undefined }],
+  ])('should reject %s', (_name, record) => {
+    expect(() => assertKnownKeys(record, ['allowed', 'other'], 'test option')).toThrow(
+      OASMockValidationError
+    );
+    expect(() => assertKnownKeys(record, ['allowed', 'other'], 'test option')).toThrow(
+      'Unknown test option: "typo". Allowed keys: allowed, other'
+    );
   });
 });

@@ -64,6 +64,26 @@ export function assertOptionalCallable<T extends (...args: never[]) => unknown>(
 }
 
 /**
+ * Asserts that a record contains only allowed own enumerable keys. Unknown keys
+ * (including keys with `undefined` values) are rejected with the allowed set
+ * listed in the error.
+ */
+export function assertKnownKeys(
+  record: Record<string, unknown>,
+  allowed: readonly string[],
+  label: string
+): void {
+  const allowedKeys = new Set(allowed);
+  for (const key of Object.keys(record)) {
+    if (!allowedKeys.has(key)) {
+      throw new OASMockValidationError({
+        message: `Unknown ${label}: "${key}". Allowed keys: ${allowed.join(', ')}`,
+      });
+    }
+  }
+}
+
+/**
  * Asserts that a runtime object exposes every named method as a callable.
  */
 export function assertRequiredCallableMethods(

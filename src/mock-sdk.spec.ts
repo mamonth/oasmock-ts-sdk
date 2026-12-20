@@ -73,7 +73,6 @@ const {
       onInterval: vi.fn(),
       onReply: vi.fn(),
       push: vi.fn(),
-      fireEvent: vi.fn(),
       getConsumerList: vi.fn(),
     };
   });
@@ -2021,6 +2020,42 @@ describe('MockSDK', () => {
     });
 
     /*
+    Scenario: Enabling example tracking inside a scenario scope
+    Given a root SDK constructed with trackExamples false
+    When runInScope creates an example through the scope
+    Then only the scope tracks the ID and cleanup deletes it
+    */
+    it('should track and clean up scoped examples when the root disables tracking', async () => {
+      const sdk = new MockSDK('http://localhost:19191', { trackExamples: false });
+      const rootStore = storeOf(sdk);
+      let scopeStore: IExampleIdStoreStub | undefined;
+      vi.mocked(mockHttpClient.createExample).mockResolvedValue({
+        success: true,
+        id: 'scoped-1',
+      });
+      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
+        status: 200,
+        error: undefined,
+      });
+
+      await sdk.runInScope(async (scope) => {
+        scopeStore = storeOf(scope);
+        scopeStore.add.mockImplementation((id: string) => {
+          scopeStore?.snapshotIds.push(id);
+          return scopeStore;
+        });
+        await scope.setExample({ path: '/test' }, { code: 200 });
+      });
+
+      expect(rootStore.add).not.toHaveBeenCalled();
+      expect(scopeStore?.add).toHaveBeenCalledWith('scoped-1');
+      expect(mockHttpClient.deleteExample).toHaveBeenCalledWith(
+        'scoped-1',
+        expect.any(AbortSignal)
+      );
+    });
+
+    /*
     Scenario: Rethrowing a scenario error after cleanup
     Given a scenario that throws after tracking an example
     When runInScope runs
@@ -2857,6 +2892,28 @@ describe('MockSDK', () => {
       expect(streamInstances[0]?.subscribe).toHaveBeenCalledWith(expectedFilters, handler);
       expect(typeof off).toBe('function');
       off();
+    });
+
+    /*
+    Scenario: Rejecting invalid onType selectors before subscribing
+    Given an SDK with a mocked management stream
+    When sdk.onType is called with an empty, whitespace, non-string, or unknown kind
+    Then it throws OASMockValidationError synchronously and never subscribes
+    */
+    it.each<[string, unknown]>([
+      ['empty', ''],
+      ['whitespace', '   '],
+      ['non-string', 42],
+      ['unknown', 'requst'],
+    ])('should reject invalid onType(%s) without subscribing', (_name, kind) => {
+      const sdk = new MockSDK('https://example.com');
+      const handler = vi.fn();
+
+      expect(() => sdk.onType(kind as 'request', handler)).toThrow(OASMockValidationError);
+      expect(mockManagementStream).not.toHaveBeenCalled();
+      expect(streamInstances.every((stream) => stream.subscribe.mock.calls.length === 0)).toBe(
+        true
+      );
     });
 
     /*
@@ -3778,6 +3835,153 @@ describe('MockSDK', () => {
       vi.mocked(mockHttpClient.getStateNamespace).mockResolvedValue(response as never);
 
       await expect(sdk.state.get('v1')).rejects.toBeInstanceOf(OASMockApiError);
+    });
+  });
+
+  describe('unknown option key rejection', () => {
+    /*
+    Scenario: Rejecting unknown clearExamples option keys before cleanup
+    Given cleanup options with an unknown key, optionally mapped to undefined
+    When clearExamples is called
+    Then it rejects before deleting examples or mutating the ledger
+    */
+    it.each<[string, Record<string, unknown>]>([
+      ['unknown key', { batchSize: 2, typo: true }],
+      ['unknown key with undefined value', { timeout: 50, typo: undefined }],
+    ])('clearExamples should reject %s', async (_name, options) => {
+      const sdk = new MockSDK('http://localhost:19191');
+      const store = storeOf(sdk);
+      store.snapshotIds.push('kept');
+
+      await expect(sdk.clearExamples(options as unknown as IClearExamplesOptions)).rejects.toThrow(
+        /Unknown cleanup option key: "typo"\. Allowed keys: batchSize/
+      );
+      expect(mockHttpClient.deleteExample).not.toHaveBeenCalled();
+      expect(store.remove).not.toHaveBeenCalled();
+    });
+
+    /*
+    Scenario: Rejecting unknown sync response data keys before HTTP
+    Given response data with an unknown key, optionally mapped to undefined
+    When setExample is called
+    Then it rejects before creating an example
+    */
+    it.each<[string, Record<string, unknown>]>([
+      ['unknown key', { body: {}, typo: true }],
+      ['unknown key with undefined value', { body: {}, typo: undefined }],
+    ])('setExample should reject %s', async (_name, responseData) => {
+      const sdk = new MockSDK('http://localhost:19191');
+
+      await expect(
+        sdk.setExample({ path: '/test' }, responseData as unknown as IResponseData)
+      ).rejects.toThrow(/Unknown response data key: "typo"\. Allowed keys: once, validate/);
+      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
+    });
+
+    /*
+    Scenario: Rejecting unknown fireEvent option keys before HTTP
+    Given event options with an unknown key, optionally mapped to undefined
+    When fireEvent is called
+    Then it rejects before firing the event
+    */
+    it.each<[string, Record<string, unknown>]>([
+      ['unknown key', { payload: {}, typo: true }],
+      ['unknown key with undefined value', { payload: {}, typo: undefined }],
+    ])('fireEvent should reject %s', async (_name, options) => {
+      const sdk = new MockSDK('http://localhost:19191');
+
+      await expect(
+        sdk.fireEvent('user.created', options as unknown as IFireEventOptions)
+      ).rejects.toThrow(/Unknown event option key: "typo"\. Allowed keys: payload, delay, global/);
+      expect(mockHttpClient.fireEvent).not.toHaveBeenCalled();
+    });
+
+    /*
+    Scenario: Rejecting unknown pushToChannel option keys before HTTP
+    Given push options with an unknown key, optionally mapped to undefined
+    When pushToChannel is called
+    Then it rejects before posting the message
+    */
+    it.each<[string, Record<string, unknown>]>([
+      ['unknown key', { payload: {}, typo: true }],
+      ['unknown key with undefined value', { payload: {}, typo: undefined }],
+    ])('pushToChannel should reject %s', async (_name, options) => {
+      const sdk = new MockSDK('http://localhost:19191');
+
+      await expect(
+        sdk.pushToChannel('/ch', options as unknown as IPushMessageOptions)
+      ).rejects.toThrow(
+        /Unknown push message option key: "typo"\. Allowed keys: connectionId, payload, delay/
+      );
+      expect(mockHttpClient.postMessage).not.toHaveBeenCalled();
+    });
+
+    /*
+    Scenario: Rejecting unknown disconnectConsumer option keys before HTTP
+    Given disconnect options with an unknown key, optionally mapped to undefined
+    When disconnectConsumer is called
+    Then it rejects before disconnecting the consumer
+    */
+    it.each<[string, Record<string, unknown>]>([
+      ['unknown key', { abrupt: true, typo: true }],
+      ['unknown key with undefined value', { abrupt: true, typo: undefined }],
+    ])('disconnectConsumer should reject %s', async (_name, options) => {
+      const sdk = new MockSDK('http://localhost:19191');
+
+      await expect(
+        sdk.disconnectConsumer('conn-1', options as unknown as IDisconnectOptions)
+      ).rejects.toThrow(/Unknown disconnect option key: "typo"\. Allowed keys: code, reason/);
+      expect(mockHttpClient.disconnectConsumer).not.toHaveBeenCalled();
+    });
+
+    /*
+    Scenario: Rejecting unknown addAsyncExample top-level keys before HTTP
+    Given async example params with an unknown top-level key
+    When addAsyncExample is called
+    Then it rejects before creating the example
+    */
+    it.each<[string, Record<string, unknown>]>([
+      ['unknown key', { channel: '/ch', payload: {}, typo: true }],
+      ['unknown key with undefined value', { channel: '/ch', payload: {}, typo: undefined }],
+    ])('addAsyncExample should reject %s', async (_name, params) => {
+      const sdk = new MockSDK('http://localhost:19191');
+
+      await expect(sdk.addAsyncExample(params as unknown as IAsyncExampleRequest)).rejects.toThrow(
+        /Unknown async example request key: "typo"\. Allowed keys: .*kind/
+      );
+      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
+    });
+
+    /*
+    Scenario: Omitting the client-side kind discriminator from async wire payloads
+    Given addAsyncExample params with an explicit event kind and event conditions
+    When addAsyncExample is called
+    Then the wire payload is mapped without kind
+    */
+    it('addAsyncExample should omit kind from the wire payload', async () => {
+      const sdk = new MockSDK('http://localhost:19191');
+      vi.mocked(mockHttpClient.createExample).mockResolvedValue({
+        success: true,
+        id: 'async-1',
+      });
+
+      await sdk.addAsyncExample({
+        channel: '/ch',
+        protocol: 'ws',
+        kind: 'event',
+        conditions: { '{$event.name}': 'user.created' },
+        payload: { ok: true },
+      });
+
+      expect(mockHttpClient.createExample).toHaveBeenCalledWith({
+        channel: '/ch',
+        protocol: 'ws',
+        conditions: { '{$event.name}': 'user.created' },
+        response: { code: 200, body: { ok: true } },
+      });
+      expect(mockHttpClient.createExample).not.toHaveBeenCalledWith(
+        expect.objectContaining({ kind: expect.anything() })
+      );
     });
   });
 });

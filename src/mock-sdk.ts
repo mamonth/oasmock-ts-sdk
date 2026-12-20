@@ -138,6 +138,9 @@ export class MockSDK {
   /**
    * Runs a scenario inside a fresh scope, always clearing scoped examples and
    * closing scoped management streams afterwards. Returns the scenario result.
+   * The scope always has example tracking enabled so its cleanup ledger
+   * captures examples created in the scenario, even when this instance was
+   * constructed with `{ trackExamples: false }`.
    * When both the scenario and cleanup fail, rejects with an `AggregateError`
    * containing both errors. The callback scope follows this instance's
    * `createScope()` return type.
@@ -145,7 +148,7 @@ export class MockSDK {
   async runInScope<T>(
     scenario: (scope: ReturnType<this['createScope']>) => Promise<T> | T
   ): Promise<T> {
-    const scope = this.createScope();
+    const scope = this.createScope({ trackExamples: true });
     const outcome = await runScenarioAndCleanup(scenario, scope);
     return unwrapOutcome(outcome);
   }
@@ -279,6 +282,8 @@ export class MockSDK {
 
   /**
    * Subscribes to `event` envelopes by event name. Returns an unsubscribe fn.
+   * An empty event selector (`''`) means wildcard (all events); an explicit
+   * `'*'` (or `SDKEvent.ANY`) is preferred for clarity.
    */
   onEvent(
     event: string,
@@ -294,6 +299,8 @@ export class MockSDK {
   /**
    * Subscribes to envelopes of a domain or control type
    * (`push`, `consumer`, `schedule`, `request`, `response`, `example`, `subscribed`).
+   * Rejects empty, whitespace-only, or unknown kinds with
+   * `OASMockValidationError` before opening a subscription.
    * Returns an unsubscribe fn.
    */
   onType<K extends keyof IStreamEnvelopeMap>(
@@ -301,8 +308,9 @@ export class MockSDK {
     handler: (envelope: IStreamEnvelopeMap[K]) => void,
     options?: Omit<IStreamFilters, 'types'>
   ): Unsubscribe {
+    const filters = buildTypeFilters(kind, options);
     return this.getStream().subscribe(
-      buildTypeFilters(kind, options),
+      filters,
       handler as Parameters<ManagementStream['subscribe']>[1]
     );
   }

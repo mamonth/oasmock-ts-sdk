@@ -70,6 +70,8 @@ describe('MessagingService.fireEvent', () => {
     ['array payload', 'user.created', { payload: [] }],
     ['string payload', 'user.created', { payload: 'x' }],
     ['non-boolean global', 'user.created', { global: 'yes' }],
+    ['unknown option key', 'user.created', { typo: true }],
+    ['unknown option key with undefined value', 'user.created', { typo: undefined }],
   ])('should reject %s fireEvent input', async (_name, event, options) => {
     await expect(
       service().fireEvent(event, options as Parameters<MessagingService['fireEvent']>[1])
@@ -127,6 +129,8 @@ describe('MessagingService.pushToChannel', () => {
     ['null options', '/ch', null],
     ['empty connection ID', '/ch', { connectionId: '' }],
     ['non-string connection ID', '/ch', { connectionId: 1 }],
+    ['unknown option key', '/ch', { typo: true }],
+    ['unknown option key with undefined value', '/ch', { typo: undefined }],
   ])('should reject %s push input', async (_name, channel, options) => {
     await expect(
       service().pushToChannel(channel, options as Parameters<MessagingService['pushToChannel']>[1])
@@ -235,6 +239,8 @@ describe('MessagingService consumers', () => {
     ['fractional code', 'conn-1', { code: 1.5 }],
     ['non-string reason', 'conn-1', { reason: 1 }],
     ['non-boolean abrupt', 'conn-1', { abrupt: 'yes' }],
+    ['unknown option key', 'conn-1', { typo: true }],
+    ['unknown option key with undefined value', 'conn-1', { typo: undefined }],
   ])('should reject %s disconnect input', async (_name, connectionId, options) => {
     await expect(
       service().disconnectConsumer(

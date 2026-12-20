@@ -1,5 +1,5 @@
 import { OASMockValidationError } from '../errors';
-import { assertRecord, assertRequiredString } from '../internal/guards';
+import { assertKnownKeys, assertRecord, assertRequiredString } from '../internal/guards';
 import type { IAsyncExampleRegistrar } from '../internal/ports';
 import { validateAsyncExampleRegistrar, validateAsyncProtocol } from '../internal/validation';
 import type {
@@ -11,6 +11,17 @@ import type {
   TDurationMs,
   TDurationString,
 } from '../types';
+
+const REPLY_RESPONSE_DATA_KEYS = [
+  'once',
+  'validate',
+  'ttl',
+  'code',
+  'body',
+  'headers',
+  'delay',
+  'drop',
+] as const;
 
 function rejectReplyBuilderResponseFields(responseData: IAsyncReplyResponse): void {
   const fields = responseData as { delay?: unknown; drop?: unknown };
@@ -99,12 +110,18 @@ export class MockSDKAsyncReplyExample implements IAsyncReplyExample {
     onceOverride: boolean | undefined
   ): Promise<string> {
     const data = assertRecord<IAsyncReplyResponse>(responseData, 'Response data');
+    assertKnownKeys(
+      data as unknown as Record<string, unknown>,
+      REPLY_RESPONSE_DATA_KEYS,
+      'reply response data key'
+    );
     rejectReplyBuilderResponseFields(data);
     const conditions = Object.keys(this.conditions).length > 0 ? { ...this.conditions } : undefined;
 
     return this.sdk.addAsyncExample({
       channel: this.channel,
       protocol: this.protocol,
+      kind: 'reply',
       conditions,
       delay: this.delay,
       code: data.code,
