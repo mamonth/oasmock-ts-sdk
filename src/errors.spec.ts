@@ -7,6 +7,22 @@ Then names, messages, and metadata are preserved by both signatures
 
 import { describe, expect, it } from 'vitest';
 import { OASMockApiError, OASMockValidationError } from './errors';
+import { captureError } from './test-support/errors';
+
+function malformedOptionCases(errorName: string): Array<[string, unknown, RegExp]> {
+  const nonObject = new RegExp(`${errorName} options must be a non-null object`);
+  const invalidMessage = new RegExp(`${errorName} options\\.message must be a non-empty string`);
+
+  return [
+    ['null', null, nonObject],
+    ['array', [], nonObject],
+    ['number', 123, nonObject],
+    ['empty object', {}, invalidMessage],
+    ['empty message', { message: '' }, invalidMessage],
+    ['whitespace message', { message: '   ' }, invalidMessage],
+    ['numeric message', { message: 123 }, invalidMessage],
+  ];
+}
 
 describe('OASMockApiError', () => {
   /*
@@ -28,13 +44,11 @@ describe('OASMockApiError', () => {
 
     expect(error).toBeInstanceOf(Error);
     expect(error.name).toBe('OASMockApiError');
-    expect(error).toMatchObject({
-      message: 'Failed request',
-      status: 503,
-      details,
-      cause,
-      exampleId: 'ex-1',
-    });
+    expect(error.message).toBe('Failed request');
+    expect(error.status).toBe(503);
+    expect(error.details).toBe(details);
+    expect(error.cause).toBe(cause);
+    expect(error.exampleId).toBe('ex-1');
   });
 
   /*
@@ -48,45 +62,28 @@ describe('OASMockApiError', () => {
     const details = { error: 'offline' };
     const error = new OASMockApiError('Failed request', 503, details, cause, 'ex-1');
 
+    expect(error).toBeInstanceOf(Error);
     expect(error.name).toBe('OASMockApiError');
-    expect(error).toMatchObject({
-      message: 'Failed request',
-      status: 503,
-      details,
-      cause,
-      exampleId: 'ex-1',
-    });
+    expect(error.message).toBe('Failed request');
+    expect(error.status).toBe(503);
+    expect(error.details).toBe(details);
+    expect(error.cause).toBe(cause);
+    expect(error.exampleId).toBe('ex-1');
   });
 
   /*
   Scenario: Rejecting malformed options deterministically
   Given null, array, non-object, or missing/invalid message options
   When OASMockApiError is constructed
-  Then a TypeError with a clear message is thrown before Error initialization
+  Then a TypeError with a clear message is thrown
   */
-  it.each<[string, unknown, RegExp]>([
-    ['null', null, /OASMockApiError options must be a non-null object/],
-    ['array', [], /OASMockApiError options must be a non-null object/],
-    ['number', 123, /OASMockApiError options must be a non-null object/],
-    ['empty object', {}, /OASMockApiError options\.message must be a non-empty string/],
-    [
-      'empty message',
-      { message: '' },
-      /OASMockApiError options\.message must be a non-empty string/,
-    ],
-    [
-      'whitespace message',
-      { message: '   ' },
-      /OASMockApiError options\.message must be a non-empty string/,
-    ],
-    [
-      'numeric message',
-      { message: 123 },
-      /OASMockApiError options\.message must be a non-empty string/,
-    ],
-  ])('should reject %s options', (_name, options, expectedMessage) => {
-    expect(() => new OASMockApiError(options as never)).toThrow(TypeError);
-    expect(() => new OASMockApiError(options as never)).toThrow(expectedMessage);
+  it.each(
+    malformedOptionCases('OASMockApiError')
+  )('should reject %s options', (_name, options, expectedMessage) => {
+    const error = captureError(() => new OASMockApiError(options as never));
+
+    expect(error).toBeInstanceOf(TypeError);
+    expect((error as Error).message).toMatch(expectedMessage);
   });
 });
 
@@ -103,7 +100,8 @@ describe('OASMockValidationError', () => {
 
     expect(error).toBeInstanceOf(Error);
     expect(error.name).toBe('OASMockValidationError');
-    expect(error).toMatchObject({ message: 'Invalid input', cause });
+    expect(error.message).toBe('Invalid input');
+    expect(error.cause).toBe(cause);
   });
 
   /*
@@ -116,38 +114,24 @@ describe('OASMockValidationError', () => {
     const cause = new TypeError('bad input');
     const error = new OASMockValidationError('Invalid input', cause);
 
+    expect(error).toBeInstanceOf(Error);
     expect(error.name).toBe('OASMockValidationError');
-    expect(error).toMatchObject({ message: 'Invalid input', cause });
+    expect(error.message).toBe('Invalid input');
+    expect(error.cause).toBe(cause);
   });
 
   /*
   Scenario: Rejecting malformed options deterministically
   Given null, array, non-object, or missing/invalid message options
   When OASMockValidationError is constructed
-  Then a TypeError with a clear message is thrown before Error initialization
+  Then a TypeError with a clear message is thrown
   */
-  it.each<[string, unknown, RegExp]>([
-    ['null', null, /OASMockValidationError options must be a non-null object/],
-    ['array', [], /OASMockValidationError options must be a non-null object/],
-    ['number', 123, /OASMockValidationError options must be a non-null object/],
-    ['empty object', {}, /OASMockValidationError options\.message must be a non-empty string/],
-    [
-      'empty message',
-      { message: '' },
-      /OASMockValidationError options\.message must be a non-empty string/,
-    ],
-    [
-      'whitespace message',
-      { message: '   ' },
-      /OASMockValidationError options\.message must be a non-empty string/,
-    ],
-    [
-      'numeric message',
-      { message: 123 },
-      /OASMockValidationError options\.message must be a non-empty string/,
-    ],
-  ])('should reject %s options', (_name, options, expectedMessage) => {
-    expect(() => new OASMockValidationError(options as never)).toThrow(TypeError);
-    expect(() => new OASMockValidationError(options as never)).toThrow(expectedMessage);
+  it.each(
+    malformedOptionCases('OASMockValidationError')
+  )('should reject %s options', (_name, options, expectedMessage) => {
+    const error = captureError(() => new OASMockValidationError(options as never));
+
+    expect(error).toBeInstanceOf(TypeError);
+    expect((error as Error).message).toMatch(expectedMessage);
   });
 });

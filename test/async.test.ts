@@ -7,31 +7,56 @@ Then consumers receive delivered messages and the SDK observes server state
 Related spec scenarios: RS.SDK.4 (async examples), RS.SDK.5 (consumers), RS.SDK.6 (stream)
 */
 
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { MockSDK, SDKEvent } from 'oasmock-sdk';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { connectAsyncConsumer, expectNoViolation, waitFor } from './_shared/async';
-import { DEFAULT_TIMEOUTS } from './_shared/constants';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { expectNonEmptyString } from './_shared/assertions';
+import {
+  connectAsyncConsumer,
+  disconnectAllConsumers,
+  expectNoViolation,
+  waitFor,
+  waitForSingleConsumer,
+  withAsyncConsumer,
+} from './_shared/async';
+import {
+  ASYNC_TEST_CHANNELS,
+  DEFAULT_TIMEOUTS,
+  SIGNALR_TEST,
+  TEST_CONSTANTS,
+  TEST_PREFIXES,
+} from './_shared/constants';
 import { startOASMockServer } from './_shared/fixtures';
+import { connectSignalRConsumer } from './_shared/signalr';
 
-const __dirname = fileURLToPath(new URL('.', import.meta.url));
-const ASYNC_PORT = 19193;
-const CHANNEL = '/schema-prefix/user/updates';
-const OTHER_CHANNEL = '/schema-prefix/user/notifications';
+const CHANNEL = ASYNC_TEST_CHANNELS.UPDATES;
+const OTHER_CHANNEL = ASYNC_TEST_CHANNELS.NOTIFICATIONS;
 
 describe('Async API Integration', () => {
   let server: Awaited<ReturnType<typeof startOASMockServer>>;
+  let root: MockSDK;
   let sdk: MockSDK;
 
   beforeAll(async () => {
     server = await startOASMockServer({
-      apiSpec: join(__dirname, '_shared/resources/test-async.yaml'),
-      prefix: '/schema-prefix',
-      port: ASYNC_PORT,
+      apiSpec: TEST_CONSTANTS.ASYNC_API_SPEC_PATH,
+      prefix: TEST_PREFIXES.ASYNC,
     });
-    sdk = new MockSDK(server.baseUrl);
+    root = new MockSDK(server.baseUrl);
   }, DEFAULT_TIMEOUTS.SERVER_START);
+
+  beforeEach(async () => {
+    await disconnectAllConsumers(root);
+    sdk = root.createScope();
+  });
+
+  afterEach(async () => {
+    try {
+      await sdk.clearExamples();
+    } finally {
+      sdk.close();
+      await disconnectAllConsumers(root);
+    }
+  });
 
   afterAll(async () => {
     if (server) {
@@ -46,15 +71,14 @@ describe('Async API Integration', () => {
   Then the consumer receives it
   */
   it('should push an instant broadcast message', async () => {
-    const consumer = await connectAsyncConsumer(server.baseUrl, CHANNEL);
+    await withAsyncConsumer(server.baseUrl, CHANNEL, async (consumer) => {
+      await sdk.asyncChannel(CHANNEL).push({ kind: 'instant' });
 
-    await sdk.asyncChannel(CHANNEL).push({ kind: 'instant' });
-
-    const message = await consumer.waitForMessage(
-      (m) => (m as { kind?: string }).kind === 'instant'
-    );
-    expect(message).toEqual({ kind: 'instant' });
-    consumer.close();
+      const message = await consumer.waitForMessage(
+        (m) => (m as { kind?: string }).kind === 'instant'
+      );
+      expect(message).toEqual({ kind: 'instant' });
+    });
   });
 
   /*
@@ -64,21 +88,21 @@ describe('Async API Integration', () => {
   Then the consumer receives the templated payload
   */
   it('should deliver an event-driven example after fireEvent', async () => {
-    const consumer = await connectAsyncConsumer(server.baseUrl, CHANNEL);
+    await withAsyncConsumer(server.baseUrl, CHANNEL, async (consumer) => {
+      const id = await sdk
+        .asyncChannel(CHANNEL)
+        .onEvent('order.created')
+        .push({ userName: '{$event.userName}' });
+      expectNonEmptyString(id);
 
-    const id = await sdk
-      .asyncChannel(CHANNEL)
-      .onEvent('order.created')
-      .push({ userName: '{$event.userName}' });
+      await sdk.fireEvent('order.created', { payload: { userName: 'alice' } });
 
-    await sdk.fireEvent('order.created', { payload: { userName: 'alice' } });
-
-    const message = await consumer.waitForMessage(
-      (m) => (m as { userName?: string }).userName === 'alice'
-    );
-    expect(message).toEqual({ userName: 'alice' });
-    await sdk.deleteExample(id);
-    consumer.close();
+      const message = await consumer.waitForMessage(
+        (m) => (m as { userName?: string }).userName === 'alice'
+      );
+      expect(message).toEqual({ userName: 'alice' });
+      await sdk.deleteExample(id);
+    });
   });
 
   /*
@@ -88,20 +112,20 @@ describe('Async API Integration', () => {
   Then the payload is delivered after the delay
   */
   it('should deliver a delayed event example', async () => {
-    const consumer = await connectAsyncConsumer(server.baseUrl, CHANNEL);
+    await withAsyncConsumer(server.baseUrl, CHANNEL, async (consumer) => {
+      const id = await sdk.asyncChannel(CHANNEL).onEvent('notice').withDelay('50ms').pushOnce({
+        note: 'delayed',
+      });
+      expectNonEmptyString(id);
 
-    const id = await sdk.asyncChannel(CHANNEL).onEvent('notice').withDelay('50ms').pushOnce({
-      note: 'delayed',
+      await sdk.fireEvent('notice', { payload: {} });
+
+      const message = await consumer.waitForMessage(
+        (m) => (m as { note?: string }).note === 'delayed'
+      );
+      expect(message).toEqual({ note: 'delayed' });
+      await sdk.deleteExample(id);
     });
-
-    await sdk.fireEvent('notice', { payload: {} });
-
-    const message = await consumer.waitForMessage(
-      (m) => (m as { note?: string }).note === 'delayed'
-    );
-    expect(message).toEqual({ note: 'delayed' });
-    await sdk.deleteExample(id);
-    consumer.close();
   });
 
   /*
@@ -111,25 +135,24 @@ describe('Async API Integration', () => {
   Then the periodic delivery stops
   */
   it('should stop interval delivery on deleteExample', async () => {
-    const consumer = await connectAsyncConsumer(server.baseUrl, CHANNEL);
+    await withAsyncConsumer(server.baseUrl, CHANNEL, async (consumer) => {
+      const id = await sdk
+        .asyncChannel(CHANNEL)
+        .onInterval('250ms')
+        .push({ tick: 't' }, { ttl: '30s' });
+      expectNonEmptyString(id);
 
-    const id = await sdk
-      .asyncChannel(CHANNEL)
-      .onInterval('100ms')
-      .push({ tick: 't' }, { ttl: '30s' });
+      await consumer.waitForMessage((m) => (m as { tick?: string }).tick === 't');
+      expect(consumer.messages()).toHaveLength(1);
 
-    await consumer.waitForMessage((m) => (m as { tick?: string }).tick === 't');
-    const before = consumer.messages().length;
-
-    await sdk.deleteExample(id);
-    await expectNoViolation(
-      () => consumer.messages().length > before + 1,
-      'Interval delivery continued after deleteExample',
-      400
-    );
-
-    expect(consumer.messages().length).toBeLessThanOrEqual(before + 1);
-    consumer.close();
+      await sdk.deleteExample(id);
+      await expectNoViolation(
+        () => consumer.messages().length > 1,
+        'Interval delivery continued after deleteExample',
+        350
+      );
+      expect(consumer.messages()).toHaveLength(1);
+    });
   });
 
   /*
@@ -139,17 +162,15 @@ describe('Async API Integration', () => {
   Then the targeted consumer receives the message
   */
   it('should list consumers and push to one of them', async () => {
-    const consumer = await connectAsyncConsumer(server.baseUrl, CHANNEL);
+    await withAsyncConsumer(server.baseUrl, CHANNEL, async (consumer) => {
+      const target = await waitForSingleConsumer(() => sdk.asyncChannel(CHANNEL).getConsumerList());
+      expectNonEmptyString(target.connectionId);
 
-    const list = await sdk.asyncChannel(CHANNEL).getConsumerList();
-    expect(list.length).toBeGreaterThanOrEqual(1);
+      await target.push({ dm: true });
 
-    const target = list.at(-1) as NonNullable<(typeof list)[number]>;
-    await target.push({ dm: true });
-
-    const message = await consumer.waitForMessage((m) => (m as { dm?: boolean }).dm === true);
-    expect(message).toEqual({ dm: true });
-    consumer.close();
+      const message = await consumer.waitForMessage((m) => (m as { dm?: boolean }).dm === true);
+      expect(message).toEqual({ dm: true });
+    });
   });
 
   /*
@@ -159,18 +180,45 @@ describe('Async API Integration', () => {
   Then the consumer leaves the connection list
   */
   it('should force-disconnect a consumer', async () => {
-    const consumer = await connectAsyncConsumer(server.baseUrl, CHANNEL);
+    await withAsyncConsumer(server.baseUrl, CHANNEL, async (consumer) => {
+      const target = await waitForSingleConsumer(() => sdk.getConsumerList(CHANNEL));
 
-    const list = await sdk.getConsumerList(CHANNEL);
-    const target = list.find((c) => c.connectionId) as NonNullable<(typeof list)[number]>;
+      await target.disconnect({ abrupt: true });
 
-    await target.disconnect({ abrupt: true });
-
-    await waitFor(async () => {
-      const remaining = await sdk.getConsumerList(CHANNEL);
-      return remaining.some((c) => c.connectionId === target.connectionId) ? undefined : true;
+      await waitFor(async () => {
+        const remaining = await sdk.getConsumerList(CHANNEL);
+        return remaining.length === 0 ? true : undefined;
+      });
+      await consumer.waitForClose();
     });
-    consumer.close();
+  });
+
+  /*
+  Scenario: Pushing to a channel and disconnecting a consumer through SDK methods
+  Given one connected consumer
+  When the SDK pushes a targeted message and disconnects the consumer
+  Then the consumer receives the message, its socket closes, and it leaves the list
+  */
+  it('should push to a channel and disconnect a consumer via SDK methods', async () => {
+    await withAsyncConsumer(server.baseUrl, CHANNEL, async (consumer) => {
+      const target = await waitForSingleConsumer(() => sdk.getConsumerList(CHANNEL));
+      expectNonEmptyString(target.connectionId);
+
+      await sdk.pushToChannel(CHANNEL, {
+        connectionId: target.connectionId,
+        payload: { dm: 'sdk' },
+      });
+      expect(await consumer.waitForMessage((m) => (m as { dm?: string }).dm === 'sdk')).toEqual({
+        dm: 'sdk',
+      });
+
+      await sdk.disconnectConsumer(target.connectionId, { code: 4001, reason: 'done' });
+      await consumer.waitForClose();
+      await waitFor(async () => {
+        const remaining = await sdk.getConsumerList(CHANNEL);
+        return remaining.length === 0 ? true : undefined;
+      });
+    });
   });
 
   /*
@@ -181,15 +229,18 @@ describe('Async API Integration', () => {
   */
   it('should stream event envelopes via sdk.on', async () => {
     const envelopes: Array<{ type: string; event?: { name?: string } }> = [];
-    let subscribed = false;
+    let resolveReady: (() => void) | undefined;
+    const ready = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
     const off = sdk.on('order.fired', (e) => envelopes.push(e));
     const offReady = sdk.on(
       { types: ['event', 'subscribed'], events: ['order.fired'] },
       (envelope) => {
-        if (envelope.type === 'subscribed') subscribed = true;
+        if (envelope.type === 'subscribed') resolveReady?.();
       }
     );
-    await waitFor(() => (subscribed ? true : undefined));
+    await ready;
 
     await sdk.fireEvent('order.fired', { payload: { z: 1 } });
 
@@ -208,20 +259,22 @@ describe('Async API Integration', () => {
   */
   it('should stream consumer envelopes via sdk.on', async () => {
     const envelopes: Array<{ type: string; consumer?: { action?: string } }> = [];
-    let subscribed = false;
+    let resolveReady: (() => void) | undefined;
+    const ready = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
     const off = sdk.on({ types: ['consumer', 'subscribed'] }, (envelope) => {
-      if (envelope.type === 'subscribed') subscribed = true;
+      if (envelope.type === 'subscribed') resolveReady?.();
       else envelopes.push(envelope);
     });
-    await waitFor(() => (subscribed ? true : undefined));
+    await ready;
 
-    const consumer = await connectAsyncConsumer(server.baseUrl, CHANNEL);
-
-    const envelope = await waitFor(() => envelopes[0]);
-    expect(envelope?.type).toBe('consumer');
-    expect(envelope?.consumer?.action).toBe('connected');
+    await withAsyncConsumer(server.baseUrl, CHANNEL, async () => {
+      const envelope = await waitFor(() => envelopes[0]);
+      expect(envelope?.type).toBe('consumer');
+      expect(envelope?.consumer?.action).toBe('connected');
+    });
     off();
-    consumer.close();
   });
 
   /*
@@ -248,12 +301,15 @@ describe('Async API Integration', () => {
   */
   it('should treat an empty event selector as wildcard end-to-end', async () => {
     const envelopes: Array<{ type: string; event?: { name?: string } }> = [];
-    let subscribed = false;
+    let resolveReady: (() => void) | undefined;
+    const ready = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
     const off = sdk.onEvent('', (envelope) => envelopes.push(envelope));
     const offReady = sdk.on({ types: ['event', 'subscribed'] }, (envelope) => {
-      if (envelope.type === 'subscribed') subscribed = true;
+      if (envelope.type === 'subscribed') resolveReady?.();
     });
-    await waitFor(() => (subscribed ? true : undefined));
+    await ready;
 
     await sdk.fireEvent('wildcard.empty.selector', { payload: { ok: true } });
 
@@ -272,20 +328,22 @@ describe('Async API Integration', () => {
   Then the consumer receives the reply body
   */
   it('should deliver a dynamic WS reply example', async () => {
-    const consumer = await connectAsyncConsumer(server.baseUrl, CHANNEL);
+    await withAsyncConsumer(server.baseUrl, CHANNEL, async (consumer) => {
+      const id = await sdk
+        .asyncChannel(CHANNEL)
+        .onReply()
+        .withConditions({ '{$message.payload.kind}': 'ping' })
+        .respondWithOnce({ body: { kind: 'pong' } });
+      expectNonEmptyString(id);
 
-    const id = await sdk
-      .asyncChannel(CHANNEL)
-      .onReply()
-      .withConditions({ '{$message.payload.kind}': 'ping' })
-      .respondWithOnce({ body: { kind: 'pong' } });
+      consumer.send({ kind: 'ping' });
 
-    consumer.send({ kind: 'ping' });
-
-    const message = await consumer.waitForMessage((m) => (m as { kind?: string }).kind === 'pong');
-    expect(message).toEqual({ kind: 'pong' });
-    await sdk.deleteExample(id);
-    consumer.close();
+      const message = await consumer.waitForMessage(
+        (m) => (m as { kind?: string }).kind === 'pong'
+      );
+      expect(message).toEqual({ kind: 'pong' });
+      await sdk.deleteExample(id);
+    });
   });
 
   /*
@@ -295,21 +353,21 @@ describe('Async API Integration', () => {
   Then the dynamic reply takes precedence and is delivered
   */
   it('should deliver an unconditional dynamic reply example', async () => {
-    const consumer = await connectAsyncConsumer(server.baseUrl, CHANNEL);
+    await withAsyncConsumer(server.baseUrl, CHANNEL, async (consumer) => {
+      const id = await sdk
+        .asyncChannel(CHANNEL)
+        .onReply()
+        .respondWith({ body: { kind: 'fallback' } });
+      expectNonEmptyString(id);
 
-    const id = await sdk
-      .asyncChannel(CHANNEL)
-      .onReply()
-      .respondWith({ body: { kind: 'fallback' } });
+      consumer.send({ kind: 'anything' });
 
-    consumer.send({ kind: 'anything' });
-
-    const message = await consumer.waitForMessage(
-      (m) => (m as { kind?: string }).kind === 'fallback'
-    );
-    expect(message).toEqual({ kind: 'fallback' });
-    await sdk.deleteExample(id);
-    consumer.close();
+      const message = await consumer.waitForMessage(
+        (m) => (m as { kind?: string }).kind === 'fallback'
+      );
+      expect(message).toEqual({ kind: 'fallback' });
+      await sdk.deleteExample(id);
+    });
   });
 
   /*
@@ -319,51 +377,51 @@ describe('Async API Integration', () => {
   Then only the first consumer receives the message
   */
   it('should match event data and target a connection', async () => {
-    for (const consumer of await sdk.getConsumerList(CHANNEL)) {
-      await consumer.disconnect();
-    }
-    await waitFor(async () => {
-      const remaining = await sdk.getConsumerList(CHANNEL);
-      return remaining.length === 0 ? true : undefined;
+    await withAsyncConsumer(server.baseUrl, CHANNEL, async (first) => {
+      const firstId = await waitFor(async () => {
+        const list = await sdk.getConsumerList(CHANNEL);
+        return list.length === 1 ? list[0]?.connectionId : undefined;
+      });
+      expectNonEmptyString(firstId);
+
+      const second = await connectAsyncConsumer(server.baseUrl, CHANNEL);
+      try {
+        await waitFor(async () => {
+          const list = await sdk.getConsumerList(CHANNEL);
+          return list.length === 2 ? true : undefined;
+        });
+
+        const id = await sdk
+          .asyncChannel(CHANNEL)
+          .onEvent(SDKEvent.ANY)
+          .withConditions({
+            '{$event.name}': 'targeted',
+            '{$event.parity}': { type: 'string' },
+            '{$connection.id}': '{$event.connectionId}',
+          })
+          .pushOnce({ kind: 'targeted' });
+        expectNonEmptyString(id);
+
+        await sdk.fireEvent('targeted', {
+          payload: { connectionId: firstId, parity: 'odd' },
+        });
+
+        const received = await first.waitForMessage(
+          (m) => (m as { kind?: string }).kind === 'targeted'
+        );
+        expect(received).toEqual({ kind: 'targeted' });
+        await expectNoViolation(
+          () => second.messages().length > 0,
+          'Non-targeted consumer received a message',
+          250
+        );
+        expect(second.messages()).toEqual([]);
+
+        await sdk.deleteExample(id);
+      } finally {
+        await second.close();
+      }
     });
-
-    const first = await connectAsyncConsumer(server.baseUrl, CHANNEL);
-    const firstId = await waitFor(async () => {
-      const list = await sdk.getConsumerList(CHANNEL);
-      const id = list[0]?.connectionId;
-      return id ? id : undefined;
-    });
-    expect(firstId).toBeTruthy();
-    const second = await connectAsyncConsumer(server.baseUrl, CHANNEL);
-
-    const id = await sdk
-      .asyncChannel(CHANNEL)
-      .onEvent(SDKEvent.ANY)
-      .withConditions({
-        '{$event.name}': 'targeted',
-        '{$event.parity}': { type: 'string' },
-        '{$connection.id}': '{$event.connectionId}',
-      })
-      .pushOnce({ kind: 'targeted' });
-
-    await sdk.fireEvent('targeted', {
-      payload: { connectionId: firstId, parity: 'odd' },
-    });
-
-    const received = await first.waitForMessage(
-      (m) => (m as { kind?: string }).kind === 'targeted'
-    );
-    expect(received).toEqual({ kind: 'targeted' });
-    await expectNoViolation(
-      () => second.messages().length > 0,
-      'Non-targeted consumer received a message',
-      250
-    );
-    expect(second.messages()).toEqual([]);
-
-    await sdk.deleteExample(id);
-    first.close();
-    second.close();
   });
 
   /*
@@ -374,13 +432,13 @@ describe('Async API Integration', () => {
   */
   it('should stream live push envelopes with filter object', async () => {
     const id = await sdk.asyncChannel(CHANNEL).onEvent('stream.live').push({ kind: 'streamed' });
+    expectNonEmptyString(id);
 
     const pushes: Array<{
       type: string;
       seq?: number;
       push?: { channel?: string; payload?: unknown };
     }> = [];
-    let subscribedCount = 0;
     let resolveReady: (() => void) | undefined;
     const ready = new Promise<void>((resolve) => {
       resolveReady = resolve;
@@ -388,7 +446,6 @@ describe('Async API Integration', () => {
 
     const offStream = sdk.on({ types: ['push', 'subscribed'] }, (envelope) => {
       if (envelope.type === 'subscribed') {
-        subscribedCount += 1;
         resolveReady?.();
       } else if (envelope.type === 'push') {
         pushes.push(envelope);
@@ -396,7 +453,6 @@ describe('Async API Integration', () => {
     });
 
     await ready;
-    expect(subscribedCount).toBeGreaterThanOrEqual(1);
 
     await sdk.fireEvent('stream.live', { payload: {} });
 
@@ -473,6 +529,8 @@ describe('Async API Integration', () => {
       .asyncChannel(CHANNEL)
       .onEvent('filter.channel.matched')
       .push({ kind: 'matched' });
+    expectNonEmptyString(otherId);
+    expectNonEmptyString(matchedId);
 
     await sdk.fireEvent('filter.channel.other', { payload: {} });
     await sdk.fireEvent('filter.channel.matched', { payload: {} });
@@ -485,5 +543,90 @@ describe('Async API Integration', () => {
     await sdk.deleteExample(otherId);
     await sdk.deleteExample(matchedId);
     off();
+  });
+
+  /*
+  Scenario: Delivering a dynamic reply to an AsyncAPI HTTP target
+  Given the server's HTTP-bound async channel
+  When the SDK registers a reply with protocol http and the channel receives a matching request
+  Then the dynamic status, header, and templated body are returned
+  */
+  it('should deliver a dynamic reply to an async HTTP target', async () => {
+    const id = await sdk
+      .asyncChannel(ASYNC_TEST_CHANNELS.HTTP_GREETING, 'http')
+      .onReply()
+      .withConditions({ '{$request.query.name}': 'ada' })
+      .respondWith({
+        code: 201,
+        headers: { 'x-reply-kind': 'dynamic' },
+        body: { greeting: '{$request.query.name}' },
+      });
+    expectNonEmptyString(id);
+
+    const response = await fetch(`${server.baseUrl}${ASYNC_TEST_CHANNELS.HTTP_GREETING}?name=ada`);
+    expect(response.status).toBe(201);
+    expect(response.headers.get('x-reply-kind')).toBe('dynamic');
+    expect(await response.json()).toEqual({ greeting: 'ada' });
+    await sdk.deleteExample(id);
+  });
+});
+
+describe('Async SignalR target integration', () => {
+  let server: Awaited<ReturnType<typeof startOASMockServer>>;
+  let sdk: MockSDK;
+
+  beforeAll(async () => {
+    server = await startOASMockServer({
+      apiSpec: TEST_CONSTANTS.SIGNALR_API_SPEC_PATH,
+      prefix: TEST_PREFIXES.ASYNC,
+    });
+    sdk = new MockSDK(server.baseUrl);
+  }, DEFAULT_TIMEOUTS.SERVER_START);
+
+  afterAll(async () => {
+    sdk?.close();
+    if (server) {
+      await server.stop();
+    }
+  }, DEFAULT_TIMEOUTS.SERVER_STOP);
+
+  /*
+  Scenario: Listing and pushing to a SignalR consumer target
+  Given a connected SignalR stream consumer on a prefixed hub channel
+  When the SDK binds the channel with protocol signalr and pushes a message
+  Then the consumer is listed with its hub path and receives static and pushed items
+  */
+  it('should list and push to a SignalR target', async () => {
+    const consumer = await connectSignalRConsumer(
+      server.baseUrl,
+      SIGNALR_TEST.HUB_PATH,
+      SIGNALR_TEST.STREAM_TARGET
+    );
+    try {
+      expect(
+        await consumer.waitForItem((item) => (item as { kind?: string }).kind === 'initial')
+      ).toEqual({ kind: 'initial' });
+
+      const channel = sdk.asyncChannel(SIGNALR_TEST.CHANNEL, 'signalr');
+      const target = await waitForSingleConsumer(() => channel.getConsumerList());
+      expect(target).toMatchObject({
+        connectionId: consumer.connectionId,
+        channel: SIGNALR_TEST.CHANNEL,
+        protocol: 'signalr',
+        path: SIGNALR_TEST.HUB_PATH,
+      });
+
+      await channel.push({ kind: 'signalr-push' });
+      expect(
+        await consumer.waitForItem((item) => (item as { kind?: string }).kind === 'signalr-push')
+      ).toEqual({ kind: 'signalr-push' });
+    } finally {
+      await consumer.close();
+    }
+
+    await waitFor(async () => {
+      const remaining = await sdk.getConsumerList(SIGNALR_TEST.CHANNEL);
+      return remaining.length === 0 ? true : undefined;
+    });
   });
 });

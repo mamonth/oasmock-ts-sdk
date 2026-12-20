@@ -18,27 +18,19 @@ import {
   TYPE_SCRIPT,
   TYPES_ARTIFACT,
 } from './_shared/build';
-import { DEFAULT_TIMEOUTS } from './_shared/constants';
-
-const PUBLIC_EXPORTS = [
-  'ManagementStream',
-  'MockSDK',
-  'MockSDKAsyncChannel',
-  'MockSDKAsyncEventExample',
-  'MockSDKAsyncExample',
-  'MockSDKAsyncReplyExample',
-  'MockSDKConsumer',
-  'MockSDKRequest',
-  'OASMockApiError',
-  'OASMockValidationError',
-  'SDKEvent',
-];
+import {
+  DEFAULT_OASMOCK_URL,
+  DEFAULT_TIMEOUTS,
+  PUBLIC_RUNTIME_EXPORTS,
+  PUBLIC_TYPE_EXPORTS,
+} from './_shared/constants';
 
 interface LoadResult {
   keys: string[];
   mockSdkType: string;
   mockSdkRequestType: string;
   canOnRequest: boolean;
+  sdkEventValues: string[];
 }
 
 const PACKAGE_CONSUMER_FORMATS = [
@@ -65,81 +57,16 @@ const PACKAGE_CONSUMER_CASES: ReadonlyArray<readonly [string, string, string, st
     )
   );
 
+const CONSUMER_RUNTIME_IMPORTS = PUBLIC_RUNTIME_EXPORTS.map((name) => `  ${name},`).join('\n');
+const CONSUMER_TYPE_IMPORTS = PUBLIC_TYPE_EXPORTS.map((name) => `  type ${name},`).join('\n');
+
 const CONSUMER_SOURCE = `import {
-  ManagementStream,
-  MockSDK,
-  MockSDKAsyncChannel,
-  MockSDKAsyncEventExample,
-  MockSDKAsyncExample,
-  MockSDKAsyncReplyExample,
-  MockSDKConsumer,
-  MockSDKRequest,
-  OASMockApiError,
-  OASMockValidationError,
-  SDKEvent,
-  type CookieRecord,
-  type HeaderRecord,
-  type IAsyncChannel,
-  type IAsyncEventExample,
-  type IAsyncExample,
-  type IAsyncExampleRequest,
-  type IAsyncPushOptions,
-  type IAsyncReplyExample,
-  type IAsyncReplyResponse,
-  type IClearExamplesOptions,
-  type IConsumer,
-  type IConsumerEnvelope,
-  type IConsumerStream,
-  type IDisconnectOptions,
-  type IEventEnvelope,
-  type IExampleCleanupResult,
-  type IExampleEnvelope,
-  type IExampleIds,
-  type IFireEventOptions,
-  type IGetRequestHistoryOptions,
-  type IManageEnvelope,
-  type IMockSDKOptions,
-  type IPushEnvelope,
-  type IPushMessageOptions,
-  type IRequestConditions,
-  type IRequestEnvelope,
-  type IRequestHistoryItem,
-  type IResponseData,
-  type IResponseEnvelope,
-  type IScheduleEnvelope,
-  type IStateApi,
-  type IStreamDebugRecord,
-  type IStreamEnvelopeMap,
-  type IStreamFilters,
-  type ISubscribedEnvelope,
-  type TAsyncConditions,
-  type TAsyncProtocol,
-  type TConsumerProtocol,
-  type TDropKind,
-  type TDuration,
-  type TDurationMs,
-  type TDurationSec,
-  type TDurationString,
-  type THistoryDirection,
-  type THistoryMethod,
-  type TMethod,
-  type TProtocol,
-  type TStateMap,
-  type TStateOperator,
-  type TStateSnapshot,
-  type TStateValues,
-  type TStateWriteValue,
-  type TStreamDebugLogger,
-  type TStreamDebugReason,
-  type TStreamHostType,
-  type TWebSocketFactory,
-  type Unsubscribe,
-  type URLSearchParamsInit,
-  type WebSocketLike,
+${CONSUMER_RUNTIME_IMPORTS}
+${CONSUMER_TYPE_IMPORTS}
 } from 'oasmock-sdk';
 
 const options: IMockSDKOptions = {};
-const sdk = new MockSDK('http://localhost:19191', options);
+const sdk = new MockSDK('${DEFAULT_OASMOCK_URL}', options);
 const method: TMethod = 'GET';
 const protocol: TProtocol = 'http';
 const historyMethod: THistoryMethod = 'async';
@@ -153,6 +80,31 @@ const clearOptions: IClearExamplesOptions = { batchSize: 4, timeout: '10s' };
 const delay: TDurationString | TDurationMs = '250ms';
 const ttl: TDurationString | TDurationSec = 30;
 const legacyDuration: TDuration = delay;
+const conditionType: TConditionType = 'query';
+const legacyConditionType: ConditionType = conditionType;
+const apiErrorOptions: IOASMockApiErrorOptions = { message: 'api-error', exampleId: 'ex-1' };
+const validationErrorOptions: IOASMockValidationErrorOptions = { message: 'validation-error' };
+const trigger: AsyncTrigger = { kind: 'event', name: 'user.created' };
+const consumerActions: IConsumerActions = {
+  disconnectConsumer: async () => {},
+  pushToChannel: async () => {},
+};
+const consumerInit: IMockSDKConsumerInit = {
+  sdk: consumerActions,
+  connectionId: 'conn-1',
+  channel: '/orders',
+};
+const exampleRegistrar: IExampleRegistrar = sdk;
+const asyncExampleRegistrar: IAsyncExampleRegistrar = sdk;
+const asyncChannelActions: IAsyncChannelActions = {
+  addAsyncExample: (params) => sdk.addAsyncExample(params),
+  pushToChannel: (channel, pushOptions) => sdk.pushToChannel(channel, pushOptions),
+  getConsumerList: (channel) => sdk.getConsumerList(channel),
+};
+const consumer = new MockSDKConsumer(consumerInit);
+const asyncChannel = new MockSDKAsyncChannel(asyncChannelActions, '/orders', 'ws');
+const asyncExample = new MockSDKAsyncExample(asyncExampleRegistrar, '/orders', 'ws', trigger);
+const requestFromRegistrar = new MockSDKRequest(exampleRegistrar, { path: '/orders' });
 const unsubscribe: Unsubscribe = sdk.on(filters, () => {});
 unsubscribe();
 void [
@@ -173,6 +125,14 @@ void [
   responseData,
   historyItem,
   eventName,
+  conditionType,
+  legacyConditionType,
+  apiErrorOptions,
+  validationErrorOptions,
+  consumer,
+  asyncChannel,
+  asyncExample,
+  requestFromRegistrar,
 ];
 `;
 
@@ -276,7 +236,8 @@ function probeScript(loadLine: string): string {
     '  keys: Object.keys(m).sort(),',
     '  mockSdkType: typeof m.MockSDK,',
     '  mockSdkRequestType: typeof m.MockSDKRequest,',
-    '  canOnRequest: typeof new m.MockSDK("http://localhost:19191").onRequest === "function",',
+    `  canOnRequest: typeof new m.MockSDK("${DEFAULT_OASMOCK_URL}").onRequest === "function",`,
+    '  sdkEventValues: [m.SDKEvent.CONNECT, m.SDKEvent.RECEIVE, m.SDKEvent.ANY],',
     '}));',
   ].join('\n');
 }
@@ -303,10 +264,11 @@ async function loadViaCjs(): Promise<LoadResult> {
 
 function expectPublicApi(result: LoadResult): void {
   expect(result).toEqual({
-    keys: PUBLIC_EXPORTS,
+    keys: [...PUBLIC_RUNTIME_EXPORTS].sort(),
     mockSdkType: 'function',
     mockSdkRequestType: 'function',
     canOnRequest: true,
+    sdkEventValues: ['connect', 'receive', '*'],
   });
 }
 

@@ -620,6 +620,30 @@ type URLSearchParamsInit =
 
 The semantics of `once`, `validate`, `ttl`, `code`, and conditions mirror the server's [`AddExampleRequest`](https://github.com/mamonth/oasmock/blob/main/api/openapi.yaml).
 
+### Low-level construction types
+
+The low-level classes `MockSDKAsyncChannel`, `MockSDKAsyncExample`,
+`MockSDKAsyncEventExample`, `MockSDKAsyncReplyExample`, `MockSDKConsumer`, and
+`ManagementStream` are exported for backward compatibility. Direct construction
+remains low-level and unsupported for most callers; prefer the `MockSDK` factory
+methods (`asyncChannel()`, `getConsumerList()`, `onEvent()`, `onType()`, `on()`,
+etc.).
+
+Their constructor dependency and init types are exported from the package root
+so callers can construct these classes without unsafe casts:
+
+- `IConsumerActions` — actions port used by `MockSDKConsumer`
+- `IAsyncExampleRegistrar` — registrar port used by async example builders
+- `IAsyncChannelActions` — actions port used by `MockSDKAsyncChannel`
+- `IExampleRegistrar` — registrar port used by `MockSDKRequest`
+- `IMockSDKConsumerInit` — options-object init accepted by `MockSDKConsumer`
+- `AsyncTrigger` — trigger discriminated union accepted by
+  `MockSDKAsyncExample` / `MockSDKAsyncEventExample`
+
+`ManagementStream` takes `url: string`, `wsFactory: TWebSocketFactory`, and the
+optional `onError` / `onDebug` hooks (using the already-exported
+`TStreamDebugLogger` type).
+
 ## Error Handling
 
 SDK methods reject with typed errors:

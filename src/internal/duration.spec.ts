@@ -7,6 +7,7 @@ Then convert with correct units or throw for invalid input
 
 import { describe, expect, it } from 'vitest';
 import { OASMockValidationError } from '../errors';
+import { captureError } from '../test-support/errors';
 import {
   parseDurationToMs,
   parseDurationToSeconds,
@@ -15,6 +16,17 @@ import {
   resolveIntervalMs,
   resolveTtlSeconds,
 } from './duration';
+
+const INVALID_DELAY = 'Invalid delay';
+const INVALID_DURATION = 'Invalid duration';
+const INVALID_INTERVAL = 'Invalid interval';
+
+function expectDurationError(fn: () => unknown, message: string): void {
+  const error = captureError<OASMockValidationError>(fn);
+
+  expect(error).toBeInstanceOf(OASMockValidationError);
+  expect(error.message).toContain(message);
+}
 
 describe('parseDurationToMs', () => {
   /*
@@ -43,10 +55,12 @@ describe('parseDurationToMs', () => {
   When parseDurationToMs is called
   Then returns the milliseconds equivalent
   */
-  it('should parse minutes, hours, and days', () => {
-    expect(parseDurationToMs('2m')).toBe(120000);
-    expect(parseDurationToMs('1h')).toBe(3600000);
-    expect(parseDurationToMs('1d')).toBe(86400000);
+  it.each([
+    ['2m', 120000],
+    ['1h', 3600000],
+    ['1d', 86400000],
+  ])('should parse %s to %s milliseconds', (value, expected) => {
+    expect(parseDurationToMs(value)).toBe(expected);
   });
 
   /*
@@ -66,7 +80,7 @@ describe('parseDurationToMs', () => {
   Then throws an informative error
   */
   it('should throw for invalid strings', () => {
-    expect(() => parseDurationToMs('soon')).toThrow('Invalid duration: soon');
+    expectDurationError(() => parseDurationToMs('soon'), 'Invalid duration: soon');
   });
 
   /*
@@ -76,7 +90,7 @@ describe('parseDurationToMs', () => {
   Then throws
   */
   it('should throw for negative numbers', () => {
-    expect(() => parseDurationToMs(-1)).toThrow('Invalid duration: -1');
+    expectDurationError(() => parseDurationToMs(-1), 'Invalid duration: -1');
   });
 
   /*
@@ -145,13 +159,15 @@ describe('resolveDelayMs', () => {
   When resolveDelayMs is called
   Then returns whole milliseconds within bounds
   */
-  it('should resolve valid delays', () => {
-    expect(resolveDelayMs(0)).toBe(0);
-    expect(resolveDelayMs(1500)).toBe(1500);
-    expect(resolveDelayMs('1500ms')).toBe(1500);
-    expect(resolveDelayMs('2s')).toBe(2000);
-    expect(resolveDelayMs('1m')).toBe(60000);
-    expect(resolveDelayMs('0.1s')).toBe(100);
+  it.each<[number | string, number]>([
+    [0, 0],
+    [1500, 1500],
+    ['1500ms', 1500],
+    ['2s', 2000],
+    ['1m', 60000],
+    ['0.1s', 100],
+  ])('should resolve delay %s to %s milliseconds', (value, expected) => {
+    expect(resolveDelayMs(value)).toBe(expected);
   });
 
   /*
@@ -160,9 +176,11 @@ describe('resolveDelayMs', () => {
   When resolveDelayMs is called
   Then rounds to the nearest whole millisecond
   */
-  it('should round duration strings to whole milliseconds', () => {
-    expect(resolveDelayMs('1.5ms')).toBe(2);
-    expect(resolveDelayMs('0.4ms')).toBe(0);
+  it.each([
+    ['1.5ms', 2],
+    ['0.4ms', 0],
+  ])('should round delay duration %s to %s milliseconds', (value, expected) => {
+    expect(resolveDelayMs(value)).toBe(expected);
   });
 
   /*
@@ -171,11 +189,13 @@ describe('resolveDelayMs', () => {
   When resolveDelayMs is called
   Then throws
   */
-  it('should reject invalid delays', () => {
-    expect(() => resolveDelayMs(1.5)).toThrow('Invalid delay');
-    expect(() => resolveDelayMs(-1)).toThrow('Invalid delay');
-    expect(() => resolveDelayMs(86_400_001)).toThrow('Invalid delay');
-    expect(() => resolveDelayMs('1h30s')).toThrow('Invalid duration');
+  it.each<[number | string, string]>([
+    [1.5, INVALID_DELAY],
+    [-1, INVALID_DELAY],
+    [86_400_001, INVALID_DELAY],
+    ['1h30s', INVALID_DURATION],
+  ])('should reject invalid delay %s', (value, message) => {
+    expectDurationError(() => resolveDelayMs(value), message);
   });
 });
 
@@ -186,10 +206,12 @@ describe('resolveDeliveryDelayMs', () => {
   When resolveDeliveryDelayMs is called
   Then returns whole milliseconds without a 24h upper bound
   */
-  it('should resolve non-negative delays beyond 24h', () => {
-    expect(resolveDeliveryDelayMs(0)).toBe(0);
-    expect(resolveDeliveryDelayMs(86_400_001)).toBe(86_400_001);
-    expect(resolveDeliveryDelayMs('25h')).toBe(90_000_000);
+  it.each<[number | string, number]>([
+    [0, 0],
+    [86_400_001, 86_400_001],
+    ['25h', 90_000_000],
+  ])('should resolve delivery delay %s to %s milliseconds', (value, expected) => {
+    expect(resolveDeliveryDelayMs(value)).toBe(expected);
   });
 
   /*
@@ -211,9 +233,11 @@ describe('resolveDeliveryDelayMs', () => {
   When resolveDeliveryDelayMs is called
   Then rounds to the nearest whole millisecond
   */
-  it('should round duration strings to whole milliseconds', () => {
-    expect(resolveDeliveryDelayMs('1.5ms')).toBe(2);
-    expect(resolveDeliveryDelayMs('0.4ms')).toBe(0);
+  it.each([
+    ['1.5ms', 2],
+    ['0.4ms', 0],
+  ])('should round delivery duration %s to %s milliseconds', (value, expected) => {
+    expect(resolveDeliveryDelayMs(value)).toBe(expected);
   });
 
   /*
@@ -222,11 +246,13 @@ describe('resolveDeliveryDelayMs', () => {
   When resolveDeliveryDelayMs is called
   Then throws
   */
-  it('should reject invalid delivery delays', () => {
-    expect(() => resolveDeliveryDelayMs(1.5)).toThrow('Invalid delay');
-    expect(() => resolveDeliveryDelayMs(-1)).toThrow('Invalid delay');
-    expect(() => resolveDeliveryDelayMs(Number.POSITIVE_INFINITY)).toThrow('Invalid delay');
-    expect(() => resolveDeliveryDelayMs('soon')).toThrow('Invalid duration');
+  it.each<[number | string, string]>([
+    [1.5, INVALID_DELAY],
+    [-1, INVALID_DELAY],
+    [Number.POSITIVE_INFINITY, INVALID_DELAY],
+    ['soon', INVALID_DURATION],
+  ])('should reject invalid delivery delay %s', (value, message) => {
+    expectDurationError(() => resolveDeliveryDelayMs(value), message);
   });
 });
 
@@ -237,9 +263,11 @@ describe('resolveIntervalMs', () => {
   When resolveIntervalMs is called
   Then returns the interval
   */
-  it('should resolve valid intervals', () => {
-    expect(resolveIntervalMs(1)).toBe(1);
-    expect(resolveIntervalMs('1s')).toBe(1000);
+  it.each<[number | string, number]>([
+    [1, 1],
+    ['1s', 1000],
+  ])('should resolve interval %s to %s milliseconds', (value, expected) => {
+    expect(resolveIntervalMs(value)).toBe(expected);
   });
 
   /*
@@ -248,10 +276,12 @@ describe('resolveIntervalMs', () => {
   When resolveIntervalMs is called
   Then throws
   */
-  it('should reject invalid intervals', () => {
-    expect(() => resolveIntervalMs(0)).toThrow('Invalid interval');
-    expect(() => resolveIntervalMs(1.5)).toThrow('Invalid interval');
-    expect(() => resolveIntervalMs('1.5ms')).toThrow('Invalid interval');
+  it.each<[number | string]>([
+    [0],
+    [1.5],
+    ['1.5ms'],
+  ])('should reject invalid interval %s', (value) => {
+    expectDurationError(() => resolveIntervalMs(value), INVALID_INTERVAL);
   });
 });
 
@@ -283,7 +313,7 @@ describe('resolveTtlSeconds', () => {
   Then throws because ttl must be whole seconds
   */
   it('should throw for sub-second ttl', () => {
-    expect(() => resolveTtlSeconds('500ms')).toThrow('ttl must be a whole number of seconds');
+    expectDurationError(() => resolveTtlSeconds('500ms'), 'ttl must be a whole number of seconds');
   });
 });
 
@@ -325,6 +355,8 @@ describe('duration boundaries', () => {
     ['fractional ttl', () => resolveTtlSeconds(1.5)],
     ['fractional negative ttl', () => resolveTtlSeconds(-1.5)],
   ])('should reject %s', (_name, call) => {
-    expect(call).toThrow(OASMockValidationError);
+    const error = captureError<OASMockValidationError>(call);
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
   });
 });

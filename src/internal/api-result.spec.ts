@@ -7,6 +7,7 @@ Then success semantics and OASMockApiError metadata are consistent
 
 import { describe, expect, it } from 'vitest';
 import { OASMockApiError } from '../errors';
+import { captureError } from '../test-support/errors';
 import {
   apiErrorFromResult,
   assertActionSuccess,
@@ -71,13 +72,12 @@ describe('assertActionSuccess', () => {
     ['primitive', 'ok'],
     ['undefined', undefined],
   ])('should reject %s', (_name, response) => {
-    expect(() => assertActionSuccess(response, 'Failed to act')).toThrow(OASMockApiError);
-    expect(() => assertActionSuccess(response, 'Failed to act')).toThrow('Failed to act');
-    try {
-      assertActionSuccess(response, 'Failed to act');
-    } catch (error) {
-      expect(error).toMatchObject({ details: response });
-    }
+    const error = captureError<OASMockApiError>(() =>
+      assertActionSuccess(response, 'Failed to act')
+    );
+
+    expect(error).toBeInstanceOf(OASMockApiError);
+    expect(error).toMatchObject({ message: 'Failed to act', details: response });
   });
 });
 
@@ -131,9 +131,17 @@ describe('assertNoApiError', () => {
   Then throws OASMockApiError with that metadata
   */
   it('should throw for a result with an error', () => {
-    expect(() =>
+    const error = captureError<OASMockApiError>(() =>
       assertNoApiError({ error: { error: 'boom' }, response: { status: 500 } }, 'Fallback')
-    ).toThrow(OASMockApiError);
+    );
+
+    expect(error).toBeInstanceOf(OASMockApiError);
+    expect(error).toMatchObject({
+      message: 'boom',
+      status: 500,
+      details: { error: 'boom' },
+      cause: { error: 'boom' },
+    });
   });
 });
 

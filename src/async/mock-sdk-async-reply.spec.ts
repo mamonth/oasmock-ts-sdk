@@ -7,21 +7,54 @@ Then addAsyncExample is called with mapped AsyncAPI reply parameters
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { OASMockValidationError } from '../errors';
-import type { IAsyncExampleRegistrar } from '../internal/ports';
+import type { IAsyncExampleRegistrar } from '../index';
 import { MockSDK } from '../mock-sdk';
-import type { TAsyncConditions, TDropKind } from '../types';
+import { captureError, captureRejection } from '../test-support/errors';
+import type { IAsyncReplyExample, TAsyncConditions, TAsyncProtocol } from '../types';
 import { MockSDKAsyncReplyExample } from './mock-sdk-async-reply';
+
+const CHANNEL = '/schema/user/updates';
+const BASE_URL = 'http://localhost:19191';
 
 const mockAddAsyncExample = vi.fn<IAsyncExampleRegistrar['addAsyncExample']>();
 const mockSdk: IAsyncExampleRegistrar = { addAsyncExample: mockAddAsyncExample };
 
 beforeEach(() => {
-  mockAddAsyncExample.mockClear();
+  mockAddAsyncExample.mockReset();
   mockAddAsyncExample.mockResolvedValue('reply-1');
 });
 
-function replyExample(protocol: 'ws' | 'http' | 'signalr' = 'ws'): MockSDKAsyncReplyExample {
-  return new MockSDKAsyncReplyExample(mockSdk, '/schema/user/updates', protocol);
+function replyExample(protocol: TAsyncProtocol = 'ws'): MockSDKAsyncReplyExample {
+  return new MockSDKAsyncReplyExample(mockSdk, CHANNEL, protocol);
+}
+
+function respondWithInvalid(example: IAsyncReplyExample, data: unknown): Promise<string> {
+  // @ts-expect-error intentionally malformed runtime response data
+  return example.respondWith(data);
+}
+
+function respondWithOnceInvalid(example: IAsyncReplyExample, data: unknown): Promise<string> {
+  // @ts-expect-error intentionally malformed runtime response data
+  return example.respondWithOnce(data);
+}
+
+function constructReplyExample(
+  sdk: unknown,
+  channel: unknown,
+  protocol: unknown
+): MockSDKAsyncReplyExample {
+  // @ts-expect-error intentionally invalid runtime constructor inputs
+  return new MockSDKAsyncReplyExample(sdk, channel, protocol);
+}
+
+function createRealReplyExample(protocol: TAsyncProtocol = 'ws'): {
+  example: IAsyncReplyExample;
+  fetchMock: ReturnType<typeof vi.fn<typeof fetch>>;
+} {
+  const fetchMock = vi.fn<typeof fetch>();
+  const sdk = new MockSDK(BASE_URL, { fetch: fetchMock, trackExamples: false });
+  const example = sdk.asyncChannel(CHANNEL, protocol).onReply();
+  return { example, fetchMock };
 }
 
 describe('MockSDKAsyncReplyExample', () => {
@@ -40,7 +73,7 @@ describe('MockSDKAsyncReplyExample', () => {
 
     expect(id).toBe('reply-1');
     expect(mockAddAsyncExample).toHaveBeenCalledWith({
-      channel: '/schema/user/updates',
+      channel: CHANNEL,
       protocol: 'http',
       kind: 'reply',
       conditions: undefined,
@@ -101,36 +134,6 @@ describe('MockSDKAsyncReplyExample', () => {
   });
 
   /*
-  Scenario: Deferring invalid reply delay validation to addAsyncExample
-  Given a reply builder configured with an invalid delay duration
-  When withDelay is called and then respondWith is attempted
-  Then withDelay does not throw and the raw delay is forwarded for shared validation
-  */
-  it('should defer invalid delay validation to addAsyncExample', async () => {
-    const example = replyExample();
-    expect(() => example.withDelay('soon')).not.toThrow();
-
-    await example.respondWith({ body: {} });
-
-    expect(mockAddAsyncExample).toHaveBeenCalledWith(expect.objectContaining({ delay: 'soon' }));
-  });
-
-  /*
-  Scenario: Deferring invalid reply drop validation to addAsyncExample
-  Given a reply builder configured with an unsupported drop kind
-  When withDrop is called and then respondWithOnce is attempted
-  Then withDrop does not throw and the raw drop is forwarded for shared validation
-  */
-  it('should defer invalid drop validation to addAsyncExample', async () => {
-    const example = replyExample();
-    expect(() => example.withDrop('invalid' as TDropKind)).not.toThrow();
-
-    await example.respondWithOnce({ body: {} });
-
-    expect(mockAddAsyncExample).toHaveBeenCalledWith(expect.objectContaining({ drop: 'invalid' }));
-  });
-
-  /*
   Scenario: Reply response data contributes only response fields and options
   Given response data with code, headers, body, once, ttl, and validate
   When respondWith is called
@@ -159,22 +162,6 @@ describe('MockSDKAsyncReplyExample', () => {
       })
     );
   });
-
-  /*
-  Scenario: Forwarding reply conditions for shared validation
-  Given reply builders with connection, literal-only, or event conditions
-  When respondWith is called
-  Then the raw conditions are passed to addAsyncExample
-  */
-  it.each<[string, 'ws' | 'http', TAsyncConditions]>([
-    ['connection on HTTP', 'http', { '{$request.body.id}': '1', '{$connection.id}': 'c1' }],
-    ['literal-only', 'ws', { static: 'value' }],
-    ['event context', 'ws', { '{$event.name}': 'x' }],
-  ])('should forward %s conditions to addAsyncExample', async (_name, protocol, conditions) => {
-    await replyExample(protocol).withConditions(conditions).respondWith({ body: {} });
-
-    expect(mockAddAsyncExample).toHaveBeenCalledWith(expect.objectContaining({ conditions }));
-  });
 });
 
 describe('MockSDKAsyncReplyExample validation', () => {
@@ -189,12 +176,13 @@ describe('MockSDKAsyncReplyExample validation', () => {
     ['array', []],
     ['string', 'conditions'],
   ])('withConditions should reject %s', (_name, conditions) => {
-    const example = replyExample();
+    const error = captureError<Error>(() => {
+      // @ts-expect-error intentionally malformed runtime conditions
+      return replyExample().withConditions(conditions);
+    });
 
-    expect(() => example.withConditions(conditions as never)).toThrow(OASMockValidationError);
-    expect(() => example.withConditions(conditions as never)).toThrow(
-      'Async conditions must be a non-null object'
-    );
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toContain('Async conditions must be a non-null object');
   });
 
   /*
@@ -210,12 +198,17 @@ describe('MockSDKAsyncReplyExample validation', () => {
   ])('respondWith and respondWithOnce should reject %s', async (_name, responseData) => {
     const example = replyExample();
 
-    await expect(example.respondWith(responseData as never)).rejects.toBeInstanceOf(
-      OASMockValidationError
+    const respondError = await captureRejection<Error>(() =>
+      respondWithInvalid(example, responseData)
     );
-    await expect(example.respondWithOnce(responseData as never)).rejects.toBeInstanceOf(
-      OASMockValidationError
+    expect(respondError).toBeInstanceOf(OASMockValidationError);
+    expect(respondError.message).toContain('Response data must be a non-null object');
+
+    const onceError = await captureRejection<Error>(() =>
+      respondWithOnceInvalid(example, responseData)
     );
+    expect(onceError).toBeInstanceOf(OASMockValidationError);
+    expect(onceError.message).toContain('Response data must be a non-null object');
     expect(mockAddAsyncExample).not.toHaveBeenCalled();
   });
 
@@ -231,12 +224,13 @@ describe('MockSDKAsyncReplyExample validation', () => {
   ])('respondWith and respondWithOnce should reject runtime %s', async (_name, data, message) => {
     const example = replyExample();
 
-    await expect(example.respondWith(data as never)).rejects.toBeInstanceOf(OASMockValidationError);
-    await expect(example.respondWith(data as never)).rejects.toThrow(message);
-    await expect(example.respondWithOnce(data as never)).rejects.toBeInstanceOf(
-      OASMockValidationError
-    );
-    await expect(example.respondWithOnce(data as never)).rejects.toThrow(message);
+    const respondError = await captureRejection<Error>(() => respondWithInvalid(example, data));
+    expect(respondError).toBeInstanceOf(OASMockValidationError);
+    expect(respondError.message).toMatch(message);
+
+    const onceError = await captureRejection<Error>(() => respondWithOnceInvalid(example, data));
+    expect(onceError).toBeInstanceOf(OASMockValidationError);
+    expect(onceError.message).toMatch(message);
     expect(mockAddAsyncExample).not.toHaveBeenCalled();
   });
 
@@ -247,7 +241,7 @@ describe('MockSDKAsyncReplyExample validation', () => {
   Then it registers normally without rejecting
   */
   it('should treat undefined delay and drop properties as omitted', async () => {
-    const data = { body: { ok: true }, delay: undefined, drop: undefined } as never;
+    const data = { body: { ok: true }, delay: undefined, drop: undefined };
 
     await expect(replyExample().respondWith(data)).resolves.toBe('reply-1');
     expect(mockAddAsyncExample).toHaveBeenCalledWith(
@@ -256,53 +250,28 @@ describe('MockSDKAsyncReplyExample validation', () => {
   });
 
   /*
-  Scenario: Forwarding reply response code and headers to the SDK boundary
-  Given response data with an out-of-range code or malformed headers
-  When respondWith is called
-  Then the raw response fields are forwarded to addAsyncExample for shared validation
-  */
-  it.each<[string, Record<string, unknown>]>([
-    ['code below range', { code: 99, body: {} }],
-    ['code above range', { code: 600, body: {} }],
-    ['fractional code', { code: 200.5, body: {} }],
-    ['non-string header', { code: 200, headers: { x: 1 }, body: {} }],
-  ])('should forward %s response fields to addAsyncExample', async (_name, responseData) => {
-    const example = replyExample();
-
-    await example.respondWith(responseData as never);
-
-    expect(mockAddAsyncExample).toHaveBeenCalledWith(
-      expect.objectContaining({
-        code: responseData.code,
-        headers: responseData.headers,
-      })
-    );
-  });
-
-  /*
   Scenario: Rejecting invalid reply response fields through the real SDK flow
-  Given response data with an out-of-range code or malformed headers
+  Given response data with an out-of-range code, malformed headers, or invalid flags
   When respondWith is called on a real reply builder
   Then it rejects with OASMockValidationError before any HTTP request
   */
-  it.each<[string, Record<string, unknown>]>([
-    ['code below range', { code: 99, body: {} }],
-    ['code above range', { code: 600, body: {} }],
-    ['fractional code', { code: 200.5, body: {} }],
-    ['non-string header', { code: 200, headers: { x: 1 }, body: {} }],
-    ['non-boolean once', { code: 200, once: 'yes', body: {} }],
-    ['non-boolean validate', { code: 200, validate: 1, body: {} }],
-  ])('should reject %s before HTTP', async (_name, responseData) => {
-    const fetchMock = vi.fn();
-    const sdk = new MockSDK('http://localhost:19191', {
-      fetch: fetchMock as unknown as typeof fetch,
-      trackExamples: false,
-    });
-    const example = sdk.asyncChannel('/schema/user/updates').onReply();
+  it.each<[string, Record<string, unknown>, RegExp]>([
+    ['code below range', { code: 99, body: {} }, /Invalid response code: 99/],
+    ['code above range', { code: 600, body: {} }, /Invalid response code: 600/],
+    ['fractional code', { code: 200.5, body: {} }, /Invalid response code: 200\.5/],
+    [
+      'non-string header',
+      { code: 200, headers: { x: 1 }, body: {} },
+      /Invalid header value for "x"/,
+    ],
+    ['non-boolean once', { code: 200, once: 'yes', body: {} }, /once must be a boolean/],
+    ['non-boolean validate', { code: 200, validate: 1, body: {} }, /validate must be a boolean/],
+  ])('should reject %s before HTTP', async (_name, responseData, message) => {
+    const { example, fetchMock } = createRealReplyExample();
 
-    await expect(example.respondWith(responseData as never)).rejects.toBeInstanceOf(
-      OASMockValidationError
-    );
+    const error = await captureRejection<Error>(() => respondWithInvalid(example, responseData));
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toMatch(message);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -312,7 +281,7 @@ describe('MockSDKAsyncReplyExample validation', () => {
   When respondWith or respondWithOnce is called on a real builder
   Then it rejects with OASMockValidationError before any HTTP request
   */
-  it.each<[string, (example: ReturnType<typeof replyExample>) => Promise<string>, RegExp]>([
+  it.each<[string, (example: IAsyncReplyExample) => Promise<string>, RegExp]>([
     [
       'invalid delay',
       (example) => example.withDelay('soon').respondWith({ body: {} }),
@@ -320,19 +289,48 @@ describe('MockSDKAsyncReplyExample validation', () => {
     ],
     [
       'invalid drop',
-      (example) => example.withDrop('invalid' as TDropKind).respondWithOnce({ body: {} }),
+      (example) => {
+        // @ts-expect-error intentionally invalid runtime drop kind
+        return example.withDrop('invalid').respondWithOnce({ body: {} });
+      },
       /Invalid drop kind/,
     ],
   ])('should reject %s before HTTP', async (_name, call, message) => {
-    const fetchMock = vi.fn();
-    const sdk = new MockSDK('http://localhost:19191', {
-      fetch: fetchMock as unknown as typeof fetch,
-      trackExamples: false,
-    });
-    const example = new MockSDKAsyncReplyExample(sdk, '/schema/user/updates', 'ws');
+    const { example, fetchMock } = createRealReplyExample();
 
-    await expect(call(example)).rejects.toBeInstanceOf(OASMockValidationError);
-    await expect(call(example)).rejects.toThrow(message);
+    const error = await captureRejection<Error>(() => call(example));
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toMatch(message);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  /*
+  Scenario: Rejecting invalid reply conditions through the real SDK flow
+  Given reply builders with connection-on-HTTP, literal-only, or event conditions
+  When respondWith is called on a real builder
+  Then it rejects with OASMockValidationError before any HTTP request
+  */
+  it.each<[string, TAsyncProtocol, TAsyncConditions, RegExp]>([
+    [
+      'connection on HTTP',
+      'http',
+      { '{$request.body.id}': '1', '{$connection.id}': 'c1' },
+      /Connection conditions .* are not supported on HTTP targets/,
+    ],
+    ['literal-only', 'ws', { static: 'value' }, /Reply conditions must reference a reply context/],
+    [
+      'event context',
+      'ws',
+      { '{$event.name}': 'x' },
+      /Reply examples cannot use the event context/,
+    ],
+  ])('should reject %s conditions before HTTP', async (_name, protocol, conditions, message) => {
+    const { example, fetchMock } = createRealReplyExample(protocol);
+    const configured = example.withConditions(conditions);
+
+    const error = await captureRejection<Error>(() => configured.respondWith({ body: {} }));
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toMatch(message);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
@@ -344,22 +342,17 @@ describe('MockSDKAsyncReplyExample direct construction validation', () => {
   When MockSDKAsyncReplyExample is constructed directly
   Then it throws OASMockValidationError
   */
-  it.each<[string, IAsyncExampleRegistrar, string, 'ws' | 'http' | 'signalr']>([
-    ['null registrar', null as unknown as IAsyncExampleRegistrar, '/schema/user/updates', 'ws'],
-    ['empty registrar', {} as IAsyncExampleRegistrar, '/schema/user/updates', 'ws'],
-    [
-      'non-callable addAsyncExample',
-      { addAsyncExample: 'no' } as unknown as IAsyncExampleRegistrar,
-      '/schema/user/updates',
-      'ws',
-    ],
+  it.each<[string, unknown, string, unknown]>([
+    ['null registrar', null, CHANNEL, 'ws'],
+    ['empty registrar', {}, CHANNEL, 'ws'],
+    ['non-callable addAsyncExample', { addAsyncExample: 'no' }, CHANNEL, 'ws'],
     ['empty channel', mockSdk, '', 'ws'],
     ['whitespace channel', mockSdk, '   ', 'ws'],
-    ['unsupported protocol', mockSdk, '/schema/user/updates', 'ftp' as 'ws'],
+    ['unsupported protocol', mockSdk, CHANNEL, 'ftp'],
   ])('should reject %s', (_name, sdk, channel, protocol) => {
-    expect(() => new MockSDKAsyncReplyExample(sdk, channel, protocol)).toThrow(
-      OASMockValidationError
-    );
+    const error = captureError(() => constructReplyExample(sdk, channel, protocol));
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
   });
 });
 
@@ -377,26 +370,13 @@ describe('MockSDKAsyncReplyExample unknown response data keys', () => {
     const example = replyExample();
     const message = /Unknown reply response data key: "typo"\. Allowed keys: .*delay, drop/;
 
-    await expect(example.respondWith(data as never)).rejects.toBeInstanceOf(OASMockValidationError);
-    await expect(example.respondWith(data as never)).rejects.toThrow(message);
-    await expect(example.respondWithOnce(data as never)).rejects.toBeInstanceOf(
-      OASMockValidationError
-    );
-    await expect(example.respondWithOnce(data as never)).rejects.toThrow(message);
-    expect(mockAddAsyncExample).not.toHaveBeenCalled();
-  });
+    const respondError = await captureRejection<Error>(() => respondWithInvalid(example, data));
+    expect(respondError).toBeInstanceOf(OASMockValidationError);
+    expect(respondError.message).toMatch(message);
 
-  /*
-  Scenario: Preserving delay and drop guidance for reply response data
-  Given reply response data with a defined delay or drop property
-  When respondWith is called
-  Then the dedicated guidance message is still thrown
-  */
-  it.each<[string, Record<string, unknown>, RegExp]>([
-    ['delay', { body: {}, delay: '1s' }, /use withDelay\(\) instead/],
-    ['drop', { body: {}, drop: 'reset' }, /use withDrop\(\) instead/],
-  ])('should keep the dedicated %s guidance message', async (_name, data, message) => {
-    await expect(replyExample().respondWith(data as never)).rejects.toThrow(message);
+    const onceError = await captureRejection<Error>(() => respondWithOnceInvalid(example, data));
+    expect(onceError).toBeInstanceOf(OASMockValidationError);
+    expect(onceError.message).toMatch(message);
     expect(mockAddAsyncExample).not.toHaveBeenCalled();
   });
 });

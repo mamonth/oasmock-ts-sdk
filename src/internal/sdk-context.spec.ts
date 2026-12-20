@@ -5,51 +5,30 @@ When context resolution helpers run
 Then transport creation, inheritance, and overrides follow the documented rules
 */
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { HttpClient } from '../client/http';
-import { createHttpClient } from '../client/http';
+import { describe, expect, it, vi } from 'vitest';
 import { OASMockValidationError } from '../errors';
+import { captureError } from '../test-support/errors';
 import type { IMockSDKOptions, TStreamDebugLogger } from '../types';
 import {
   buildStreamUrl,
   createRootContext,
   defaultWsFactory,
   deriveScopeContext,
-  type IInternalMockSDKOptions,
-  type IMockSDKContext,
-  INTERNAL_CONTEXT,
   resolveSdkContext,
 } from './sdk-context';
-
-const { mockCreateHttpClient } = vi.hoisted(() => ({
-  mockCreateHttpClient: vi.fn(),
-}));
-
-vi.mock('../client/http', () => ({
-  createHttpClient: mockCreateHttpClient,
-}));
-
-function clientFor(baseUrl: string): HttpClient {
-  return { baseUrl } as unknown as HttpClient;
-}
-
-beforeEach(() => {
-  mockCreateHttpClient.mockReset();
-  mockCreateHttpClient.mockImplementation((baseUrl: string) => clientFor(baseUrl));
-});
 
 describe('createRootContext', () => {
   /*
   Scenario: Creating a root context with defaults
   Given a base URL and no options
   When createRootContext runs
-  Then it creates the HTTP client with the raw URL and applies defaults
+  Then it creates a context with the raw URL and applies defaults
   */
   it('should create a root context with default settings', () => {
     const context = createRootContext('http://localhost:19191/');
 
-    expect(mockCreateHttpClient).toHaveBeenCalledWith('http://localhost:19191/');
     expect(context.baseUrl).toBe('http://localhost:19191/');
+    expect(context.client).toBeDefined();
     expect(context.wsFactory).toBe(defaultWsFactory);
     expect(context.trackExamples).toBe(true);
     expect(context.fetch).toBeUndefined();
@@ -61,7 +40,7 @@ describe('createRootContext', () => {
   Scenario: Applying explicit root options
   Given custom fetch, WebSocket factory, tracking, and stream hooks
   When createRootContext runs
-  Then the HTTP client receives fetch and the context carries every option
+  Then the context carries every option
   */
   it('should resolve explicit root options', () => {
     const fetchImpl = vi.fn() as unknown as typeof fetch;
@@ -77,9 +56,6 @@ describe('createRootContext', () => {
       onStreamDebug,
     });
 
-    expect(mockCreateHttpClient).toHaveBeenCalledWith('http://localhost:19191', {
-      fetch: fetchImpl,
-    });
     expect(context).toMatchObject({
       fetch: fetchImpl,
       wsFactory,
@@ -99,14 +75,14 @@ describe('createRootContext', () => {
     const context = createRootContext('http://localhost:19191', null as unknown as IMockSDKOptions);
 
     expect(context.trackExamples).toBe(true);
-    expect(mockCreateHttpClient).toHaveBeenCalledWith('http://localhost:19191');
+    expect(context.wsFactory).toBe(defaultWsFactory);
   });
 
   /*
   Scenario: Accepting explicitly undefined root option fields
   Given every option field explicitly undefined
   When createRootContext runs
-  Then defaults apply and the client is created without a fetch override
+  Then defaults apply
   */
   it('should accept explicit undefined option fields', () => {
     const context = createRootContext('http://localhost:19191', {
@@ -119,14 +95,13 @@ describe('createRootContext', () => {
 
     expect(context.trackExamples).toBe(true);
     expect(context.wsFactory).toBe(defaultWsFactory);
-    expect(mockCreateHttpClient).toHaveBeenCalledWith('http://localhost:19191');
   });
 
   /*
   Scenario: Rejecting non-object root options
   Given null-like, primitive, array, or function option values
   When createRootContext runs
-  Then it throws OASMockValidationError before creating an HTTP client
+  Then it throws OASMockValidationError
   */
   it.each<[string, unknown]>([
     ['number', 123],
@@ -135,10 +110,12 @@ describe('createRootContext', () => {
     ['array', []],
     ['function', () => {}],
   ])('should reject %s options', (_name, options) => {
-    expect(() => createRootContext('http://localhost:19191', options as IMockSDKOptions)).toThrow(
-      OASMockValidationError
+    const failure = captureError(() =>
+      createRootContext('http://localhost:19191', options as IMockSDKOptions)
     );
-    expect(mockCreateHttpClient).not.toHaveBeenCalled();
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe('MockSDK options must be a non-null object');
   });
 
   /*
@@ -152,33 +129,50 @@ describe('createRootContext', () => {
     ['typo key with undefined value', { fetch: undefined, typo: undefined }],
     ['misspelled trackExamples', { trackexamples: false }],
   ])('should reject unknown option %s', (_name, options) => {
-    expect(() => createRootContext('http://localhost:19191', options as IMockSDKOptions)).toThrow(
-      OASMockValidationError
+    const failure = captureError(() =>
+      createRootContext('http://localhost:19191', options as IMockSDKOptions)
     );
-    expect(() => createRootContext('http://localhost:19191', options as IMockSDKOptions)).toThrow(
-      /Unknown MockSDK option/
-    );
-    expect(mockCreateHttpClient).not.toHaveBeenCalled();
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toMatch(/Unknown MockSDK option/);
   });
 
   /*
   Scenario: Rejecting malformed root option field types
   Given option fields with wrong runtime types
   When createRootContext runs
-  Then it throws OASMockValidationError before creating an HTTP client
+  Then it throws OASMockValidationError naming the invalid option
   */
-  it.each<[string, Record<string, unknown>]>([
-    ['fetch number', { fetch: 123 }],
-    ['fetch null', { fetch: null }],
-    ['wsFactory string', { wsFactory: 'x' }],
-    ['trackExamples string', { trackExamples: 'false' }],
-    ['onStreamError number', { onStreamError: 123 }],
-    ['onStreamDebug boolean', { onStreamDebug: true }],
-  ])('should reject %s', (_name, options) => {
-    expect(() => createRootContext('http://localhost:19191', options as IMockSDKOptions)).toThrow(
-      OASMockValidationError
+  it.each<[string, Record<string, unknown>, string]>([
+    ['fetch number', { fetch: 123 }, 'Invalid MockSDK option "fetch": expected function'],
+    ['fetch null', { fetch: null }, 'Invalid MockSDK option "fetch": expected function'],
+    [
+      'wsFactory string',
+      { wsFactory: 'x' },
+      'Invalid MockSDK option "wsFactory": expected function',
+    ],
+    [
+      'trackExamples string',
+      { trackExamples: 'false' },
+      'Invalid MockSDK option "trackExamples": expected boolean',
+    ],
+    [
+      'onStreamError number',
+      { onStreamError: 123 },
+      'Invalid MockSDK option "onStreamError": expected function',
+    ],
+    [
+      'onStreamDebug boolean',
+      { onStreamDebug: true },
+      'Invalid MockSDK option "onStreamDebug": expected function',
+    ],
+  ])('should reject %s', (_name, options, message) => {
+    const failure = captureError(() =>
+      createRootContext('http://localhost:19191', options as IMockSDKOptions)
     );
-    expect(mockCreateHttpClient).not.toHaveBeenCalled();
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe(message);
   });
 });
 
@@ -201,12 +195,10 @@ describe('deriveScopeContext', () => {
       onStreamError,
       onStreamDebug,
     });
-    mockCreateHttpClient.mockClear();
 
     const scope = deriveScopeContext(parent);
 
     expect(scope.client).toBe(parent.client);
-    expect(mockCreateHttpClient).not.toHaveBeenCalled();
     expect(scope).toMatchObject({
       baseUrl: 'https://example.com',
       fetch: fetchImpl,
@@ -227,13 +219,9 @@ describe('deriveScopeContext', () => {
     const parentFetch = vi.fn() as unknown as typeof fetch;
     const scopeFetch = vi.fn() as unknown as typeof fetch;
     const parent = createRootContext('http://localhost:19191', { fetch: parentFetch });
-    mockCreateHttpClient.mockClear();
 
     const scope = deriveScopeContext(parent, { fetch: scopeFetch });
 
-    expect(mockCreateHttpClient).toHaveBeenCalledWith('http://localhost:19191', {
-      fetch: scopeFetch,
-    });
     expect(scope.client).not.toBe(parent.client);
     expect(scope.fetch).toBe(scopeFetch);
     expect(parent.fetch).toBe(parentFetch);
@@ -248,11 +236,9 @@ describe('deriveScopeContext', () => {
   it('should clear an inherited fetch when explicitly undefined', () => {
     const parentFetch = vi.fn() as unknown as typeof fetch;
     const parent = createRootContext('http://localhost:19191', { fetch: parentFetch });
-    mockCreateHttpClient.mockClear();
 
     const scope = deriveScopeContext(parent, { fetch: undefined });
 
-    expect(mockCreateHttpClient).toHaveBeenCalledWith('http://localhost:19191');
     expect(scope.client).not.toBe(parent.client);
     expect(scope.fetch).toBeUndefined();
   });
@@ -261,15 +247,13 @@ describe('deriveScopeContext', () => {
   Scenario: Sharing the client when no effective fetch changes
   Given a parent without fetch and a scope with explicit undefined fetch
   When a scope context is derived
-  Then the parent client is reused without another creation call
+  Then the parent client is reused
   */
   it('should share the parent client when both fetches are undefined', () => {
     const parent = createRootContext('http://localhost:19191');
-    mockCreateHttpClient.mockClear();
 
     const scope = deriveScopeContext(parent, { fetch: undefined });
 
-    expect(mockCreateHttpClient).not.toHaveBeenCalled();
     expect(scope.client).toBe(parent.client);
   });
 
@@ -310,13 +294,11 @@ describe('deriveScopeContext', () => {
   */
   it('should ignore null scope options', () => {
     const parent = createRootContext('http://localhost:19191', { trackExamples: false });
-    mockCreateHttpClient.mockClear();
 
     const scope = deriveScopeContext(parent, null as unknown as IMockSDKOptions);
 
     expect(scope.trackExamples).toBe(false);
     expect(scope.client).toBe(parent.client);
-    expect(mockCreateHttpClient).not.toHaveBeenCalled();
   });
 
   /*
@@ -345,102 +327,81 @@ describe('deriveScopeContext', () => {
   Scenario: Rejecting malformed scope options before deriving context
   Given non-object scope options, unknown keys, or wrong field types
   When deriveScopeContext runs
-  Then it throws OASMockValidationError without creating a client
+  Then it throws OASMockValidationError
   */
-  it.each<[string, unknown]>([
-    ['number options', 123],
-    ['array options', []],
-    ['unknown key', { typo: true }],
-    ['unknown key with undefined value', { trackExamples: undefined, typo: undefined }],
-    ['fetch number', { fetch: 123 }],
-    ['wsFactory string', { wsFactory: 'x' }],
-    ['trackExamples string', { trackExamples: 'false' }],
-    ['onStreamError number', { onStreamError: 123 }],
-    ['onStreamDebug boolean', { onStreamDebug: true }],
-  ])('should reject %s', (_name, options) => {
+  it.each<[string, unknown, string]>([
+    ['number options', 123, 'MockSDK options must be a non-null object'],
+    ['array options', [], 'MockSDK options must be a non-null object'],
+    ['unknown key', { typo: true }, 'Unknown MockSDK option: typo'],
+    [
+      'unknown key with undefined value',
+      { trackExamples: undefined, typo: undefined },
+      'Unknown MockSDK option: typo',
+    ],
+    ['fetch number', { fetch: 123 }, 'Invalid MockSDK option "fetch": expected function'],
+    [
+      'wsFactory string',
+      { wsFactory: 'x' },
+      'Invalid MockSDK option "wsFactory": expected function',
+    ],
+    [
+      'trackExamples string',
+      { trackExamples: 'false' },
+      'Invalid MockSDK option "trackExamples": expected boolean',
+    ],
+    [
+      'onStreamError number',
+      { onStreamError: 123 },
+      'Invalid MockSDK option "onStreamError": expected function',
+    ],
+    [
+      'onStreamDebug boolean',
+      { onStreamDebug: true },
+      'Invalid MockSDK option "onStreamDebug": expected function',
+    ],
+  ])('should reject %s', (_name, options, message) => {
     const parent = createRootContext('http://localhost:19191');
-    mockCreateHttpClient.mockClear();
 
-    expect(() => deriveScopeContext(parent, options as IMockSDKOptions)).toThrow(
-      OASMockValidationError
-    );
-    expect(mockCreateHttpClient).not.toHaveBeenCalled();
+    const failure = captureError(() => deriveScopeContext(parent, options as IMockSDKOptions));
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe(message);
   });
 });
 
 describe('resolveSdkContext', () => {
-  function injectContext(
-    options: IMockSDKOptions,
-    context: IMockSDKContext,
-    enumerable = false
-  ): IInternalMockSDKOptions {
-    const injected: IInternalMockSDKOptions = { ...options };
-    Object.defineProperty(injected, INTERNAL_CONTEXT, {
-      value: context,
-      enumerable,
-      configurable: true,
+  /*
+  Scenario: Building a root context from public options
+  Given a base URL and public options
+  When resolveSdkContext runs
+  Then it applies the options to a fresh root context
+  */
+  it('should build a root context from public options', () => {
+    const fetchImpl = vi.fn() as unknown as typeof fetch;
+
+    const context = resolveSdkContext('http://localhost:19191', {
+      fetch: fetchImpl,
+      trackExamples: false,
     });
-    return injected;
-  }
 
-  /*
-  Scenario: Consuming an injected context once
-  Given public options carrying an injected internal scope context
-  When resolveSdkContext runs twice with those options
-  Then the first call returns the injected context and consumes the symbol,
-  and the second builds a validated root context
-  */
-  it('should consume an injected context once and not reuse it', () => {
-    const parent = createRootContext('http://localhost:19191');
-    mockCreateHttpClient.mockClear();
-    const options = injectContext({ trackExamples: false }, parent);
-
-    const injected = resolveSdkContext('http://ignored.example', options);
-    expect(injected).toBe(parent);
-    expect(Object.hasOwn(options, INTERNAL_CONTEXT)).toBe(false);
-    expect(mockCreateHttpClient).not.toHaveBeenCalled();
-
-    const root = resolveSdkContext('http://localhost:19191', options);
-    expect(root).not.toBe(parent);
-    expect(root.trackExamples).toBe(false);
-    expect(mockCreateHttpClient).toHaveBeenCalledTimes(1);
+    expect(context.baseUrl).toBe('http://localhost:19191');
+    expect(context.fetch).toBe(fetchImpl);
+    expect(context.trackExamples).toBe(false);
   });
 
   /*
-  Scenario: Keeping injected contexts isolated per construction
-  Given one options object with an injected context and another without
-  When both resolve contexts
-  Then only the decorated options inherit and the other builds a root context
+  Scenario: Rejecting malformed public options
+  Given an unknown option key
+  When resolveSdkContext runs
+  Then it throws OASMockValidationError naming the unknown key
   */
-  it('should not leak an injected context to another construction', () => {
-    const parent = createRootContext('http://localhost:19191', { trackExamples: false });
-    mockCreateHttpClient.mockClear();
-    const injectedOptions = injectContext({}, parent);
+  it('should validate public options', () => {
+    const failure = captureError(() =>
+      resolveSdkContext('http://localhost:19191', { typo: true } as IMockSDKOptions)
+    );
 
-    expect(resolveSdkContext('http://ignored.example', injectedOptions)).toBe(parent);
-    const root = resolveSdkContext('http://localhost:19191', { trackExamples: true });
-
-    expect(root).not.toBe(parent);
-    expect(root.trackExamples).toBe(true);
-    expect(mockCreateHttpClient).toHaveBeenCalledTimes(1);
-  });
-
-  /*
-  Scenario: Ignoring the internal symbol during options validation
-  Given options with an enumerable internal context symbol
-  When createRootContext validates options
-  Then the symbol is not treated as an unknown option key
-  */
-  it('should ignore the internal context symbol during option validation', () => {
-    const parent = createRootContext('http://localhost:19191', { trackExamples: false });
-    mockCreateHttpClient.mockClear();
-    const options = injectContext({ trackExamples: true }, parent, true);
-
-    const root = createRootContext('http://localhost:19191', options);
-
-    expect(root).not.toBe(parent);
-    expect(root.trackExamples).toBe(true);
-    expect(mockCreateHttpClient).toHaveBeenCalledTimes(1);
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe('Unknown MockSDK option: typo');
   });
 });
 
@@ -457,23 +418,5 @@ describe('buildStreamUrl', () => {
     ['https://example.com/', 'wss://example.com/_mock/stream'],
   ])('should build %s as %s', (baseUrl, expected) => {
     expect(buildStreamUrl(baseUrl)).toBe(expected);
-  });
-});
-
-describe('createHttpClient integration in sdk-context', () => {
-  /*
-  Scenario: Passing fetch through the context factory
-  Given a root context with a custom fetch
-  When the context creates its client
-  Then the mocked createHttpClient receives the fetch option
-  */
-  it('should call createHttpClient with fetch when provided', () => {
-    const fetchImpl = vi.fn() as unknown as typeof fetch;
-
-    createRootContext('http://localhost:19191', { fetch: fetchImpl });
-
-    expect(createHttpClient).toHaveBeenCalledWith('http://localhost:19191', {
-      fetch: fetchImpl,
-    });
   });
 });

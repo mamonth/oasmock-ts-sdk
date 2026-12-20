@@ -6,7 +6,9 @@ Then matching runtime-expression keys are built and invalid types throw
 */
 
 import { describe, expect, it } from 'vitest';
+import { VALID_CONDITION_TYPES } from '../constants';
 import { OASMockValidationError } from '../errors';
+import { captureError } from '../test-support/errors';
 import { toConditionKey } from './condition-key';
 
 describe('toConditionKey', () => {
@@ -39,21 +41,25 @@ describe('toConditionKey', () => {
   Then throws an error listing the supported types
   */
   it('should throw for an invalid condition type', () => {
-    expect(() => toConditionKey('invalid', 'value')).toThrow(OASMockValidationError);
-    expect(() => toConditionKey('invalid', 'value')).toThrow(
-      'Invalid condition type: invalid. Must be one of: path, query, header, cookie, body, state, env, event, connection, message, channel'
+    const error = captureError<OASMockValidationError>(() => toConditionKey('invalid', 'value'));
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toBe(
+      `Invalid condition type: invalid. Must be one of: ${VALID_CONDITION_TYPES.join(', ')}`
     );
   });
 
   /*
   Scenario: Handling condition types case-insensitively
-  Given an uppercase condition type and value
+  Given an uppercase or mixed-case condition type and value
   When toConditionKey is called
   Then returns the normalized runtime-expression key
   */
-  it('should normalize condition types case-insensitively', () => {
-    expect(toConditionKey('QUERY', 'id')).toBe('{$request.query.id}');
-    expect(toConditionKey('Event', 'data')).toBe('{$event.data}');
+  it.each([
+    ['QUERY', 'id', '{$request.query.id}'],
+    ['Event', 'data', '{$event.data}'],
+  ])('should normalize %s condition types case-insensitively', (type, value, expected) => {
+    expect(toConditionKey(type, value)).toBe(expected);
   });
 });
 

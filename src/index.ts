@@ -3,15 +3,25 @@
  */
 
 export { MockSDKAsyncChannel } from './async/mock-sdk-async-channel';
-export { MockSDKAsyncEventExample, MockSDKAsyncExample } from './async/mock-sdk-async-example';
+export {
+  type AsyncTrigger,
+  MockSDKAsyncEventExample,
+  MockSDKAsyncExample,
+} from './async/mock-sdk-async-example';
 export { MockSDKAsyncReplyExample } from './async/mock-sdk-async-reply';
-export { MockSDKConsumer } from './async/mock-sdk-consumer';
+export { type IMockSDKConsumerInit, MockSDKConsumer } from './async/mock-sdk-consumer';
 export { ManagementStream } from './async/mock-sdk-stream';
 export type {
   IOASMockApiErrorOptions,
   IOASMockValidationErrorOptions,
 } from './errors';
 export { OASMockApiError, OASMockValidationError } from './errors';
+export type {
+  IAsyncChannelActions,
+  IAsyncExampleRegistrar,
+  IConsumerActions,
+  IExampleRegistrar,
+} from './internal/ports';
 export { MockSDK } from './mock-sdk';
 export { MockSDKRequest } from './mock-sdk-request';
 export type {

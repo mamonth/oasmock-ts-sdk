@@ -17,6 +17,7 @@ export default defineConfig({
         'dist/**',
         'node_modules/**',
         'test/_shared/**',
+        'src/test-support/**',
       ],
       thresholds: {
         lines: 90,

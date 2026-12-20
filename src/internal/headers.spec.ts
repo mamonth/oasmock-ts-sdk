@@ -7,6 +7,7 @@ Then valid values join arrays with ', ' and malformed shapes reject locally
 
 import { describe, expect, it } from 'vitest';
 import { OASMockValidationError } from '../errors';
+import { captureError } from '../test-support/errors';
 import {
   assertHeaderRecord,
   normalizeHeaders,
@@ -43,9 +44,13 @@ describe('normalizeHeaderValue', () => {
     ['mixed array', ['a', 2]],
     ['nested array', [['a']]],
   ])('should reject %s', (_name, value) => {
-    expect(() => normalizeHeaderValue('x-header', value)).toThrow(OASMockValidationError);
-    expect(() => normalizeHeaderValue('x-header', value)).toThrow(
-      'Invalid header value for "x-header"'
+    const error = captureError<OASMockValidationError>(() =>
+      normalizeHeaderValue('x-header', value)
+    );
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toBe(
+      'Invalid header value for "x-header": expected a string or an array of strings'
     );
   });
 });

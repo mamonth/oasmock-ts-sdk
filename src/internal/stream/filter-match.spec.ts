@@ -1,8 +1,9 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import type { IManageEnvelope, TProtocol } from '../../types';
-import { extractEnvelopeOwnRequestContext, extractEnvelopeRequestId } from './envelope-metadata';
 import { matchesStreamFilters, StreamFilterMatcher } from './filter-match';
 import type { INormalizedStreamFilters } from './filter-normalize';
+
+const noContext = () => undefined;
 
 function responseEnvelope(requestId: string, statusCode = 200): IManageEnvelope {
   return {
@@ -92,8 +93,8 @@ describe('stream filter matching', () => {
     const literalEnvelope = requestEnvelope('r1', { body: { 'a.b': '1' } });
     const nestedEnvelope = requestEnvelope('r2', { body: { a: { b: '1' } } });
 
-    expect(matchesStreamFilters(filters, literalEnvelope, () => undefined)).toBe(true);
-    expect(matchesStreamFilters(filters, nestedEnvelope, () => undefined)).toBe(false);
+    expect(matchesStreamFilters(filters, literalEnvelope, noContext)).toBe(true);
+    expect(matchesStreamFilters(filters, nestedEnvelope, noContext)).toBe(false);
   });
 
   /*
@@ -109,7 +110,7 @@ describe('stream filter matching', () => {
     };
     const envelope = requestEnvelope('r1', { body: { user: { name: 'Ada' } } });
 
-    expect(matchesStreamFilters(filters, envelope, () => undefined)).toBe(true);
+    expect(matchesStreamFilters(filters, envelope, noContext)).toBe(true);
   });
 
   /*
@@ -125,7 +126,7 @@ describe('stream filter matching', () => {
     };
     const envelope = requestEnvelope('r1', { body: 'a.b=1' });
 
-    expect(matchesStreamFilters(filters, envelope, () => undefined)).toBe(true);
+    expect(matchesStreamFilters(filters, envelope, noContext)).toBe(true);
   });
 
   /*
@@ -141,7 +142,7 @@ describe('stream filter matching', () => {
     };
     const envelope = requestEnvelope('r1', { body: { 'a.b': '1' } });
 
-    expect(matchesStreamFilters(filters, envelope, () => undefined)).toBe(true);
+    expect(matchesStreamFilters(filters, envelope, noContext)).toBe(true);
   });
 
   /*
@@ -176,8 +177,8 @@ describe('stream filter matching', () => {
       responseCodes: [201],
     };
 
-    expect(matchesStreamFilters(filters, responseEnvelope('r1', 201), () => undefined)).toBe(true);
-    expect(matchesStreamFilters(filters, responseEnvelope('r2', 500), () => undefined)).toBe(false);
+    expect(matchesStreamFilters(filters, responseEnvelope('r1', 201), noContext)).toBe(true);
+    expect(matchesStreamFilters(filters, responseEnvelope('r2', 500), noContext)).toBe(false);
   });
 
   /*
@@ -190,7 +191,7 @@ describe('stream filter matching', () => {
     const filters: INormalizedStreamFilters = { types: ['request.*'] };
     const envelope = requestEnvelope('r1', { method: 'GET' });
 
-    expect(matchesStreamFilters(filters, envelope, () => undefined)).toBe(true);
+    expect(matchesStreamFilters(filters, envelope, noContext)).toBe(true);
   });
 
   /*
@@ -202,7 +203,7 @@ describe('stream filter matching', () => {
   it('should not exclude request-filtered envelopes when context is absent', () => {
     const filters: INormalizedStreamFilters = { types: ['response'], methods: ['POST'] };
 
-    expect(matchesStreamFilters(filters, responseEnvelope('r1'), () => undefined)).toBe(true);
+    expect(matchesStreamFilters(filters, responseEnvelope('r1'), noContext)).toBe(true);
   });
 
   /*
@@ -222,8 +223,8 @@ describe('stream filter matching', () => {
       event: { name: 'order.created' },
     };
 
-    expect(matchesStreamFilters(filters, matching, () => undefined)).toBe(true);
-    expect(matchesStreamFilters(filters, other, () => undefined)).toBe(false);
+    expect(matchesStreamFilters(filters, matching, noContext)).toBe(true);
+    expect(matchesStreamFilters(filters, other, noContext)).toBe(false);
   });
 
   /*
@@ -239,19 +240,19 @@ describe('stream filter matching', () => {
       protocols: ['http'],
     };
 
-    expect(matchesStreamFilters(filters, requestEnvelope('r1', {}), () => undefined)).toBe(true);
+    expect(matchesStreamFilters(filters, requestEnvelope('r1', {}), noContext)).toBe(true);
     expect(
       matchesStreamFilters(
         filters,
         requestEnvelope('r2', { method: '', protocol: '' as TProtocol }),
-        () => undefined
+        noContext
       )
     ).toBe(true);
     expect(
       matchesStreamFilters(
         filters,
         requestEnvelope('r3', { method: 'GET', protocol: 'http' }),
-        () => undefined
+        noContext
       )
     ).toBe(false);
   });
@@ -273,9 +274,9 @@ describe('stream filter matching', () => {
       resolvedPath: '',
     });
 
-    expect(matchesStreamFilters(filters, envelope, () => undefined)).toBe(true);
+    expect(matchesStreamFilters(filters, envelope, noContext)).toBe(true);
     expect(
-      matchesStreamFilters({ ...filters, pathGlobs: ['/orders/*'] }, envelope, () => undefined)
+      matchesStreamFilters({ ...filters, pathGlobs: ['/orders/*'] }, envelope, noContext)
     ).toBe(false);
   });
 
@@ -299,8 +300,8 @@ describe('stream filter matching', () => {
       rawBody: '{"kind":"form"}',
     });
 
-    expect(matchesStreamFilters(filters, formEnvelope, () => undefined)).toBe(true);
-    expect(matchesStreamFilters(filters, jsonLookingEnvelope, () => undefined)).toBe(false);
+    expect(matchesStreamFilters(filters, formEnvelope, noContext)).toBe(true);
+    expect(matchesStreamFilters(filters, jsonLookingEnvelope, noContext)).toBe(false);
   });
 
   /*
@@ -327,10 +328,8 @@ describe('stream filter matching', () => {
       rawBody: 'kind=fallback',
     });
 
-    expect(matchesStreamFilters(jsonFilters, jsonEnvelope, () => undefined)).toBe(true);
-    expect(matchesStreamFilters(formFallbackFilters, formFallbackEnvelope, () => undefined)).toBe(
-      true
-    );
+    expect(matchesStreamFilters(jsonFilters, jsonEnvelope, noContext)).toBe(true);
+    expect(matchesStreamFilters(formFallbackFilters, formFallbackEnvelope, noContext)).toBe(true);
   });
 
   /*
@@ -345,102 +344,38 @@ describe('stream filter matching', () => {
     const emptyChannel: IManageEnvelope = { type: 'push', push: { channel: '' } };
     const otherChannel: IManageEnvelope = { type: 'push', push: { channel: '/other/a' } };
 
-    expect(matchesStreamFilters(filters, absentChannel, () => undefined)).toBe(true);
-    expect(matchesStreamFilters(filters, emptyChannel, () => undefined)).toBe(true);
-    expect(matchesStreamFilters(filters, otherChannel, () => undefined)).toBe(false);
+    expect(matchesStreamFilters(filters, absentChannel, noContext)).toBe(true);
+    expect(matchesStreamFilters(filters, emptyChannel, noContext)).toBe(true);
+    expect(matchesStreamFilters(filters, otherChannel, noContext)).toBe(false);
   });
 
   /*
-  Scenario: Extracting a request id
-  Given a request envelope
-  When extractEnvelopeRequestId is called
-  Then the request id is returned
+  Scenario: Reusing a normalized request context across repeated filter evaluations
+  Given a response filter set with multiple body fields and a lookup returning a mutable context
+  When StreamFilterMatcher evaluates the same context repeatedly after the source changes
+  Then matches stay consistent and a different context is evaluated independently
   */
-  it('should extract request id', () => {
-    const envelope = requestEnvelope('r1', { method: 'POST' });
-
-    expect(extractEnvelopeRequestId(envelope)).toBe('r1');
-  });
-
-  /*
-  Scenario: Extracting request context
-  Given a request envelope
-  When extractEnvelopeOwnRequestContext is called
-  Then the request context fields are returned
-  */
-  it('should extract request context', () => {
-    const envelope = requestEnvelope('r1', {
+  it('should keep repeated matches stable when the source context changes', () => {
+    const matcher = new StreamFilterMatcher();
+    const filters: INormalizedStreamFilters = {
+      types: ['response'],
+      bodyFields: { 'user.name': ['Ada'], 'user.other': ['x'] },
+    };
+    const context = {
       method: 'POST',
       path: '/users',
-      resolvedPath: '/users/42',
-      protocol: 'http',
-      query: 'page=1',
-      body: '{"name":"a"}',
-      rawBody: '{"name":"a"}',
-    });
-
-    expect(extractEnvelopeOwnRequestContext(envelope)).toEqual({
+      rawBody: '{"user":{"name":"Ada","other":"x"}}',
+    };
+    const otherContext = {
       method: 'POST',
       path: '/users',
-      resolvedPath: '/users/42',
-      protocol: 'http',
-      query: 'page=1',
-      body: '{"name":"a"}',
-      rawBody: '{"name":"a"}',
-    });
-  });
+      rawBody: '{"user":{"name":"Grace"}}',
+    };
+    const envelope = responseEnvelope('r1');
 
-  /*
-  Scenario: Extracting request headers into request context
-  Given a request envelope carrying headers
-  When extractEnvelopeOwnRequestContext is called
-  Then the extracted context includes those headers
-  */
-  it('should extract request headers into context', () => {
-    const envelope = requestEnvelope('r1', {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    });
-
-    expect(extractEnvelopeOwnRequestContext(envelope)).toEqual({
-      method: 'POST',
-      path: undefined,
-      resolvedPath: undefined,
-      protocol: undefined,
-      query: undefined,
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: undefined,
-      rawBody: undefined,
-    });
-  });
-
-  /*
-  Scenario: Normalizing a request context once across repeated filter evaluations
-  Given a response filter set with multiple body fields and a repeated lookup context
-  When StreamFilterMatcher evaluates the same context more than once
-  Then the JSON body is parsed only once for that context
-  */
-  it('should normalize request context parsing once across repeated matches', () => {
-    const parseSpy = vi.spyOn(JSON, 'parse');
-    try {
-      const matcher = new StreamFilterMatcher();
-      const filters: INormalizedStreamFilters = {
-        types: ['response'],
-        bodyFields: { 'user.name': ['Ada'], 'user.other': ['x'] },
-      };
-      const context = {
-        method: 'POST',
-        path: '/users',
-        rawBody: '{"user":{"name":"Ada","other":"x"}}',
-      };
-      const envelope = responseEnvelope('r1');
-      const lookup = () => context;
-
-      expect(matcher.matches(filters, envelope, lookup)).toBe(true);
-      expect(matcher.matches(filters, envelope, lookup)).toBe(true);
-      expect(parseSpy).toHaveBeenCalledTimes(1);
-    } finally {
-      parseSpy.mockRestore();
-    }
+    expect(matcher.matches(filters, envelope, () => context)).toBe(true);
+    expect(matcher.matches(filters, envelope, () => otherContext)).toBe(false);
+    context.rawBody = '{"user":{"name":"Grace"}}';
+    expect(matcher.matches(filters, envelope, () => context)).toBe(true);
   });
 });

@@ -6,13 +6,23 @@ Then valid inputs pass and invalid contexts or identities throw clear errors
 */
 
 import { describe, expect, it } from 'vitest';
+import { OASMockValidationError } from '../errors';
+import { captureError } from '../test-support/errors';
 import type { TAsyncConditions, TAsyncProtocol } from '../types';
 import { SDKEvent } from '../types';
 import {
+  ASYNC_CONDITION_MESSAGES,
   containsClosedTemplate,
   validateEventConditions,
   validateReplyConditions,
 } from './async-conditions';
+
+function expectValidationError(fn: () => unknown, message: string): void {
+  const error = captureError<OASMockValidationError>(fn);
+
+  expect(error).toBeInstanceOf(OASMockValidationError);
+  expect(error.message).toBe(message);
+}
 
 describe('validateEventConditions', () => {
   /*
@@ -65,8 +75,9 @@ describe('validateEventConditions', () => {
   Then it throws because the event name is required
   */
   it('should reject an empty identity name', () => {
-    expect(() => validateEventConditions({ '{$event.name}': 'x' }, '')).toThrow(
-      'Event name is required'
+    expectValidationError(
+      () => validateEventConditions({ '{$event.name}': 'x' }, ''),
+      ASYNC_CONDITION_MESSAGES.eventNameRequired
     );
   });
 
@@ -77,9 +88,10 @@ describe('validateEventConditions', () => {
   Then it throws because the event name must be a literal string
   */
   it('should reject a templated identity name', () => {
-    expect(() =>
-      validateEventConditions({ '{$event.data}': 'x' }, 'order-{$state.tenant}')
-    ).toThrow('Event name must be a literal string without {$...} templates');
+    expectValidationError(
+      () => validateEventConditions({ '{$event.data}': 'x' }, 'order-{$state.tenant}'),
+      ASYNC_CONDITION_MESSAGES.eventNameLiteral
+    );
   });
 
   /*
@@ -92,8 +104,9 @@ describe('validateEventConditions', () => {
     ['undefined conditions', undefined],
     ['connection-only conditions', { '{$connection.id}': 'conn-1' }],
   ])('should reject %s without event context', (_name, conditions) => {
-    expect(() => validateEventConditions(conditions, 'user.created')).toThrow(
-      'Event examples require an event-context condition'
+    expectValidationError(
+      () => validateEventConditions(conditions, 'user.created'),
+      ASYNC_CONDITION_MESSAGES.eventContextRequired
     );
   });
 
@@ -125,8 +138,9 @@ describe('validateEventConditions', () => {
       },
     ],
   ])('should reject mixed %s', (_name, conditions) => {
-    expect(() => validateEventConditions(conditions, 'user.created')).toThrow(
-      'Event examples cannot mix reply contexts'
+    expectValidationError(
+      () => validateEventConditions(conditions, 'user.created'),
+      ASYNC_CONDITION_MESSAGES.eventMixedReplyContexts
     );
   });
 
@@ -137,16 +151,18 @@ describe('validateEventConditions', () => {
   Then it throws because connection conditions are unsupported on HTTP
   */
   it('should reject connection conditions on http event examples', () => {
-    expect(() =>
-      validateEventConditions(
-        {
-          '{$event.name}': 'user.created',
-          '{$connection.id}': 'conn-1',
-        },
-        'user.created',
-        'http'
-      )
-    ).toThrow('Connection conditions ({$connection.*}) are not supported on HTTP targets');
+    expectValidationError(
+      () =>
+        validateEventConditions(
+          {
+            '{$event.name}': 'user.created',
+            '{$connection.id}': 'conn-1',
+          },
+          'user.created',
+          'http'
+        ),
+      ASYNC_CONDITION_MESSAGES.httpConnectionUnsupported
+    );
   });
 
   /*
@@ -159,8 +175,9 @@ describe('validateEventConditions', () => {
     ['non-string value', 123],
     ['empty value', ''],
   ])('should reject identity condition with %s', (_name, value) => {
-    expect(() => validateEventConditions({ '{$event.name}': value }, 'user.created')).toThrow(
-      'Event identity condition {$event.name} must be a non-empty literal string'
+    expectValidationError(
+      () => validateEventConditions({ '{$event.name}': value }, 'user.created'),
+      ASYNC_CONDITION_MESSAGES.eventIdentityString
     );
   });
 
@@ -171,10 +188,9 @@ describe('validateEventConditions', () => {
   Then it throws requiring a literal string without templates
   */
   it('should reject a templated identity condition value', () => {
-    expect(() =>
-      validateEventConditions({ '{$event.name}': '{$connection.id}' }, 'user.created')
-    ).toThrow(
-      'Event identity condition {$event.name} must be a literal string without {$...} templates'
+    expectValidationError(
+      () => validateEventConditions({ '{$event.name}': '{$connection.id}' }, 'user.created'),
+      ASYNC_CONDITION_MESSAGES.eventIdentityLiteral
     );
   });
 
@@ -254,15 +270,17 @@ describe('validateReplyConditions', () => {
   Then it throws because connection conditions are unsupported
   */
   it('should reject connection conditions on http replies', () => {
-    expect(() =>
-      validateReplyConditions(
-        {
-          '{$request.body.id}': '1',
-          '{$connection.id}': 'conn-1',
-        },
-        'http'
-      )
-    ).toThrow('Connection conditions ({$connection.*}) are not supported on HTTP targets');
+    expectValidationError(
+      () =>
+        validateReplyConditions(
+          {
+            '{$request.body.id}': '1',
+            '{$connection.id}': 'conn-1',
+          },
+          'http'
+        ),
+      ASYNC_CONDITION_MESSAGES.httpConnectionUnsupported
+    );
   });
 
   /*
@@ -272,15 +290,17 @@ describe('validateReplyConditions', () => {
   Then it throws because event contexts belong to onEvent()
   */
   it('should reject event contexts on replies', () => {
-    expect(() =>
-      validateReplyConditions(
-        {
-          '{$event.name}': 'x',
-          '{$message.payload.kind}': 'ping',
-        },
-        'ws'
-      )
-    ).toThrow('Reply examples cannot use the event context');
+    expectValidationError(
+      () =>
+        validateReplyConditions(
+          {
+            '{$event.name}': 'x',
+            '{$message.payload.kind}': 'ping',
+          },
+          'ws'
+        ),
+      ASYNC_CONDITION_MESSAGES.replyEventUnsupported
+    );
   });
 
   /*
@@ -294,8 +314,9 @@ describe('validateReplyConditions', () => {
     ['connection-only conditions', { '{$connection.id}': 'conn-1' }, 'ws'],
     ['malformed template conditions', { '{$-}': 'value' }, 'http'],
   ])('should reject %s without a reply context', (_name, conditions, protocol) => {
-    expect(() => validateReplyConditions(conditions, protocol)).toThrow(
-      'Reply conditions must reference a reply context'
+    expectValidationError(
+      () => validateReplyConditions(conditions, protocol),
+      ASYNC_CONDITION_MESSAGES.replyContextRequired
     );
   });
 
@@ -332,13 +353,13 @@ describe('containsClosedTemplate', () => {
 
   /*
   Scenario: Reusing the template matcher across calls
-  Given a value containing a closed template
+  Given closed-template and plain values
   When containsClosedTemplate is called repeatedly
-  Then every call returns true
+  Then each call returns the result for its own input without retaining matcher state
   */
-  it('should return a stable result across repeated calls', () => {
-    const value = 'prefix-{$event.name}-suffix';
-    expect(containsClosedTemplate(value)).toBe(true);
-    expect(containsClosedTemplate(value)).toBe(true);
+  it('should evaluate each call independently', () => {
+    const values = ['{$event.name}', 'user.created', 'prefix-{$event.name}-suffix'];
+
+    expect(values.map(containsClosedTemplate)).toEqual([true, false, true]);
   });
 });

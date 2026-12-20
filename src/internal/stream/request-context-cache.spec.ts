@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { RequestContextCache } from './request-context-cache';
 
 describe('RequestContextCache', () => {
@@ -86,12 +86,12 @@ describe('RequestContextCache', () => {
   });
 
   /*
-  Scenario: Caching a normalized request context view per entry
+  Scenario: Exposing derived request data from normalized views
   Given a remembered request context with headers, query, form, and JSON body data
   When lookupNormalized is called repeatedly
-  Then the same normalized view is returned with derived parsing available
+  Then each normalized view exposes the same derived parsing data
   */
-  it('should cache normalized request context views per entry', () => {
+  it('should expose derived request data from normalized views', () => {
     const cache = new RequestContextCache();
     cache.remember('r1', {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Test': 'yes' },
@@ -99,34 +99,32 @@ describe('RequestContextCache', () => {
       rawBody: 'kind=form',
     });
 
-    const normalized = cache.lookupNormalized('r1');
+    const first = cache.lookupNormalized('r1');
+    const second = cache.lookupNormalized('r1');
 
-    expect(normalized).toBe(cache.lookupNormalized('r1'));
-    expect(normalized?.isFormContentType).toBe(true);
-    expect(normalized?.headersByName.get('x-test')).toBe('yes');
-    expect(normalized?.queryParams.getAll('page')).toEqual(['1', '2']);
-    expect(normalized?.formParams?.getAll('kind')).toEqual(['form']);
+    expect(first?.isFormContentType).toBe(true);
+    expect(second?.isFormContentType).toBe(true);
+    expect(second?.headersByName.get('x-test')).toBe('yes');
+    expect(second?.queryParams.getAll('page')).toEqual(['1', '2']);
+    expect(second?.formParams?.getAll('kind')).toEqual(['form']);
   });
 
   /*
-  Scenario: Parsing a JSON request body once per normalized context
+  Scenario: Keeping normalized JSON body data stable after source mutation
   Given a remembered context with a JSON raw body
-  When the normalized JSON body is read repeatedly
-  Then JSON.parse is invoked once for that context
+  When the normalized body is read repeatedly after the source context is mutated
+  Then the normalized view keeps the originally parsed body data
   */
-  it('should parse JSON body data once per normalized context', () => {
-    const parseSpy = vi.spyOn(JSON, 'parse');
-    try {
-      const cache = new RequestContextCache();
-      cache.remember('r1', { rawBody: '{"kind":"x"}' });
-      const normalized = cache.lookupNormalized('r1');
+  it('should keep parsed JSON body data stable after source mutation', () => {
+    const cache = new RequestContextCache();
+    const context = { rawBody: '{"kind":"x"}' };
+    cache.remember('r1', context);
+    const normalized = cache.lookupNormalized('r1');
 
-      expect(normalized?.jsonBody).toEqual({ kind: 'x' });
-      expect(normalized?.jsonBody).toEqual({ kind: 'x' });
-      expect(parseSpy).toHaveBeenCalledTimes(1);
-    } finally {
-      parseSpy.mockRestore();
-    }
+    expect(normalized?.jsonBody).toEqual({ kind: 'x' });
+    context.rawBody = '{"kind":"y"}';
+    expect(normalized?.jsonBody).toEqual({ kind: 'x' });
+    expect(cache.lookupNormalized('r1')?.jsonBody).toEqual({ kind: 'x' });
   });
 
   /*

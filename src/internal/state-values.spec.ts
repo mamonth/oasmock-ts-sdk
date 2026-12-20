@@ -7,8 +7,27 @@ Then valid maps pass and non-object maps or malformed operators throw
 
 import { describe, expect, it } from 'vitest';
 import { OASMockValidationError } from '../errors';
+import { captureError } from '../test-support/errors';
 import type { TStateValues } from '../types';
 import { validateStateValues } from './state-values';
+
+const INCREMENT_DETAIL = 'increment must be a finite number or numeric string';
+const APPEND_DETAIL = 'append must be an array';
+const MERGE_DETAIL = 'merge must be a non-null plain object';
+const VALUE_UNDEFINED_DETAIL = 'value must not be undefined';
+const JSON_SERIALIZABLE_DETAIL = 'value must be JSON-serializable';
+const CIRCULAR_DETAIL = 'value must not contain circular references';
+
+function stateValueError(key: string, detail: string): string {
+  return `Invalid state value for "${key}": ${detail}`;
+}
+
+function expectStateValidationError(fn: () => unknown, message: string): void {
+  const error = captureError<OASMockValidationError>(fn);
+
+  expect(error).toBeInstanceOf(OASMockValidationError);
+  expect(error.message).toBe(message);
+}
 
 describe('validateStateValues', () => {
   /*
@@ -44,8 +63,8 @@ describe('validateStateValues', () => {
     ['string', 'state'],
     ['number', 1],
   ])('should reject a %s state map', (_label, values) => {
-    expect(() => validateStateValues(values as TStateValues)).toThrow(OASMockValidationError);
-    expect(() => validateStateValues(values as TStateValues)).toThrow(
+    expectStateValidationError(
+      () => validateStateValues(values as TStateValues),
       'Invalid state values: expected a non-null object'
     );
   });
@@ -59,9 +78,9 @@ describe('validateStateValues', () => {
   it('should reject an undefined entry value', () => {
     const values = { count: undefined } as unknown as TStateValues;
 
-    expect(() => validateStateValues(values)).toThrow(OASMockValidationError);
-    expect(() => validateStateValues(values)).toThrow(
-      'Invalid state value for "count": value must not be undefined'
+    expectStateValidationError(
+      () => validateStateValues(values),
+      stateValueError('count', VALUE_UNDEFINED_DETAIL)
     );
   });
 
@@ -75,61 +94,60 @@ describe('validateStateValues', () => {
     [
       'whitespace-padded string increment',
       { count: { increment: ' 2 ' } },
-      'Invalid state value for "count": increment must be a finite number or numeric string',
+      stateValueError('count', INCREMENT_DETAIL),
     ],
     [
       'empty string increment',
       { count: { increment: '' } },
-      'Invalid state value for "count": increment must be a finite number or numeric string',
+      stateValueError('count', INCREMENT_DETAIL),
     ],
     [
       'non-numeric string increment',
       { count: { increment: '2px' } },
-      'Invalid state value for "count": increment must be a finite number or numeric string',
+      stateValueError('count', INCREMENT_DETAIL),
     ],
     [
       'null increment',
       { count: { increment: null as unknown as number } },
-      'Invalid state value for "count": increment must be a finite number or numeric string',
+      stateValueError('count', INCREMENT_DETAIL),
     ],
     [
       'boolean increment',
       { count: { increment: true as unknown as number } },
-      'Invalid state value for "count": increment must be a finite number or numeric string',
+      stateValueError('count', INCREMENT_DETAIL),
     ],
     [
       'non-finite increment',
       { count: { increment: Number.POSITIVE_INFINITY } },
-      'Invalid state value for "count": increment must be a finite number or numeric string',
+      stateValueError('count', INCREMENT_DETAIL),
     ],
     [
       'non-array append',
       { items: { append: 'x' as unknown as unknown[] } },
-      'Invalid state value for "items": append must be an array',
+      stateValueError('items', APPEND_DETAIL),
     ],
     [
       'null merge',
       { config: { merge: null as unknown as Record<string, unknown> } },
-      'Invalid state value for "config": merge must be a non-null plain object',
+      stateValueError('config', MERGE_DETAIL),
     ],
     [
       'array merge',
       { config: { merge: [] as unknown as Record<string, unknown> } },
-      'Invalid state value for "config": merge must be a non-null plain object',
+      stateValueError('config', MERGE_DETAIL),
     ],
     [
       'non-plain merge',
       { config: { merge: new Date() as unknown as Record<string, unknown> } },
-      'Invalid state value for "config": merge must be a non-null plain object',
+      stateValueError('config', MERGE_DETAIL),
     ],
     [
       'undefined operator value',
       { current: { value: undefined } },
-      'Invalid state value for "current": value must not be undefined',
+      stateValueError('current', VALUE_UNDEFINED_DETAIL),
     ],
   ])('should reject %s', (_label, values, message) => {
-    expect(() => validateStateValues(values)).toThrow(OASMockValidationError);
-    expect(() => validateStateValues(values)).toThrow(message);
+    expectStateValidationError(() => validateStateValues(values), message);
   });
 });
 
@@ -141,8 +159,10 @@ describe('validateStateValues (strict input contract)', () => {
   Then it throws OASMockValidationError because the server requires at least one value
   */
   it('should reject an empty values map', () => {
-    expect(() => validateStateValues({})).toThrow(OASMockValidationError);
-    expect(() => validateStateValues({})).toThrow('at least one entry is required');
+    expectStateValidationError(
+      () => validateStateValues({}),
+      'Invalid state values: at least one entry is required'
+    );
   });
 
   /*
@@ -178,31 +198,30 @@ describe('validateStateValues (strict input contract)', () => {
     [
       'append loses to invalid merge',
       { x: { append: [], merge: null } },
-      'Invalid state value for "x": merge must be a non-null plain object',
+      stateValueError('x', MERGE_DETAIL),
     ],
     [
       'append loses to invalid increment',
       { x: { append: [], increment: ' 2 ' } },
-      'Invalid state value for "x": increment must be a finite number or numeric string',
+      stateValueError('x', INCREMENT_DETAIL),
     ],
     [
       'merge loses to invalid increment',
       { x: { merge: { a: 1 }, increment: 'nope' } },
-      'Invalid state value for "x": increment must be a finite number or numeric string',
+      stateValueError('x', INCREMENT_DETAIL),
     ],
     [
       'increment loses to undefined value',
       { x: { increment: 1, value: undefined } },
-      'Invalid state value for "x": value must not be undefined',
+      stateValueError('x', VALUE_UNDEFINED_DETAIL),
     ],
     [
       'append loses to non-JSON value',
       { x: { append: [], value: () => {} } },
-      'Invalid state value for "x": value must be JSON-serializable',
+      stateValueError('x', JSON_SERIALIZABLE_DETAIL),
     ],
   ])('should reject when %s', (_name, values, message) => {
-    expect(() => validateStateValues(values)).toThrow(OASMockValidationError);
-    expect(() => validateStateValues(values)).toThrow(message);
+    expectStateValidationError(() => validateStateValues(values), message);
   });
 
   /*
@@ -224,7 +243,12 @@ describe('validateStateValues (strict input contract)', () => {
     ['append with undefined', { items: { append: [undefined] } }],
   ])('should reject %s', (_name, values) => {
     const stateValues = values as TStateValues;
-    expect(() => validateStateValues(stateValues)).toThrow(OASMockValidationError);
+    const [key = ''] = Object.keys(stateValues);
+
+    expectStateValidationError(
+      () => validateStateValues(stateValues),
+      stateValueError(key, JSON_SERIALIZABLE_DETAIL)
+    );
   });
 
   /*
@@ -237,7 +261,9 @@ describe('validateStateValues (strict input contract)', () => {
     const circular: Record<string, unknown> = {};
     circular.self = circular;
 
-    expect(() => validateStateValues({ circular })).toThrow(OASMockValidationError);
-    expect(() => validateStateValues({ circular })).toThrow('circular references');
+    expectStateValidationError(
+      () => validateStateValues({ circular }),
+      stateValueError('circular', CIRCULAR_DETAIL)
+    );
   });
 });

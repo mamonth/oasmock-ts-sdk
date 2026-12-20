@@ -5,8 +5,9 @@ When mapping functions run
 Then they produce the expected generated API request structures
 */
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { OASMockValidationError } from '../errors';
+import { captureError } from '../test-support/errors';
 import type { IAsyncExampleRequest, IResponseData } from '../types';
 import {
   mapAsyncExampleToRequest,
@@ -14,87 +15,27 @@ import {
   mapResponseDataToExampleResponse,
 } from './mappers';
 
-const {
-  mockNormalizeAsyncExampleRequest,
-  mockResolveDropKind,
-  mockResolveDelayMs,
-  mockResolveTtlSeconds,
-  mockNormalizeHeaders,
-  mockValidateRequestConditions,
-  mockValidateResponseData,
-} = vi.hoisted(() => ({
-  mockNormalizeAsyncExampleRequest: vi.fn(),
-  mockResolveDropKind: vi.fn(),
-  mockResolveDelayMs: vi.fn(),
-  mockResolveTtlSeconds: vi.fn(),
-  mockNormalizeHeaders: vi.fn(),
-  mockValidateRequestConditions: vi.fn(),
-  mockValidateResponseData: vi.fn(),
-}));
-
-vi.mock('./async-request', () => ({
-  normalizeAsyncExampleRequest: mockNormalizeAsyncExampleRequest,
-  resolveDropKind: mockResolveDropKind,
-}));
-
-vi.mock('./duration', () => ({
-  resolveDelayMs: mockResolveDelayMs,
-  resolveTtlSeconds: mockResolveTtlSeconds,
-}));
-
-vi.mock('./headers', () => ({
-  normalizeHeaders: mockNormalizeHeaders,
-}));
-
-vi.mock('./validation', () => ({
-  validateRequestConditions: mockValidateRequestConditions,
-  validateResponseData: mockValidateResponseData,
-}));
-
-beforeEach(() => {
-  mockValidateRequestConditions.mockReset();
-  mockValidateResponseData.mockReset();
-  mockNormalizeHeaders.mockReset();
-  mockResolveDelayMs.mockReset();
-  mockResolveTtlSeconds.mockReset();
-  mockResolveDropKind.mockReset();
-  mockNormalizeAsyncExampleRequest.mockReset();
-
-  mockValidateRequestConditions.mockImplementation((conditions: unknown) => conditions);
-  mockValidateResponseData.mockImplementation((data: unknown) => data);
-  mockNormalizeHeaders.mockReturnValue(undefined);
-  mockResolveDelayMs.mockImplementation((value: unknown) => value);
-  mockResolveTtlSeconds.mockImplementation((value: unknown) => value);
-  mockResolveDropKind.mockImplementation((value: unknown) => value);
-});
-
 describe('mapResponseDataToExampleResponse', () => {
   /*
   Scenario: Mapping validated response fields
   Given response data with code, headers, and body
   When mapResponseDataToExampleResponse is called
-  Then validation and header normalization run and the mapped response is returned
+  Then header values are normalized and the mapped response is returned
   */
-  it('should map response fields through validation and header normalization', () => {
-    const rawHeaders = { 'content-type': ['application/json', 'charset=utf-8'] };
-    const normalizedHeaders = { 'content-type': 'application/json, charset=utf-8' };
+  it('should map response fields with normalized headers', () => {
     const responseData: IResponseData = {
       code: 201,
-      headers: rawHeaders,
+      headers: { 'content-type': ['application/json', 'charset=utf-8'] },
       body: { id: 123 },
     };
-    mockNormalizeHeaders.mockReturnValue(normalizedHeaders);
 
     const result = mapResponseDataToExampleResponse(responseData);
 
-    expect(mockValidateResponseData).toHaveBeenCalledWith(responseData);
-    expect(mockNormalizeHeaders).toHaveBeenCalledWith(rawHeaders);
     expect(result).toEqual({
       code: 201,
-      headers: normalizedHeaders,
+      headers: { 'content-type': 'application/json, charset=utf-8' },
       body: { id: 123 },
     });
-    expect(result.headers).toBe(normalizedHeaders);
   });
 
   /*
@@ -116,16 +57,13 @@ describe('mapResponseDataToExampleResponse', () => {
   Scenario: Propagating response data validation failures
   Given response data rejected by validation
   When mapResponseDataToExampleResponse is called
-  Then the validation error propagates without normalizing headers
+  Then the validation error propagates
   */
   it('should propagate validation failures', () => {
-    const failure = new OASMockValidationError({ message: 'invalid response data' });
-    mockValidateResponseData.mockImplementationOnce(() => {
-      throw failure;
-    });
+    const failure = captureError(() => mapResponseDataToExampleResponse({ code: 200.5 }));
 
-    expect(() => mapResponseDataToExampleResponse({ code: 200 })).toThrow(failure);
-    expect(mockNormalizeHeaders).not.toHaveBeenCalled();
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe('Invalid response code: 200.5. Must be an integer');
   });
 });
 
@@ -142,17 +80,15 @@ describe('mapConditionsToAddExampleRequest', () => {
 
     const result = mapConditionsToAddExampleRequest(conditions, responseData);
 
-    expect(mockValidateRequestConditions).toHaveBeenCalledWith(conditions);
-    expect(mockValidateResponseData).toHaveBeenCalledWith(responseData);
     expect(result).toEqual({
       path: '/test',
       method: 'POST',
       response: { code: 200 },
     });
     expect(result.conditions).toBeUndefined();
-    expect(mockResolveTtlSeconds).not.toHaveBeenCalled();
-    expect(mockResolveDelayMs).not.toHaveBeenCalled();
-    expect(mockResolveDropKind).not.toHaveBeenCalled();
+    expect(result).not.toHaveProperty('ttl');
+    expect(result).not.toHaveProperty('delay');
+    expect(result).not.toHaveProperty('drop');
   });
 
   /*
@@ -197,22 +133,16 @@ describe('mapConditionsToAddExampleRequest', () => {
   });
 
   /*
-  Scenario: Resolving ttl, delay, and drop through dependencies
+  Scenario: Resolving ttl, delay, and drop values
   Given response data with raw ttl, delay, and drop values
   When mapConditionsToAddExampleRequest is called
-  Then each raw value is passed to its resolver and the resolved values are mapped
+  Then each raw value is resolved into its wire representation
   */
   it('should resolve ttl, delay, and drop values', () => {
     const responseData = { code: 200, ttl: '1m', delay: '250ms', drop: 'reset' as const };
-    mockResolveTtlSeconds.mockReturnValue(60);
-    mockResolveDelayMs.mockReturnValue(250);
-    mockResolveDropKind.mockReturnValue('reset');
 
     const result = mapConditionsToAddExampleRequest({ path: '/test' }, responseData);
 
-    expect(mockResolveTtlSeconds).toHaveBeenCalledWith('1m');
-    expect(mockResolveDelayMs).toHaveBeenCalledWith('250ms');
-    expect(mockResolveDropKind).toHaveBeenCalledWith('reset');
     expect(result.ttl).toBe(60);
     expect(result.delay).toBe(250);
     expect(result.drop).toBe('reset');
@@ -222,7 +152,7 @@ describe('mapConditionsToAddExampleRequest', () => {
   Scenario: Omitting lifetime fields when absent
   Given response data without ttl, delay, or drop
   When mapConditionsToAddExampleRequest is called
-  Then those fields are omitted and their resolvers are not called
+  Then those fields are omitted
   */
   it('should omit ttl, delay, and drop when absent', () => {
     const result = mapConditionsToAddExampleRequest({ path: '/test' }, { code: 200 });
@@ -230,55 +160,45 @@ describe('mapConditionsToAddExampleRequest', () => {
     expect(result).not.toHaveProperty('ttl');
     expect(result).not.toHaveProperty('delay');
     expect(result).not.toHaveProperty('drop');
-    expect(mockResolveTtlSeconds).not.toHaveBeenCalled();
-    expect(mockResolveDelayMs).not.toHaveBeenCalled();
-    expect(mockResolveDropKind).not.toHaveBeenCalled();
   });
 
   /*
-  Scenario: Propagating resolver failures
-  Given a ttl resolver that rejects the raw duration
+  Scenario: Propagating ttl resolution failures
+  Given response data with a ttl that is not whole seconds
   When mapConditionsToAddExampleRequest is called
-  Then the resolver error propagates
+  Then the duration validation error propagates
   */
   it('should propagate ttl resolver failures', () => {
-    const failure = new OASMockValidationError({
-      message: 'ttl must be a whole number of seconds',
-    });
-    mockResolveTtlSeconds.mockImplementationOnce(() => {
-      throw failure;
-    });
-
-    expect(() =>
+    const failure = captureError(() =>
       mapConditionsToAddExampleRequest({ path: '/test' }, { code: 200, ttl: '500ms' })
-    ).toThrow(failure);
+    );
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe('ttl must be a whole number of seconds');
   });
 
   /*
   Scenario: Normalizing response headers in the mapped request
   Given validated response data with headers
   When mapConditionsToAddExampleRequest is called
-  Then the response headers come from header normalization
+  Then the response headers are normalized to wire strings
   */
   it('should normalize response headers in the mapped request', () => {
-    const normalizedHeaders = { 'x-response': 'a, b' };
-    mockNormalizeHeaders.mockReturnValue(normalizedHeaders);
-
     const result = mapConditionsToAddExampleRequest(
       { path: '/test' },
       { code: 200, headers: { 'x-response': ['a', 'b'] } }
     );
 
-    expect(result.response?.headers).toEqual(normalizedHeaders);
+    expect(result.response?.headers).toEqual({ 'x-response': 'a, b' });
   });
 });
 
 describe('mapAsyncExampleToRequest', () => {
   /*
   Scenario: Mapping a normalized async reply example
-  Given normalization returns every async request field
+  Given async reply parameters with conditions, headers, delay, drop, and lifetime flags
   When mapAsyncExampleToRequest is called
-  Then the normalized fields and response are mapped to the wire shape
+  Then the validated fields and response are mapped to the wire shape
   */
   it('should map normalized async reply fields', () => {
     const params: IAsyncExampleRequest = {
@@ -294,30 +214,15 @@ describe('mapAsyncExampleToRequest', () => {
       validate: false,
       payload: { ok: true },
     };
-    const normalized = {
-      channel: '/schema/user/updates',
-      protocol: 'http',
-      conditions: { '{$request.body.id}': '1' },
-      code: 201,
-      headers: { 'x-reply': 'yes' },
-      drop: 'close',
-      delay: 50,
-      once: true,
-      ttl: 10,
-      validate: false,
-      payload: { ok: true },
-    };
-    mockNormalizeAsyncExampleRequest.mockReturnValue(normalized);
 
     const result = mapAsyncExampleToRequest(params);
 
-    expect(mockNormalizeAsyncExampleRequest).toHaveBeenCalledWith(params);
     expect(result).toEqual({
       channel: '/schema/user/updates',
       protocol: 'http',
       conditions: { '{$request.body.id}': '1' },
       drop: 'close',
-      delay: 50,
+      delay: 250,
       once: true,
       ttl: 10,
       validate: false,
@@ -331,25 +236,18 @@ describe('mapAsyncExampleToRequest', () => {
 
   /*
   Scenario: Mapping an interval example with an array payload
-  Given normalization returns an interval, empty conditions, and an array payload
+  Given an interval example with headers and an array payload
   When mapAsyncExampleToRequest is called
-  Then interval is forwarded, conditions are omitted, and the array body passes through
+  Then interval and normalized headers are forwarded, conditions are omitted, and the array body passes through
   */
   it('should map interval examples and omit empty conditions', () => {
     const payload = [{ orderId: 'grid-1' }];
-    mockNormalizeAsyncExampleRequest.mockReturnValue({
-      channel: '/qoden/OpenOrders',
-      protocol: 'signalr',
-      conditions: {},
-      interval: 1000,
-      headers: { 'x-first': 'a, b' },
-      payload,
-    });
 
     const result = mapAsyncExampleToRequest({
       channel: '/qoden/OpenOrders',
       protocol: 'signalr',
       interval: 1000,
+      headers: { 'x-first': ['a', 'b'] },
       payload,
     });
 
@@ -366,17 +264,11 @@ describe('mapAsyncExampleToRequest', () => {
 
   /*
   Scenario: Omitting optional async fields
-  Given normalization returns only channel, protocol, and payload
+  Given async parameters with only a channel and payload
   When mapAsyncExampleToRequest is called
-  Then optional fields are omitted and the default response code is applied
+  Then the default protocol is applied, optional fields are omitted, and the default response code is used
   */
   it('should omit optional fields and default the response code', () => {
-    mockNormalizeAsyncExampleRequest.mockReturnValue({
-      channel: '/schema/user/updates',
-      protocol: 'ws',
-      payload: {},
-    });
-
     const result = mapAsyncExampleToRequest({ channel: '/schema/user/updates', payload: {} });
 
     expect(result).toEqual({
@@ -394,40 +286,32 @@ describe('mapAsyncExampleToRequest', () => {
 
   /*
   Scenario: Propagating async normalization failures
-  Given normalization rejects the async parameters
+  Given async parameters with an empty channel
   When mapAsyncExampleToRequest is called
-  Then the normalization error propagates
+  Then the normalization validation error propagates
   */
   it('should propagate normalization failures', () => {
-    const failure = new OASMockValidationError({ message: 'Invalid async protocol' });
-    mockNormalizeAsyncExampleRequest.mockImplementationOnce(() => {
-      throw failure;
-    });
+    const failure = captureError(() => mapAsyncExampleToRequest({ channel: '   ', payload: {} }));
 
-    expect(() => mapAsyncExampleToRequest({ channel: '/ch', payload: {} })).toThrow(failure);
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe('Channel must be a non-empty string');
   });
 
   /*
   Scenario: Omitting the client-side kind discriminator from the wire request
-  Given params with an explicit kind discriminator and normalized fields
+  Given an event example with an explicit kind discriminator
   When mapAsyncExampleToRequest is called
   Then the mapped wire request does not contain kind
   */
   it('should omit kind from the wire request', () => {
-    mockNormalizeAsyncExampleRequest.mockReturnValue({
-      channel: '/ch',
-      protocol: 'ws',
-      payload: {},
-      kind: 'event',
-    } as never);
-
-    const result = mapAsyncExampleToRequest({ channel: '/ch', kind: 'event', payload: {} });
-
-    expect(mockNormalizeAsyncExampleRequest).toHaveBeenCalledWith({
+    const result = mapAsyncExampleToRequest({
       channel: '/ch',
       kind: 'event',
+      conditions: { '{$event.name}': 'user.created' },
       payload: {},
     });
+
     expect(result).not.toHaveProperty('kind');
+    expect(result.conditions).toEqual({ '{$event.name}': 'user.created' });
   });
 });

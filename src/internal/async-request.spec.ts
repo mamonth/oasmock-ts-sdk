@@ -7,6 +7,7 @@ Then the function rejects with OASMockValidationError instead of a raw TypeError
 
 import { describe, expect, it } from 'vitest';
 import { OASMockValidationError } from '../errors';
+import { captureError } from '../test-support/errors';
 import type { IAsyncExampleRequest } from '../types';
 import { normalizeAsyncExampleRequest, resolveDropKind } from './async-request';
 
@@ -76,10 +77,12 @@ describe('normalizeAsyncExampleRequest', () => {
     ['unknown key', { channel: '/ch', payload: {}, typo: true }],
     ['unknown key with undefined value', { channel: '/ch', payload: {}, typo: undefined }],
   ])('should reject %s', (_name, request) => {
-    expect(() => normalizeAsyncExampleRequest(request as unknown as IAsyncExampleRequest)).toThrow(
-      OASMockValidationError
+    const error = captureError<OASMockValidationError>(() =>
+      normalizeAsyncExampleRequest(request as unknown as IAsyncExampleRequest)
     );
-    expect(() => normalizeAsyncExampleRequest(request as unknown as IAsyncExampleRequest)).toThrow(
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toMatch(
       /Unknown async example request key: "typo"\. Allowed keys: .*channel/
     );
   });

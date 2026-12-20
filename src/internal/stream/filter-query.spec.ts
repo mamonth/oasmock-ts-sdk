@@ -2,6 +2,26 @@ import { describe, expect, it } from 'vitest';
 import type { INormalizedStreamFilters } from './filter-normalize';
 import { buildStreamQuery } from './filter-query';
 
+const REQUEST_TYPE = 'request';
+const RESPONSE_TYPE = 'response';
+const EXAMPLE_TYPE = 'example';
+const PUSH_TYPE = 'push';
+const EVENT_TYPE = 'event';
+const SUBSCRIBED_TYPE = 'subscribed';
+const REQUEST_CAPTURE_TYPE = 'request.*';
+const RESPONSE_CAPTURE_TYPE = 'response.*';
+const EXAMPLE_CAPTURE_TYPE = 'example.*';
+const REQUEST_OTHER_TYPE = 'request.other';
+const USER_EVENT_NAME = 'user.created';
+const CHANNEL_NAME = 'orders/eu';
+const BODY_FIELD = 'user.name';
+const BODY_VALUE = 'Ada';
+const QUERY_FIELD = 'page';
+
+function typesQuery(...types: string[]): string {
+  return `types=${types.join(',')}`;
+}
+
 describe('stream filter query projection', () => {
   /*
   Scenario: Projecting a single response subscription
@@ -10,11 +30,14 @@ describe('stream filter query projection', () => {
   Then response and request capture types plus the method filter are sent
   */
   it('should add request capture for a response subscription', () => {
-    const filters: INormalizedStreamFilters = { types: ['response'], methods: ['GET'] };
+    const filters: INormalizedStreamFilters = {
+      types: [RESPONSE_TYPE],
+      methods: ['GET'],
+    };
 
     const query = buildStreamQuery(filters);
 
-    expect(query).toBe('types=response.*,request.*&methods=GET');
+    expect(query).toBe(`${typesQuery(RESPONSE_CAPTURE_TYPE, REQUEST_CAPTURE_TYPE)}&methods=GET`);
   });
 
   /*
@@ -24,11 +47,11 @@ describe('stream filter query projection', () => {
   Then request envelopes are included for correlated context
   */
   it('should add request capture for an example subscription', () => {
-    const filters: INormalizedStreamFilters = { types: ['example'] };
+    const filters: INormalizedStreamFilters = { types: [EXAMPLE_TYPE] };
 
     const query = buildStreamQuery(filters);
 
-    expect(query).toBe('types=example.*,request.*');
+    expect(query).toBe(typesQuery(EXAMPLE_CAPTURE_TYPE, REQUEST_CAPTURE_TYPE));
   });
 
   /*
@@ -38,11 +61,11 @@ describe('stream filter query projection', () => {
   Then request.* is not duplicated
   */
   it('should not duplicate request capture when already subscribed', () => {
-    const filters: INormalizedStreamFilters = { types: ['request', 'response'] };
+    const filters: INormalizedStreamFilters = { types: [REQUEST_TYPE, RESPONSE_TYPE] };
 
     const query = buildStreamQuery(filters);
 
-    expect(query).toBe('types=request.*,response.*');
+    expect(query).toBe(typesQuery(REQUEST_CAPTURE_TYPE, RESPONSE_CAPTURE_TYPE));
   });
 
   /*
@@ -52,11 +75,11 @@ describe('stream filter query projection', () => {
   Then no request capture parameter is injected
   */
   it('should not capture requests for push subscriptions', () => {
-    const filters: INormalizedStreamFilters = { types: ['push'] };
+    const filters: INormalizedStreamFilters = { types: [PUSH_TYPE] };
 
     const query = buildStreamQuery(filters);
 
-    expect(query).toBe('types=push');
+    expect(query).toBe(typesQuery(PUSH_TYPE));
   });
 
   /*
@@ -66,11 +89,11 @@ describe('stream filter query projection', () => {
   Then the query selects only the subscribed control frame
   */
   it('should scope control-only subscriptions to subscribed', () => {
-    const filters: INormalizedStreamFilters = { types: ['subscribed'] };
+    const filters: INormalizedStreamFilters = { types: [SUBSCRIBED_TYPE] };
 
     const query = buildStreamQuery(filters);
 
-    expect(query).toBe('types=subscribed');
+    expect(query).toBe(typesQuery(SUBSCRIBED_TYPE));
   });
 
   /*
@@ -81,13 +104,13 @@ describe('stream filter query projection', () => {
   */
   it('should project event names and types', () => {
     const filters: INormalizedStreamFilters = {
-      types: ['event'],
-      events: ['user.created'],
+      types: [EVENT_TYPE],
+      events: [USER_EVENT_NAME],
     };
 
     const query = buildStreamQuery(filters);
 
-    expect(query).toBe('events=user.created&types=event');
+    expect(query).toBe(`events=${USER_EVENT_NAME}&${typesQuery(EVENT_TYPE)}`);
   });
 
   /*
@@ -98,13 +121,13 @@ describe('stream filter query projection', () => {
   */
   it('should preserve encoded channel values', () => {
     const filters: INormalizedStreamFilters = {
-      types: ['push'],
-      channels: ['orders/eu'],
+      types: [PUSH_TYPE],
+      channels: [CHANNEL_NAME],
     };
 
     const query = buildStreamQuery(filters);
 
-    expect(query).toBe('types=push&channels=orders%2Feu');
+    expect(query).toBe(`${typesQuery(PUSH_TYPE)}&channels=${encodeURIComponent(CHANNEL_NAME)}`);
   });
 
   /*
@@ -115,14 +138,16 @@ describe('stream filter query projection', () => {
   */
   it('should encode body and query field filters', () => {
     const filters: INormalizedStreamFilters = {
-      types: ['request'],
-      bodyFields: { 'user.name': ['Ada'] },
-      queryFields: { page: ['1', '2'] },
+      types: [REQUEST_TYPE],
+      bodyFields: { [BODY_FIELD]: [BODY_VALUE] },
+      queryFields: { [QUERY_FIELD]: ['1', '2'] },
     };
 
     const query = buildStreamQuery(filters);
 
-    expect(query).toBe('types=request.*&body.user.name=Ada&query.page=1,2');
+    expect(query).toBe(
+      `${typesQuery(REQUEST_CAPTURE_TYPE)}&body.${BODY_FIELD}=${BODY_VALUE}&query.${QUERY_FIELD}=1,2`
+    );
   });
 
   /*
@@ -133,15 +158,15 @@ describe('stream filter query projection', () => {
   */
   it.each([
     ['request.accepted', 'request.accepted'],
-    ['request.*', 'request.*'],
+    [REQUEST_CAPTURE_TYPE, REQUEST_CAPTURE_TYPE],
     ['request.a*', 'request.a*'],
     ['request*', 'request*'],
-  ])('should not inject request capture for %s', (pattern, expected) => {
-    const filters: INormalizedStreamFilters = { types: ['response', pattern] };
+  ])('should not inject request capture for %s', (pattern, expectedPattern) => {
+    const filters: INormalizedStreamFilters = { types: [RESPONSE_TYPE, pattern] };
 
     const query = buildStreamQuery(filters);
 
-    expect(query).toBe(`types=response.*,${expected}`);
+    expect(query).toBe(typesQuery(RESPONSE_CAPTURE_TYPE, expectedPattern));
   });
 
   /*
@@ -151,10 +176,12 @@ describe('stream filter query projection', () => {
   Then request.* capture is still injected for correlated context
   */
   it('should inject request capture for non-covering request patterns', () => {
-    const filters: INormalizedStreamFilters = { types: ['response', 'request.other'] };
+    const filters: INormalizedStreamFilters = {
+      types: [RESPONSE_TYPE, REQUEST_OTHER_TYPE],
+    };
 
     const query = buildStreamQuery(filters);
 
-    expect(query).toBe('types=response.*,request.other,request.*');
+    expect(query).toBe(typesQuery(RESPONSE_CAPTURE_TYPE, REQUEST_OTHER_TYPE, REQUEST_CAPTURE_TYPE));
   });
 });

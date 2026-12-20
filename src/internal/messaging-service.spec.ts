@@ -8,6 +8,7 @@ Then validation, request shaping, error wrapping, and consumer mapping are enfor
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MockSDKConsumer } from '../async/mock-sdk-consumer';
 import { OASMockApiError, OASMockValidationError } from '../errors';
+import { captureRejection } from '../test-support/errors';
 import { MessagingService } from './messaging-service';
 
 type TMessagingClient = ConstructorParameters<typeof MessagingService>[0];
@@ -46,6 +47,12 @@ describe('MessagingService.fireEvent', () => {
     });
   });
 
+  /*
+  Scenario: Mapping explicit fireEvent options
+  Given explicit delay and global options
+  When fireEvent runs
+  Then the client receives the resolved delay and explicit global flag
+  */
   it('should map explicit delay and global options', async () => {
     client.fireEvent.mockResolvedValue({ success: true });
 
@@ -88,9 +95,12 @@ describe('MessagingService.fireEvent', () => {
   it('should wrap failed fire actions', async () => {
     client.fireEvent.mockResolvedValue({ success: false });
 
-    await expect(service().fireEvent('user.created')).rejects.toMatchObject({
-      message: 'Failed to fire event',
-    });
+    const error = await captureRejection<OASMockApiError>(() =>
+      service().fireEvent('user.created')
+    );
+
+    expect(error).toBeInstanceOf(OASMockApiError);
+    expect(error.message).toBe('Failed to fire event');
   });
 });
 
@@ -147,9 +157,10 @@ describe('MessagingService.pushToChannel', () => {
   it('should wrap failed push actions', async () => {
     client.postMessage.mockResolvedValue({ success: false });
 
-    await expect(service().pushToChannel('/ch')).rejects.toMatchObject({
-      message: 'Failed to push message',
-    });
+    const error = await captureRejection<OASMockApiError>(() => service().pushToChannel('/ch'));
+
+    expect(error).toBeInstanceOf(OASMockApiError);
+    expect(error.message).toBe('Failed to push message');
   });
 });
 
@@ -187,16 +198,22 @@ describe('MessagingService consumers', () => {
   });
 
   /*
-  Scenario: Rejecting malformed consumer list inputs and responses
-  Given an empty channel filter or malformed response containers
+  Scenario: Rejecting an empty consumer channel filter before HTTP
+  Given an empty channel filter
   When getConsumerList runs
-  Then validation rejects before HTTP or malformed responses reject with API errors
+  Then it rejects with OASMockValidationError without calling the client
   */
   it('should reject an empty channel filter before HTTP', async () => {
     await expect(service().getConsumerList('   ')).rejects.toBeInstanceOf(OASMockValidationError);
     expect(client.listConsumers).not.toHaveBeenCalled();
   });
 
+  /*
+  Scenario: Rejecting malformed consumer list responses
+  Given null, non-array, or malformed consumer response containers
+  When getConsumerList runs
+  Then it rejects with OASMockApiError
+  */
   it.each<[string, unknown]>([
     ['null response', null],
     ['non-array consumers', { consumers: {} }],
@@ -209,22 +226,40 @@ describe('MessagingService consumers', () => {
 
   /*
   Scenario: Disconnecting a consumer with optional close controls
-  Given a connection ID and optional code, reason, and abrupt flags
+  Given a connection ID and optional or omitted code, reason, and abrupt flags
   When disconnectConsumer runs
-  Then the compressed query is sent and failures are wrapped
+  Then the client receives the same close controls or an omitted query
   */
-  it('should forward close controls and omit an empty query', async () => {
+  it.each<[string, Parameters<MessagingService['disconnectConsumer']>[1], unknown]>([
+    ['omitted close controls', undefined, undefined],
+    [
+      'explicit close controls',
+      { code: 1000, reason: 'bye', abrupt: true },
+      { code: 1000, reason: 'bye', abrupt: true },
+    ],
+  ])('should forward %s', async (_name, options, expectedQuery) => {
     client.disconnectConsumer.mockResolvedValue({ success: true });
 
-    await service().disconnectConsumer('conn-1');
-    expect(client.disconnectConsumer).toHaveBeenLastCalledWith('conn-1', undefined);
+    await service().disconnectConsumer('conn-1', options);
 
-    await service().disconnectConsumer('conn-1', { code: 1000, reason: 'bye', abrupt: true });
-    expect(client.disconnectConsumer).toHaveBeenLastCalledWith('conn-1', {
-      code: 1000,
-      reason: 'bye',
-      abrupt: true,
-    });
+    expect(client.disconnectConsumer).toHaveBeenCalledWith('conn-1', expectedQuery);
+  });
+
+  /*
+  Scenario: Wrapping a failed disconnect action
+  Given an action response with success false
+  When disconnectConsumer runs
+  Then it throws OASMockApiError naming the connection ID
+  */
+  it('should wrap failed disconnect actions', async () => {
+    client.disconnectConsumer.mockResolvedValue({ success: false });
+
+    const error = await captureRejection<OASMockApiError>(() =>
+      service().disconnectConsumer('conn-1')
+    );
+
+    expect(error).toBeInstanceOf(OASMockApiError);
+    expect(error.message).toBe('Failed to disconnect consumer: conn-1');
   });
 
   /*

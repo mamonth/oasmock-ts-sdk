@@ -5,26 +5,43 @@ When channel trigger/push/sugar methods are called
 Then they delegate to the SDK with the right parameters
 */
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { OASMockValidationError } from '../errors';
-import type { IAsyncChannelActions } from '../internal/ports';
+import type { IAsyncChannelActions } from '../index';
+import { captureError, captureRejection } from '../test-support/errors';
 import { MockSDKAsyncChannel } from './mock-sdk-async-channel';
+import { MockSDKAsyncEventExample, MockSDKAsyncExample } from './mock-sdk-async-example';
 
-const mockAddAsyncExample = vi.fn<IAsyncChannelActions['addAsyncExample']>();
-const mockPushToChannel = vi.fn<IAsyncChannelActions['pushToChannel']>();
-const mockGetConsumerList = vi.fn<IAsyncChannelActions['getConsumerList']>();
-const mockSdk: IAsyncChannelActions = {
-  addAsyncExample: mockAddAsyncExample,
-  pushToChannel: mockPushToChannel,
-  getConsumerList: mockGetConsumerList,
+const CHANNEL = '/schema/user/updates';
+
+const pushCalls: Parameters<IAsyncChannelActions['pushToChannel']>[] = [];
+const consumerListCalls: Parameters<IAsyncChannelActions['getConsumerList']>[] = [];
+const stubSdk: IAsyncChannelActions = {
+  addAsyncExample: async () => 'example-1',
+  pushToChannel: async (...args) => {
+    pushCalls.push(args);
+  },
+  getConsumerList: async (...args) => {
+    consumerListCalls.push(args);
+    return [];
+  },
 };
 
-describe('MockSDKAsyncChannel', () => {
-  const channel = new MockSDKAsyncChannel(mockSdk, '/schema/user/updates', 'ws');
+function createChannel(): MockSDKAsyncChannel {
+  return new MockSDKAsyncChannel(stubSdk, CHANNEL, 'ws');
+}
 
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
+function expectValidationError(fn: () => unknown): void {
+  expect(captureError(fn)).toBeInstanceOf(OASMockValidationError);
+}
+
+beforeEach(() => {
+  pushCalls.length = 0;
+  consumerListCalls.length = 0;
+});
+
+describe('MockSDKAsyncChannel', () => {
+  const channel = createChannel();
 
   /*
   Scenario: Starting an event example builder
@@ -35,10 +52,7 @@ describe('MockSDKAsyncChannel', () => {
   it('should create an event example bound to the channel', () => {
     const example = channel.onEvent('user.created');
 
-    expect(example).toBeDefined();
-    expect(typeof example.push).toBe('function');
-    expect(typeof example.pushOnce).toBe('function');
-    expect(typeof example.withDelay).toBe('function');
+    expect(example).toBeInstanceOf(MockSDKAsyncEventExample);
   });
 
   /*
@@ -50,9 +64,8 @@ describe('MockSDKAsyncChannel', () => {
   it('should create an interval example', () => {
     const example = channel.onInterval('1s');
 
-    expect(example).toBeDefined();
-    expect(typeof example.push).toBe('function');
-    expect(typeof example.withConditions).toBe('function');
+    expect(example).toBeInstanceOf(MockSDKAsyncExample);
+    expect(example).not.toBeInstanceOf(MockSDKAsyncEventExample);
   });
 
   /*
@@ -62,13 +75,9 @@ describe('MockSDKAsyncChannel', () => {
   Then pushes a broadcast message via the SDK
   */
   it('should push a broadcast message', async () => {
-    mockPushToChannel.mockResolvedValue(undefined);
-
     await channel.push({ kind: 'ping' });
 
-    expect(mockPushToChannel).toHaveBeenCalledWith('/schema/user/updates', {
-      payload: { kind: 'ping' },
-    });
+    expect(pushCalls).toEqual([[CHANNEL, { payload: { kind: 'ping' } }]]);
   });
 
   /*
@@ -78,15 +87,18 @@ describe('MockSDKAsyncChannel', () => {
   Then pushes a broadcast message with the options and payload via the SDK
   */
   it('should forward push options', async () => {
-    mockPushToChannel.mockResolvedValue(undefined);
-
     await channel.push({ kind: 'ping' }, { delay: 250, connectionId: 'conn-1' });
 
-    expect(mockPushToChannel).toHaveBeenCalledWith('/schema/user/updates', {
-      delay: 250,
-      connectionId: 'conn-1',
-      payload: { kind: 'ping' },
-    });
+    expect(pushCalls).toEqual([
+      [
+        CHANNEL,
+        {
+          delay: 250,
+          connectionId: 'conn-1',
+          payload: { kind: 'ping' },
+        },
+      ],
+    ]);
   });
 
   /*
@@ -96,11 +108,9 @@ describe('MockSDKAsyncChannel', () => {
   Then delegates to the SDK with the channel filter
   */
   it('should list consumers scoped to the channel', async () => {
-    mockGetConsumerList.mockResolvedValue([]);
-
     await channel.getConsumerList();
 
-    expect(mockGetConsumerList).toHaveBeenCalledWith('/schema/user/updates');
+    expect(consumerListCalls).toEqual([[CHANNEL]]);
   });
 });
 
@@ -114,17 +124,29 @@ describe('MockSDKAsyncChannel validation', () => {
   it.each<[string, unknown]>([
     ['null actions', null],
     ['empty actions object', {}],
-    ['missing addAsyncExample', { pushToChannel: vi.fn(), getConsumerList: vi.fn() }],
-    ['missing pushToChannel', { addAsyncExample: vi.fn(), getConsumerList: vi.fn() }],
-    ['missing getConsumerList', { addAsyncExample: vi.fn(), pushToChannel: vi.fn() }],
+    ['missing addAsyncExample', { pushToChannel: async () => {}, getConsumerList: async () => [] }],
+    [
+      'missing pushToChannel',
+      { addAsyncExample: async () => 'example-1', getConsumerList: async () => [] },
+    ],
+    [
+      'missing getConsumerList',
+      { addAsyncExample: async () => 'example-1', pushToChannel: async () => {} },
+    ],
     [
       'non-callable getConsumerList',
-      { addAsyncExample: vi.fn(), pushToChannel: vi.fn(), getConsumerList: 'no' },
+      {
+        addAsyncExample: async () => 'example-1',
+        pushToChannel: async () => {},
+        getConsumerList: 'no',
+      },
     ],
   ])('should reject %s actions', (_name, actions) => {
-    expect(
-      () => new MockSDKAsyncChannel(actions as IAsyncChannelActions, '/schema/user/updates', 'ws')
-    ).toThrow(OASMockValidationError);
+    expectValidationError(
+      () =>
+        // @ts-expect-error intentionally invalid runtime SDK actions
+        new MockSDKAsyncChannel(actions, CHANNEL, 'ws')
+    );
   });
 
   /*
@@ -133,14 +155,16 @@ describe('MockSDKAsyncChannel validation', () => {
   When MockSDKAsyncChannel is constructed
   Then it throws OASMockValidationError
   */
-  it.each<[string, string, 'ws' | 'http' | 'signalr']>([
+  it.each<[string, string, unknown]>([
     ['empty address', '', 'ws'],
     ['whitespace address', '   ', 'ws'],
-    ['unsupported protocol', '/schema/user/updates', 'ftp' as 'ws'],
-    ['empty protocol', '/schema/user/updates', '' as 'ws'],
+    ['unsupported protocol', CHANNEL, 'ftp'],
+    ['empty protocol', CHANNEL, ''],
   ])('should reject %s', (_name, address, protocol) => {
-    expect(() => new MockSDKAsyncChannel(mockSdk, address, protocol)).toThrow(
-      OASMockValidationError
+    expectValidationError(
+      () =>
+        // @ts-expect-error intentionally invalid runtime protocol
+        new MockSDKAsyncChannel(stubSdk, address, protocol)
     );
   });
 
@@ -156,11 +180,12 @@ describe('MockSDKAsyncChannel validation', () => {
     ['string', 'options'],
     ['number', 1],
   ])('push should reject %s options', async (_name, options) => {
-    const channel = new MockSDKAsyncChannel(mockSdk, '/schema/user/updates', 'ws');
+    const error = await captureRejection(() => {
+      // @ts-expect-error intentionally malformed runtime push options
+      return createChannel().push({ kind: 'ping' }, options);
+    });
 
-    await expect(
-      channel.push({ kind: 'ping' }, options as Parameters<typeof channel.push>[1])
-    ).rejects.toBeInstanceOf(OASMockValidationError);
-    expect(mockPushToChannel).not.toHaveBeenCalled();
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(pushCalls).toEqual([]);
   });
 });

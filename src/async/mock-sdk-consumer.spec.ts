@@ -7,8 +7,8 @@ Then fields, default protocol, and delegated actions behave consistently
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { OASMockValidationError } from '../errors';
-import type { IConsumerActions } from '../internal/ports';
-import type { IConsumerStream, TConsumerProtocol } from '../types';
+import type { IConsumerActions, IMockSDKConsumerInit } from '../index';
+import { captureError } from '../test-support/errors';
 import { MockSDKConsumer } from './mock-sdk-consumer';
 
 const mockDisconnectConsumer = vi.fn<IConsumerActions['disconnectConsumer']>();
@@ -17,6 +17,16 @@ const mockSdk: IConsumerActions = {
   disconnectConsumer: mockDisconnectConsumer,
   pushToChannel: mockPushToChannel,
 };
+
+const validInit: IMockSDKConsumerInit = {
+  sdk: mockSdk,
+  connectionId: 'conn-1',
+  channel: '/ch',
+};
+
+function expectValidationError(fn: () => unknown): void {
+  expect(captureError(fn)).toBeInstanceOf(OASMockValidationError);
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -30,14 +40,16 @@ describe('MockSDKConsumer', () => {
   Then all record fields are exposed
   */
   it('should construct from an options object', () => {
-    const consumer = new MockSDKConsumer({
-      sdk: mockSdk,
+    const init: IMockSDKConsumerInit = {
+      ...validInit,
       connectionId: 'conn-1',
       channel: '/qoden/OpenOrders',
       protocol: 'signalr',
       streams: [{ streamId: 's1' }],
       path: '/qoden/ws/account/qa-A',
-    });
+    };
+
+    const consumer = new MockSDKConsumer(init);
 
     expect(consumer).toMatchObject({
       connectionId: 'conn-1',
@@ -93,11 +105,7 @@ describe('MockSDKConsumer', () => {
   it('should delegate disconnect and push to the SDK', async () => {
     mockDisconnectConsumer.mockResolvedValue(undefined);
     mockPushToChannel.mockResolvedValue(undefined);
-    const consumer = new MockSDKConsumer({
-      sdk: mockSdk,
-      connectionId: 'conn-1',
-      channel: '/ch',
-    });
+    const consumer = new MockSDKConsumer(validInit);
 
     await consumer.disconnect({ code: 1000 });
     await consumer.push({ ok: true });
@@ -124,14 +132,11 @@ describe('MockSDKConsumer validation', () => {
     ['non-callable disconnectConsumer', { disconnectConsumer: 'no', pushToChannel: vi.fn() }],
     ['non-callable pushToChannel', { disconnectConsumer: vi.fn(), pushToChannel: 1 }],
   ])('should reject %s in options', (_name, sdk) => {
-    expect(
+    expectValidationError(
       () =>
-        new MockSDKConsumer({
-          sdk: sdk as IConsumerActions,
-          connectionId: 'conn-1',
-          channel: '/ch',
-        })
-    ).toThrow(OASMockValidationError);
+        // @ts-expect-error intentionally invalid runtime SDK actions
+        new MockSDKConsumer({ ...validInit, sdk })
+    );
   });
 
   /*
@@ -141,14 +146,11 @@ describe('MockSDKConsumer validation', () => {
   Then it throws OASMockValidationError
   */
   it('should reject invalid actions passed positionally', () => {
-    expect(
+    expectValidationError(
       () =>
-        new MockSDKConsumer(
-          { disconnectConsumer: vi.fn() } as unknown as IConsumerActions,
-          'conn-1',
-          '/ch'
-        )
-    ).toThrow(OASMockValidationError);
+        // @ts-expect-error intentionally incomplete runtime SDK actions
+        new MockSDKConsumer({ disconnectConsumer: vi.fn() }, 'conn-1', '/ch')
+    );
   });
 
   /*
@@ -165,15 +167,11 @@ describe('MockSDKConsumer validation', () => {
     ['whitespace channel', { channel: '  ' }],
     ['non-string channel', { channel: null }],
   ])('should reject %s', (_name, fields) => {
-    expect(
+    expectValidationError(
       () =>
-        new MockSDKConsumer({
-          sdk: mockSdk,
-          connectionId: 'conn-1',
-          channel: '/ch',
-          ...fields,
-        } as never)
-    ).toThrow(OASMockValidationError);
+        // @ts-expect-error intentionally invalid runtime identifiers
+        new MockSDKConsumer({ ...validInit, ...fields })
+    );
   });
 
   /*
@@ -188,15 +186,11 @@ describe('MockSDKConsumer validation', () => {
     ['null protocol', null],
     ['numeric protocol', 1],
   ])('should reject %s', (_name, protocol) => {
-    expect(
+    expectValidationError(
       () =>
-        new MockSDKConsumer({
-          sdk: mockSdk,
-          connectionId: 'conn-1',
-          channel: '/ch',
-          protocol: protocol as TConsumerProtocol,
-        })
-    ).toThrow(OASMockValidationError);
+        // @ts-expect-error intentionally invalid runtime protocol
+        new MockSDKConsumer({ ...validInit, protocol })
+    );
   });
 
   /*
@@ -210,15 +204,11 @@ describe('MockSDKConsumer validation', () => {
     ['null path', null],
     ['object path', {}],
   ])('should reject %s', (_name, path) => {
-    expect(
+    expectValidationError(
       () =>
-        new MockSDKConsumer({
-          sdk: mockSdk,
-          connectionId: 'conn-1',
-          channel: '/ch',
-          path: path as string,
-        })
-    ).toThrow(OASMockValidationError);
+        // @ts-expect-error intentionally invalid runtime path
+        new MockSDKConsumer({ ...validInit, path })
+    );
   });
 
   /*
@@ -236,14 +226,10 @@ describe('MockSDKConsumer validation', () => {
     ['non-string stream field', [{ streamId: 1 }]],
     ['null stream field', [{ connectionId: null }]],
   ])('should reject %s', (_name, streams) => {
-    expect(
+    expectValidationError(
       () =>
-        new MockSDKConsumer({
-          sdk: mockSdk,
-          connectionId: 'conn-1',
-          channel: '/ch',
-          streams: streams as IConsumerStream[],
-        })
-    ).toThrow(OASMockValidationError);
+        // @ts-expect-error intentionally invalid runtime streams
+        new MockSDKConsumer({ ...validInit, streams })
+    );
   });
 });

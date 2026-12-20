@@ -1,16 +1,20 @@
 import {
+  type AsyncTrigger,
   type ConditionType,
   type CookieRecord,
   type HeaderRecord,
   type IAsyncChannel,
+  type IAsyncChannelActions,
   type IAsyncEventExample,
   type IAsyncExample,
+  type IAsyncExampleRegistrar,
   type IAsyncExampleRequest,
   type IAsyncPushOptions,
   type IAsyncReplyExample,
   type IAsyncReplyResponse,
   type IClearExamplesOptions,
   type IConsumer,
+  type IConsumerActions,
   type IConsumerEnvelope,
   type IConsumerStream,
   type IDisconnectOptions,
@@ -18,9 +22,11 @@ import {
   type IExampleCleanupResult,
   type IExampleEnvelope,
   type IExampleIds,
+  type IExampleRegistrar,
   type IFireEventOptions,
   type IGetRequestHistoryOptions,
   type IManageEnvelope,
+  type IMockSDKConsumerInit,
   type IMockSDKOptions,
   type IOASMockApiErrorOptions,
   type IOASMockValidationErrorOptions,
@@ -74,6 +80,7 @@ import {
   type URLSearchParamsInit,
   type WebSocketLike,
 } from 'oasmock-sdk';
+import type { PUBLIC_RUNTIME_EXPORTS } from './_shared/constants';
 
 type Equal<X, Y> =
   (<T>() => T extends X ? 1 : 2) extends <T>() => T extends Y ? 1 : 2 ? true : false;
@@ -93,9 +100,17 @@ export const PUBLIC_VALUE_EXPORTS = [
   SDKEvent,
 ] as const;
 
-export type PublicValueExportCount = Assert<Equal<(typeof PUBLIC_VALUE_EXPORTS)['length'], 11>>;
+export type PublicValueExportCount = Assert<
+  Equal<(typeof PUBLIC_VALUE_EXPORTS)['length'], (typeof PUBLIC_RUNTIME_EXPORTS)['length']>
+>;
 
 export type SdkEventValues = Assert<Equal<SDKEvent, 'connect' | 'receive' | '*'>>;
+
+export const SDK_EVENT_RUNTIME_VALUES = [SDKEvent.CONNECT, SDKEvent.RECEIVE, SDKEvent.ANY] as const;
+
+export type SdkEventRuntimeValues = Assert<
+  Equal<typeof SDK_EVENT_RUNTIME_VALUES, readonly ['connect', 'receive', '*']>
+>;
 
 export type MockSdkConstructorAcceptsOptions = Assert<
   Equal<ConstructorParameters<typeof MockSDK>[1], IMockSDKOptions | undefined>
@@ -284,6 +299,153 @@ export type NonVoidExpressionCallbackAssignableToSubscribe = Assert<
 
 export type MockSdkOnEventOptionsExcludeTypes = Assert<
   Equal<Parameters<MockSDK['onEvent']>[2], Omit<IStreamFilters, 'types'> | undefined>
+>;
+
+export type MockSdkAsyncConsumersSurface = Assert<
+  Equal<
+    MockSDK['asyncConsumers'],
+    {
+      getList: () => Promise<IConsumer[]>;
+      disconnect: (connectionId: string, options?: IDisconnectOptions) => Promise<void>;
+    }
+  >
+>;
+
+export type MockSdkCloseReturnsVoid = Assert<Equal<ReturnType<MockSDK['close']>, void>>;
+
+export type MockSdkCloseTakesNoArgs = Assert<Equal<Parameters<MockSDK['close']>, []>>;
+
+export type MockSdkDisposeReturnsVoid = Assert<Equal<ReturnType<MockSDK['dispose']>, void>>;
+
+export type MockSdkDisposeTakesNoArgs = Assert<Equal<Parameters<MockSDK['dispose']>, []>>;
+
+export type MockSdkSetExampleAcceptsArgs = Assert<
+  Equal<Parameters<MockSDK['setExample']>, [IRequestConditions, IResponseData]>
+>;
+
+export type MockSdkSetExampleReturnsId = Assert<
+  Equal<ReturnType<MockSDK['setExample']>, Promise<string>>
+>;
+
+export type MockSdkDeleteExampleAcceptsId = Assert<
+  Equal<Parameters<MockSDK['deleteExample']>, [string]>
+>;
+
+export type MockSdkDeleteExampleReturnsVoid = Assert<
+  Equal<ReturnType<MockSDK['deleteExample']>, Promise<void>>
+>;
+
+export type MockSdkClearExamplesAcceptsOptions = Assert<
+  Equal<Parameters<MockSDK['clearExamples']>[0], IClearExamplesOptions | undefined>
+>;
+
+export type MockSdkClearExamplesReturnsResult = Assert<
+  Equal<ReturnType<MockSDK['clearExamples']>, Promise<IExampleCleanupResult>>
+>;
+
+export type MockSdkFireEventArgs = Assert<
+  Equal<
+    [Parameters<MockSDK['fireEvent']>[0], Parameters<MockSDK['fireEvent']>[1]],
+    [string, IFireEventOptions | undefined]
+  >
+>;
+
+export type MockSdkFireEventReturnsVoid = Assert<
+  Equal<ReturnType<MockSDK['fireEvent']>, Promise<void>>
+>;
+
+export type MockSdkPushToChannelArgs = Assert<
+  Equal<
+    [Parameters<MockSDK['pushToChannel']>[0], Parameters<MockSDK['pushToChannel']>[1]],
+    [string, IPushMessageOptions | undefined]
+  >
+>;
+
+export type MockSdkPushToChannelReturnsVoid = Assert<
+  Equal<ReturnType<MockSDK['pushToChannel']>, Promise<void>>
+>;
+
+export type MockSdkDisconnectConsumerArgs = Assert<
+  Equal<
+    [Parameters<MockSDK['disconnectConsumer']>[0], Parameters<MockSDK['disconnectConsumer']>[1]],
+    [string, IDisconnectOptions | undefined]
+  >
+>;
+
+export type MockSdkDisconnectConsumerReturnsVoid = Assert<
+  Equal<ReturnType<MockSDK['disconnectConsumer']>, Promise<void>>
+>;
+
+export type MockSdkOnRequestArgs = Assert<
+  Equal<
+    [Parameters<MockSDK['onRequest']>[0], Parameters<MockSDK['onRequest']>[1]],
+    [string, TMethod | undefined]
+  >
+>;
+
+export type MockSdkOnRequestReturnsRequest = Assert<
+  Equal<ReturnType<MockSDK['onRequest']>, MockSDKRequest>
+>;
+
+export type MockSdkAsyncChannelArgs = Assert<
+  Equal<
+    [Parameters<MockSDK['asyncChannel']>[0], Parameters<MockSDK['asyncChannel']>[1]],
+    [string, TAsyncProtocol | undefined]
+  >
+>;
+
+export type MockSdkAsyncChannelReturnsChannel = Assert<
+  Equal<ReturnType<MockSDK['asyncChannel']>, IAsyncChannel>
+>;
+
+export type AsyncTriggerShape = Assert<
+  Equal<AsyncTrigger, { kind: 'event'; name?: string } | { kind: 'interval'; interval: number }>
+>;
+
+export type ConsumerActionsShape = Assert<
+  Equal<
+    IConsumerActions,
+    {
+      disconnectConsumer(connectionId: string, options?: IDisconnectOptions): Promise<void>;
+      pushToChannel(channel: string, options?: IPushMessageOptions): Promise<void>;
+    }
+  >
+>;
+
+export type AsyncExampleRegistrarShape = Assert<
+  Equal<IAsyncExampleRegistrar, { addAsyncExample(params: IAsyncExampleRequest): Promise<string> }>
+>;
+
+export type AsyncChannelActionsShape = Assert<
+  Equal<
+    IAsyncChannelActions,
+    {
+      addAsyncExample(params: IAsyncExampleRequest): Promise<string>;
+      pushToChannel(channel: string, options?: IPushMessageOptions): Promise<void>;
+      getConsumerList(channel?: string): Promise<IConsumer[]>;
+    }
+  >
+>;
+
+export type ExampleRegistrarShape = Assert<
+  Equal<
+    IExampleRegistrar,
+    { setExample(conditions: IRequestConditions, responseData: IResponseData): Promise<string> }
+  >
+>;
+
+export type MockSdkConsumerInitShape = Assert<
+  Equal<
+    IMockSDKConsumerInit,
+    {
+      sdk: IConsumerActions;
+      connectionId: string;
+      channel: string;
+      protocol?: TConsumerProtocol;
+      streams?: IConsumerStream[];
+      path?: string;
+    }
+  >
 >;
 
 export type MockSdkGetConsumerListReturnsConsumers = Assert<
@@ -858,5 +1020,33 @@ export function consumerConstructors(sdk: MockSDK): MockSDKConsumer[] {
     new MockSDKConsumer({ sdk, connectionId: 'conn-1', channel: '/ch' }),
     new MockSDKConsumer(sdk, 'conn-1', '/ch'),
     new MockSDKConsumer(sdk, 'conn-1', '/ch', 'ws', [], '/hub/ws/account/qa'),
+  ];
+}
+
+export function lowLevelConstructionSurface(
+  actions: IConsumerActions,
+  asyncRegistrar: IAsyncExampleRegistrar,
+  channelActions: IAsyncChannelActions,
+  exampleRegistrar: IExampleRegistrar
+): [
+  MockSDKConsumer,
+  MockSDKAsyncChannel,
+  MockSDKAsyncExample,
+  MockSDKAsyncEventExample,
+  MockSDKRequest,
+] {
+  const consumerInit: IMockSDKConsumerInit = {
+    sdk: actions,
+    connectionId: 'conn-1',
+    channel: '/ch',
+  };
+  const intervalTrigger: AsyncTrigger = { kind: 'interval', interval: 1000 };
+  const eventTrigger: AsyncTrigger = { kind: 'event', name: 'user.created' };
+  return [
+    new MockSDKConsumer(consumerInit),
+    new MockSDKAsyncChannel(channelActions, '/ch', 'signalr'),
+    new MockSDKAsyncExample(asyncRegistrar, '/ch', 'ws', intervalTrigger),
+    new MockSDKAsyncEventExample(asyncRegistrar, '/ch', 'ws', eventTrigger),
+    new MockSDKRequest(exampleRegistrar, { path: '/orders', method: 'POST' }),
   ];
 }

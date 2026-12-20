@@ -9,6 +9,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { OASMockValidationError } from './errors';
 import type { MockSDK } from './mock-sdk';
 import { MockSDKRequest } from './mock-sdk-request';
+import { captureError, captureRejection } from './test-support/errors';
 import type { IRequestConditions, IResponseData } from './types';
 
 describe('MockSDKRequest', () => {
@@ -17,12 +18,19 @@ describe('MockSDKRequest', () => {
     setExample: mockSetExample,
   } as unknown as MockSDK;
 
-  function firstSetExampleCall(): [IRequestConditions, IResponseData] {
-    const call = mockSetExample.mock.calls[0];
-    if (!call) {
-      throw new Error('Expected setExample to be called');
-    }
-    return call;
+  function createRequest(conditions: IRequestConditions = { path: '/test' }): MockSDKRequest {
+    return new MockSDKRequest(mockSdk, conditions);
+  }
+
+  function captureSetExampleCalls(
+    result = 'example-id'
+  ): Array<[IRequestConditions, IResponseData]> {
+    const calls: Array<[IRequestConditions, IResponseData]> = [];
+    mockSetExample.mockImplementation(async (conditions, data) => {
+      calls.push([conditions, data]);
+      return result;
+    });
+    return calls;
   }
 
   beforeEach(() => {
@@ -37,7 +45,7 @@ describe('MockSDKRequest', () => {
     Then stores SDK reference and copies conditions
     */
     it('should store SDK reference and initial conditions', () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test', method: 'POST' });
+      const request = createRequest({ path: '/test', method: 'POST' });
       expect(request.sdk).toBe(mockSdk);
       expect(request.conditions.path).toBe('/test');
       expect(request.conditions.method).toBe('POST');
@@ -58,9 +66,9 @@ describe('MockSDKRequest', () => {
       ['missing setExample', {}],
       ['non-callable setExample', { setExample: 'not-a-function' }],
     ])('should reject %s SDK dependency', (_name, sdk) => {
-      expect(() => new MockSDKRequest(sdk as never, { path: '/test' })).toThrow(
-        OASMockValidationError
-      );
+      const error = captureError(() => new MockSDKRequest(sdk as never, { path: '/test' }));
+
+      expect(error).toBeInstanceOf(OASMockValidationError);
     });
   });
 
@@ -72,7 +80,7 @@ describe('MockSDKRequest', () => {
     Then adds header runtime expressions to conditions
     */
     it('should add header conditions', () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
       request.withHeaders({ authorization: 'Bearer token', 'x-custom': 'value' });
 
       expect(request.conditions).toMatchObject({
@@ -89,7 +97,7 @@ describe('MockSDKRequest', () => {
     Then joins array values with comma-space separator
     */
     it('should handle array header values', () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
       request.withHeaders({ accept: ['application/json', 'text/plain'] });
 
       expect(request.conditions['{$request.header.accept}']).toBe('application/json, text/plain');
@@ -102,7 +110,7 @@ describe('MockSDKRequest', () => {
     Then returns same instance for method chaining
     */
     it('should be chainable', () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
       const returned = request.withHeaders({ auth: 'token' });
       expect(returned).toBe(request);
     });
@@ -116,7 +124,7 @@ describe('MockSDKRequest', () => {
     Then adds query runtime expressions to conditions
     */
     it('should add query parameter conditions from Record', () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
       request.withSearchParams({ id: '123', filter: 'active' });
 
       expect(request.conditions).toMatchObject({
@@ -134,7 +142,7 @@ describe('MockSDKRequest', () => {
     */
     it('should add query parameter conditions from URLSearchParams', () => {
       const params = new URLSearchParams('id=123&filter=active');
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
       request.withSearchParams(params);
 
       expect(request.conditions['{$request.query.id}']).toBe('123');
@@ -148,7 +156,7 @@ describe('MockSDKRequest', () => {
     Then joins array values with comma separator
     */
     it('should handle array values', () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
       request.withSearchParams({ tags: ['js', 'ts'] });
 
       expect(request.conditions['{$request.query.tags}']).toBe('js,ts');
@@ -161,7 +169,7 @@ describe('MockSDKRequest', () => {
     Then parses string and adds query runtime expressions
     */
     it('should handle query string', () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
       request.withSearchParams('id=123&filter=active');
 
       expect(request.conditions['{$request.query.id}']).toBe('123');
@@ -175,7 +183,7 @@ describe('MockSDKRequest', () => {
     Then adds query runtime expressions
     */
     it('should handle array of entries', () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
       request.withSearchParams([
         ['id', '123'],
         ['filter', 'active'],
@@ -192,7 +200,7 @@ describe('MockSDKRequest', () => {
     Then adds query runtime expressions
     */
     it('should handle iterable (Map)', () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
       const map = new Map([
         ['id', '123'],
         ['filter', 'active'],
@@ -210,7 +218,7 @@ describe('MockSDKRequest', () => {
     Then returns same instance for method chaining
     */
     it('should be chainable', () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
       const returned = request.withSearchParams({ id: '123' });
       expect(returned).toBe(request);
     });
@@ -224,7 +232,7 @@ describe('MockSDKRequest', () => {
     Then adds cookie runtime expressions to conditions
     */
     it('should add cookie conditions', () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
       request.withCookies({ session: 'abc123', uid: '42' });
 
       expect(request.conditions).toMatchObject({
@@ -241,7 +249,7 @@ describe('MockSDKRequest', () => {
     Then returns same instance for method chaining
     */
     it('should be chainable', () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
       const returned = request.withCookies({ session: 'abc' });
       expect(returned).toBe(request);
     });
@@ -255,21 +263,24 @@ describe('MockSDKRequest', () => {
     Then calls SDK setExample with conditions and returns example ID
     */
     it('should call SDK setExample with accumulated conditions', async () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' })
+      const request = createRequest()
         .withHeaders({ authorization: 'Bearer token' })
         .withSearchParams({ id: '123' });
-
-      mockSetExample.mockResolvedValue('example-id');
+      const calls = captureSetExampleCalls();
 
       const responseData = { code: 201, body: { created: true } };
       const result = await request.respondWith(responseData);
 
-      expect(mockSetExample).toHaveBeenCalledOnce();
-      const [conditions, data] = firstSetExampleCall();
-      expect(conditions.path).toBe('/test');
-      expect(conditions['{$request.header.authorization}']).toBe('Bearer token');
-      expect(conditions['{$request.query.id}']).toBe('123');
-      expect(data).toEqual(responseData);
+      expect(calls).toEqual([
+        [
+          expect.objectContaining({
+            path: '/test',
+            '{$request.header.authorization}': 'Bearer token',
+            '{$request.query.id}': '123',
+          }),
+          responseData,
+        ],
+      ]);
       expect(result).toBe('example-id');
     });
 
@@ -280,16 +291,13 @@ describe('MockSDKRequest', () => {
     Then passes ttl through to SDK setExample
     */
     it('should forward ttl to setExample', async () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
-      mockSetExample.mockResolvedValue('example-id');
+      const request = createRequest();
+      const calls = captureSetExampleCalls();
 
       const responseData = { code: 200, ttl: 30 };
       await request.respondWith(responseData);
 
-      expect(mockSetExample).toHaveBeenCalledOnce();
-      const [conditions, data] = firstSetExampleCall();
-      expect(conditions.path).toBe('/test');
-      expect(data).toEqual(responseData);
+      expect(calls).toEqual([[{ path: '/test' }, responseData]]);
     });
   });
 
@@ -301,15 +309,13 @@ describe('MockSDKRequest', () => {
     Then calls SDK setExample with once flag set to true
     */
     it('should call SDK setExample with once flag', async () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
-      mockSetExample.mockResolvedValue('example-id');
+      const request = createRequest();
+      const calls = captureSetExampleCalls();
 
       const responseData = { code: 200 };
       const result = await request.respondWithOnce(responseData);
 
-      expect(mockSetExample).toHaveBeenCalledOnce();
-      const [_conditions, data] = firstSetExampleCall();
-      expect(data.once).toBe(true);
+      expect(calls).toEqual([[{ path: '/test' }, { code: 200, once: true }]]);
       expect(result).toBe('example-id');
     });
   });
@@ -322,7 +328,7 @@ describe('MockSDKRequest', () => {
     Then body runtime-expression conditions are accumulated and chained
     */
     it('should add body conditions', () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
       const returned = request.withBody({ 'items.id': '1', kind: 'checkout' });
 
       expect(returned).toBe(request);
@@ -340,7 +346,7 @@ describe('MockSDKRequest', () => {
     Then state runtime-expression conditions are accumulated
     */
     it('should add state conditions', () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
       request.withState({ counter: { increment: 1 }, flag: true });
 
       expect(request.conditions).toMatchObject({
@@ -357,7 +363,7 @@ describe('MockSDKRequest', () => {
     Then env runtime-expression conditions are accumulated
     */
     it('should add env conditions', () => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
       request.withEnv({ API_KEY: 'secret', REGION: 'eu' });
 
       expect(request.conditions).toMatchObject({
@@ -378,7 +384,7 @@ describe('MockSDKRequest', () => {
       ['header', 'header', 'x-tenant', 'acme', '{$request.header.x-tenant}'],
       ['event', 'event', 'name', 'user.created', '{$event.name}'],
     ])('should add %s condition', (_label, type, key, value, expectedKey) => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
       const returned = request.withCondition(type, key, value);
 
       expect(returned).toBe(request);
@@ -392,31 +398,24 @@ describe('MockSDKRequest', () => {
     Then throws OASMockValidationError instead of a raw TypeError
     */
     it.each<[string, () => unknown]>([
-      ['withBody(null)', () => new MockSDKRequest(mockSdk, { path: '/x' }).withBody(null as never)],
-      ['withBody(array)', () => new MockSDKRequest(mockSdk, { path: '/x' }).withBody([] as never)],
-      [
-        'withState(null)',
-        () => new MockSDKRequest(mockSdk, { path: '/x' }).withState(null as never),
-      ],
-      ['withEnv(null)', () => new MockSDKRequest(mockSdk, { path: '/x' }).withEnv(null as never)],
-      [
-        'withEnv(number)',
-        () => new MockSDKRequest(mockSdk, { path: '/x' }).withEnv({ A: 1 } as never),
-      ],
-      [
-        'withBody(array value)',
-        () => new MockSDKRequest(mockSdk, { path: '/x' }).withBody({ a: [] }),
-      ],
+      ['withBody(null)', () => createRequest({ path: '/x' }).withBody(null as never)],
+      ['withBody(array)', () => createRequest({ path: '/x' }).withBody([] as never)],
+      ['withState(null)', () => createRequest({ path: '/x' }).withState(null as never)],
+      ['withEnv(null)', () => createRequest({ path: '/x' }).withEnv(null as never)],
+      ['withEnv(number)', () => createRequest({ path: '/x' }).withEnv({ A: 1 } as never)],
+      ['withBody(array value)', () => createRequest({ path: '/x' }).withBody({ a: [] })],
       [
         'withCondition bad type',
-        () => new MockSDKRequest(mockSdk, { path: '/x' }).withCondition('bad' as never, 'k', 'v'),
+        () => createRequest({ path: '/x' }).withCondition('bad' as never, 'k', 'v'),
       ],
       [
         'withCondition bad value',
-        () => new MockSDKRequest(mockSdk, { path: '/x' }).withCondition('query', 'k', []),
+        () => createRequest({ path: '/x' }).withCondition('query', 'k', []),
       ],
     ])('should reject %s', (_label, call) => {
-      expect(call).toThrow(OASMockValidationError);
+      const error = captureError(call);
+
+      expect(error).toBeInstanceOf(OASMockValidationError);
     });
   });
 
@@ -435,8 +434,9 @@ describe('MockSDKRequest', () => {
       ['non-string value', { x: 1 }],
       ['mixed array value', { x: ['a', 2] }],
     ])('withHeaders should reject %s', (_name, headers) => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
-      expect(() => request.withHeaders(headers as never)).toThrow(OASMockValidationError);
+      const error = captureError(() => createRequest().withHeaders(headers as never));
+
+      expect(error).toBeInstanceOf(OASMockValidationError);
     });
 
     /*
@@ -452,8 +452,9 @@ describe('MockSDKRequest', () => {
       ['number', 1],
       ['non-string value', { session: 1 }],
     ])('withCookies should reject %s', (_name, cookies) => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
-      expect(() => request.withCookies(cookies as never)).toThrow(OASMockValidationError);
+      const error = captureError(() => createRequest().withCookies(cookies as never));
+
+      expect(error).toBeInstanceOf(OASMockValidationError);
     });
 
     /*
@@ -471,8 +472,9 @@ describe('MockSDKRequest', () => {
       ['non-string record value', { id: 1 }],
       ['non-string array entry', { id: ['a', 2] }],
     ])('withSearchParams should reject %s', (_name, params) => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
-      expect(() => request.withSearchParams(params as never)).toThrow(OASMockValidationError);
+      const error = captureError(() => createRequest().withSearchParams(params as never));
+
+      expect(error).toBeInstanceOf(OASMockValidationError);
     });
 
     /*
@@ -486,13 +488,13 @@ describe('MockSDKRequest', () => {
       ['array', []],
       ['string', 'data'],
     ])('respondWith should delegate %s response data to setExample', async (_name, responseData) => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
-      mockSetExample.mockResolvedValue('example-id');
+      const request = createRequest();
+      const calls = captureSetExampleCalls();
 
       const result = await request.respondWith(responseData as never);
 
       expect(result).toBe('example-id');
-      expect(mockSetExample).toHaveBeenCalledWith({ path: '/test' }, responseData);
+      expect(calls).toEqual([[{ path: '/test' }, responseData]]);
     });
 
     /*
@@ -506,15 +508,14 @@ describe('MockSDKRequest', () => {
       ['array', []],
       ['string', 'data'],
     ])('respondWithOnce should reject %s response data', async (_name, responseData) => {
-      const request = new MockSDKRequest(mockSdk, { path: '/test' });
+      const request = createRequest();
+      const calls = captureSetExampleCalls();
 
-      await expect(request.respondWithOnce(responseData as never)).rejects.toBeInstanceOf(
-        OASMockValidationError
-      );
-      await expect(request.respondWithOnce(responseData as never)).rejects.toThrow(
-        'Response data must be a non-null object'
-      );
-      expect(mockSetExample).not.toHaveBeenCalled();
+      const error = await captureRejection(() => request.respondWithOnce(responseData as never));
+
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      expect((error as Error).message).toBe('Response data must be a non-null object');
+      expect(calls).toEqual([]);
     });
   });
 });

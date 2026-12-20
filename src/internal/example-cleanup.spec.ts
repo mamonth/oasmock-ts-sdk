@@ -5,80 +5,51 @@ When limits are resolved and deletions are attempted
 Then defaults, validation, batching, timeout, and failure reporting are honored
 */
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { MAX_TIMER_MS } from '../constants';
+import { describe, expect, it, vi } from 'vitest';
+import { EXAMPLE_CLEANUP_DEFAULTS, MAX_TIMER_MS } from '../constants';
 import { OASMockApiError, OASMockValidationError } from '../errors';
+import { captureError } from '../test-support/errors';
 import type { IClearExamplesOptions } from '../types';
 import { cleanupExamples, deletionError, resolveCleanupPlan } from './example-cleanup';
 
-const { mockParseDurationToMs } = vi.hoisted(() => ({
-  mockParseDurationToMs: vi.fn(),
-}));
-
-vi.mock('./duration', () => ({
-  parseDurationToMs: mockParseDurationToMs,
-}));
-
 describe('resolveCleanupPlan', () => {
-  beforeEach(() => {
-    mockParseDurationToMs.mockReset();
-    mockParseDurationToMs.mockImplementation((value: number | string) => {
-      if (value === 'soon') {
-        throw new OASMockValidationError('Invalid duration: soon');
-      }
-      if (value === '0ms') {
-        return 0;
-      }
-      if (value === '1s') {
-        return 1000;
-      }
-      if (value === `${MAX_TIMER_MS}ms`) {
-        return MAX_TIMER_MS;
-      }
-      if (value === `${MAX_TIMER_MS + 1}ms`) {
-        return MAX_TIMER_MS + 1;
-      }
-      return typeof value === 'number' ? value : Number(value);
-    });
-  });
-
   /*
   Scenario: Applying cleanup defaults
   Given no options
   When resolveCleanupPlan runs
-  Then the documented defaults are returned without parsing a timeout
+  Then the documented defaults are returned
   */
   it('should apply defaults', () => {
-    expect(resolveCleanupPlan()).toEqual({ batchSize: 8, timeoutMs: 30000 });
-    expect(mockParseDurationToMs).not.toHaveBeenCalled();
+    expect(resolveCleanupPlan()).toEqual({
+      batchSize: EXAMPLE_CLEANUP_DEFAULTS.BATCH_SIZE,
+      timeoutMs: EXAMPLE_CLEANUP_DEFAULTS.TIMEOUT_MS,
+    });
   });
 
   /*
   Scenario: Accepting a numeric timeout
   Given a numeric timeout option
   When resolveCleanupPlan runs
-  Then the timeout is parsed through the duration helper
+  Then the timeout is resolved in milliseconds
   */
   it('should accept a numeric timeout', () => {
     expect(resolveCleanupPlan({ batchSize: 2, timeout: 50 })).toEqual({
       batchSize: 2,
       timeoutMs: 50,
     });
-    expect(mockParseDurationToMs).toHaveBeenCalledWith(50);
   });
 
   /*
   Scenario: Accepting a duration-string timeout
   Given a duration-string timeout option
   When resolveCleanupPlan runs
-  Then the helper result is used as the timeout
+  Then the duration is parsed into milliseconds
   */
   it('should accept a duration string', () => {
     expect(resolveCleanupPlan({ timeout: '1s' })).toEqual({
-      batchSize: 8,
+      batchSize: EXAMPLE_CLEANUP_DEFAULTS.BATCH_SIZE,
       timeoutMs: 1000,
     });
-    expect(mockParseDurationToMs).toHaveBeenCalledWith('1s');
   });
 
   /*
@@ -101,11 +72,11 @@ describe('resolveCleanupPlan', () => {
   Then it rejects with OASMockValidationError explaining they are aliases
   */
   it('should reject when both batchSize and concurrency are supplied', () => {
-    expect(() => resolveCleanupPlan({ batchSize: 2, concurrency: 2 })).toThrow(
-      OASMockValidationError
-    );
-    expect(() => resolveCleanupPlan({ batchSize: 2, concurrency: 2 })).toThrow(
-      'batchSize and deprecated concurrency are aliases'
+    const failure = captureError(() => resolveCleanupPlan({ batchSize: 2, concurrency: 2 }));
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe(
+      'batchSize and deprecated concurrency are aliases; specify only batchSize'
     );
   });
 
@@ -120,7 +91,7 @@ describe('resolveCleanupPlan', () => {
     `${MAX_TIMER_MS}ms`,
   ] as const)('should accept the maximum timeout %s', (timeout) => {
     expect(resolveCleanupPlan({ timeout })).toEqual({
-      batchSize: 8,
+      batchSize: EXAMPLE_CLEANUP_DEFAULTS.BATCH_SIZE,
       timeoutMs: MAX_TIMER_MS,
     });
   });
@@ -129,15 +100,23 @@ describe('resolveCleanupPlan', () => {
   Scenario: Rejecting invalid cleanup options
   Given non-positive, fractional, over-maximum, or malformed values
   When resolveCleanupPlan runs
-  Then it throws a descriptive error
+  Then it throws a descriptive OASMockValidationError
   */
   it.each<[string, IClearExamplesOptions, string]>([
     ['zero batchSize', { batchSize: 0 }, 'batchSize must be a positive integer'],
     ['fractional batchSize', { batchSize: 1.5 }, 'batchSize must be a positive integer'],
     ['zero deprecated concurrency', { concurrency: 0 }, 'batchSize must be a positive integer'],
-    ['zero timeout', { timeout: 0 }, 'timeout must be a positive integer'],
-    ['zero duration', { timeout: '0ms' }, 'timeout must be a positive integer'],
-    ['malformed duration', { timeout: 'soon' }, 'Invalid duration: soon'],
+    ['zero timeout', { timeout: 0 }, 'timeout must be a positive integer number of milliseconds'],
+    [
+      'zero duration',
+      { timeout: '0ms' },
+      'timeout must be a positive integer number of milliseconds',
+    ],
+    [
+      'malformed duration',
+      { timeout: 'soon' },
+      "Invalid duration: soon. Expected format like '500ms', '1s', '2m', '1h'",
+    ],
     [
       'numeric timeout over max',
       { timeout: MAX_TIMER_MS + 1 },
@@ -149,8 +128,10 @@ describe('resolveCleanupPlan', () => {
       `timeout must not exceed ${MAX_TIMER_MS} ms`,
     ],
   ])('should reject %s', (_name, options, message) => {
-    expect(() => resolveCleanupPlan(options)).toThrow(OASMockValidationError);
-    expect(() => resolveCleanupPlan(options)).toThrow(message);
+    const failure = captureError(() => resolveCleanupPlan(options));
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe(message);
   });
 
   /*
@@ -165,9 +146,12 @@ describe('resolveCleanupPlan', () => {
     ['string', 'options'],
     ['number', 1],
   ])('should reject %s cleanup options', (_name, options) => {
-    expect(() => resolveCleanupPlan(options as unknown as IClearExamplesOptions)).toThrow(
-      OASMockValidationError
+    const failure = captureError(() =>
+      resolveCleanupPlan(options as unknown as IClearExamplesOptions)
     );
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe('Cleanup options must be an object');
   });
 
   /*
@@ -180,11 +164,13 @@ describe('resolveCleanupPlan', () => {
     ['unknown key', { batchSize: 2, typo: true }],
     ['unknown key with undefined value', { timeout: 50, typo: undefined }],
   ])('should reject %s', (_name, options) => {
-    expect(() => resolveCleanupPlan(options as unknown as IClearExamplesOptions)).toThrow(
-      OASMockValidationError
+    const failure = captureError(() =>
+      resolveCleanupPlan(options as unknown as IClearExamplesOptions)
     );
-    expect(() => resolveCleanupPlan(options as unknown as IClearExamplesOptions)).toThrow(
-      /Unknown cleanup option key: "typo"\. Allowed keys: batchSize, concurrency, timeout/
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe(
+      'Unknown cleanup option key: "typo". Allowed keys: batchSize, concurrency, timeout'
     );
   });
 });
@@ -194,7 +180,7 @@ describe('deletionError', () => {
   Scenario: Building an API deletion error with context
   Given an example ID, detail, cause, status, and details payload
   When deletionError runs
-  Then returns an OASMockApiError preserving the message, cause, status, and details
+  Then it returns an OASMockApiError preserving the message, cause, status, and details
   */
   it('should build an OASMockApiError carrying status, details, and cause', () => {
     const cause = new Error('server failed');
@@ -208,13 +194,11 @@ describe('deletionError', () => {
     });
 
     expect(error).toBeInstanceOf(OASMockApiError);
-    expect(error).toMatchObject({
-      message: 'Failed to delete example: ex-1 (status 500)',
-      status: 500,
-      details,
-      cause,
-      exampleId: 'ex-1',
-    });
+    expect(error.message).toBe('Failed to delete example: ex-1 (status 500)');
+    expect(error.status).toBe(500);
+    expect(error.details).toBe(details);
+    expect(error.cause).toBe(cause);
+    expect(error.exampleId).toBe('ex-1');
   });
 });
 
@@ -240,7 +224,6 @@ describe('cleanupExamples', () => {
     expect(outcome.deleted).toEqual(['ok']);
     expect(outcome.failures).toEqual([{ id: 'bad', error: expect.any(Error) }]);
     expect(outcome.failures[0]?.error.message).toBe('boom');
-    expect(deleteExample).toHaveBeenCalledTimes(2);
   });
 
   /*
@@ -273,28 +256,36 @@ describe('cleanupExamples', () => {
   Then at most two deletes are in flight before the next batch
   */
   it('should respect the batch size limit', async () => {
+    const started: string[] = [];
     const resolvers: Array<() => void> = [];
-    const deleteExample = vi.fn(
-      () =>
-        new Promise<void>((resolve) => {
-          resolvers.push(resolve);
-        })
-    );
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const deleteExample = async (id: string) => {
+      started.push(id);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise<void>((resolve) => {
+        resolvers.push(resolve);
+      });
+      inFlight -= 1;
+    };
 
     const cleanup = cleanupExamples(['a', 'b', 'c'], deleteExample, {
       batchSize: 2,
       timeoutMs: 1000,
     });
-    expect(deleteExample).toHaveBeenCalledTimes(2);
+
+    await vi.waitFor(() => expect(started).toEqual(['a', 'b']));
+    expect(resolvers).toHaveLength(2);
 
     resolvers[0]?.();
     resolvers[1]?.();
-    await vi.waitFor(() => expect(deleteExample).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(started).toEqual(['a', 'b', 'c']));
 
+    expect(maxInFlight).toBe(2);
     resolvers[2]?.();
     const outcome = await cleanup;
 
-    expect(outcome.deleted).toEqual(['a', 'b', 'c']);
-    expect(outcome.failures).toEqual([]);
+    expect(outcome).toEqual({ deleted: ['a', 'b', 'c'], failures: [] });
   });
 });

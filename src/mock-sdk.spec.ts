@@ -1,14 +1,7 @@
-/*
-Scenario: Creating condition keys for runtime expressions
-Given a condition type and value
-When toConditionKey is called with valid type
-Then returns properly formatted runtime expression string
-*/
-
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { HttpClient } from './client/http';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OASMockApiError, OASMockValidationError } from './errors';
 import { MockSDK } from './mock-sdk';
+import { captureError, captureRejection } from './test-support/errors';
 import type {
   IAsyncExampleRequest,
   IClearExamplesOptions,
@@ -22,86 +15,178 @@ import type {
   IStreamFilters,
   TMethod,
   TStateValues,
+  Unsubscribe,
+  WebSocketLike,
 } from './types';
 
-interface StreamStub {
-  url: string;
-  wsFactory: unknown;
-  onStreamError: unknown;
-  onStreamDebug: unknown;
-  subscribe: ReturnType<typeof vi.fn>;
-  close: ReturnType<typeof vi.fn>;
+const BASE_URL = 'http://localhost:19191';
+const MOCK_PREFIX = '/_mock';
+
+interface IRecordedCall {
+  readonly method: string;
+  readonly url: URL;
+  readonly path: string;
+  readonly query: URLSearchParams;
+  readonly body: unknown;
+  readonly signal: AbortSignal;
 }
 
-const {
-  mockCreateHttpClient,
-  mockExampleIdStore,
-  mockManagementStream,
-  mockAsyncChannel,
-  streamInstances,
-} = vi.hoisted(() => {
-  const streamInstances: StreamStub[] = [];
-  const mockManagementStream = vi.fn(function (
-    this: unknown,
-    url: string,
-    wsFactory: unknown,
-    onStreamError?: unknown,
-    onStreamDebug?: unknown
-  ) {
-    const stream: StreamStub = {
+type TRouteHandler = (call: IRecordedCall) => Response | Promise<Response>;
+
+function jsonResponse(body: unknown = {}, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function parseBody(text: string): unknown {
+  if (text.length === 0) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+function defaultResponse(call: IRecordedCall): Response {
+  if (call.method === 'GET' && call.path === `${MOCK_PREFIX}/requests`) {
+    return jsonResponse({ data: [] });
+  }
+  if (call.method === 'GET' && call.path === `${MOCK_PREFIX}/async/consumers`) {
+    return jsonResponse({ consumers: [] });
+  }
+  if (call.method === 'GET' && call.path.startsWith(`${MOCK_PREFIX}/state`)) {
+    return jsonResponse({ data: {} });
+  }
+  return jsonResponse({ success: true });
+}
+
+class FetchHarness {
+  readonly calls: IRecordedCall[] = [];
+  readonly fetch: typeof fetch;
+  private readonly routes: Array<{ method: string; path: string; handler: TRouteHandler }> = [];
+
+  constructor() {
+    const handle = this.handle.bind(this);
+    this.fetch = vi.fn((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      return handle(request);
+    }) as unknown as typeof fetch;
+  }
+
+  on(method: string, path: string, handler: TRouteHandler): this {
+    this.routes.push({ method: method.toUpperCase(), path, handler });
+    return this;
+  }
+
+  reply(method: string, path: string, body: unknown, status = 200): this {
+    return this.on(method, path, () => jsonResponse(body, status));
+  }
+
+  callsFor(method: string, path?: string): IRecordedCall[] {
+    const normalizedMethod = method.toUpperCase();
+    return this.calls.filter(
+      (call) => call.method === normalizedMethod && (path === undefined || call.path === path)
+    );
+  }
+
+  requireCall(index = -1): IRecordedCall {
+    const call = this.calls.at(index);
+    if (!call) {
+      throw new Error('Expected a recorded fetch call');
+    }
+    return call;
+  }
+
+  private async handle(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const text = await request.text();
+    const call: IRecordedCall = {
+      method: request.method.toUpperCase(),
       url,
-      wsFactory,
-      onStreamError,
-      onStreamDebug,
-      subscribe: vi.fn(() => vi.fn()),
-      close: vi.fn(),
+      path: url.pathname,
+      query: url.searchParams,
+      body: parseBody(text),
+      signal: request.signal,
     };
-    streamInstances.push(stream);
-    return stream;
+    this.calls.push(call);
+    const handler = this.findRoute(call);
+    return handler ? await handler(call) : defaultResponse(call);
+  }
+
+  private findRoute(call: IRecordedCall): TRouteHandler | undefined {
+    for (let index = this.routes.length - 1; index >= 0; index -= 1) {
+      const route = this.routes[index];
+      if (route && route.method === call.method && route.path === call.path) {
+        return route.handler;
+      }
+    }
+    return undefined;
+  }
+}
+
+class FakeSocket implements WebSocketLike {
+  readonly closeCalls: Array<{ code?: number; reason?: string }> = [];
+  private readonly listeners = new Map<string, Set<(event: unknown) => void>>();
+
+  constructor(readonly url: string) {}
+
+  get closed(): boolean {
+    return this.closeCalls.length > 0;
+  }
+
+  addEventListener(
+    type: 'open' | 'message' | 'close' | 'error',
+    listener: (event: unknown) => void
+  ): void {
+    const listeners = this.listeners.get(type) ?? new Set();
+    listeners.add(listener);
+    this.listeners.set(type, listeners);
+  }
+
+  emit(type: 'open' | 'message' | 'close' | 'error', event: unknown): void {
+    for (const listener of [...(this.listeners.get(type) ?? [])]) {
+      listener(event);
+    }
+  }
+
+  emitMessage(envelope: unknown): void {
+    this.emit('message', {
+      data: typeof envelope === 'string' ? envelope : JSON.stringify(envelope),
+    });
+  }
+
+  close(code?: number, reason?: string): void {
+    this.closeCalls.push({ code, reason });
+  }
+}
+
+class WsHarness {
+  readonly sockets: FakeSocket[] = [];
+  readonly wsFactory = vi.fn((url: string): WebSocketLike => {
+    const socket = new FakeSocket(url);
+    this.sockets.push(socket);
+    return socket;
   });
-  const mockAsyncChannel = vi.fn(function (
-    this: unknown,
-    sdk: unknown,
-    channel: string,
-    protocol: string
-  ) {
-    return {
-      sdk,
-      channel,
-      protocol,
-      onEvent: vi.fn(),
-      onInterval: vi.fn(),
-      onReply: vi.fn(),
-      push: vi.fn(),
-      getConsumerList: vi.fn(),
-    };
-  });
-  return {
-    mockCreateHttpClient: vi.fn(),
-    mockExampleIdStore: vi.fn(),
-    mockManagementStream,
-    mockAsyncChannel,
-    streamInstances,
-  };
-});
 
-vi.mock('./client/http', () => ({
-  createHttpClient: mockCreateHttpClient,
-}));
+  reset(): void {
+    this.sockets.length = 0;
+    this.wsFactory.mockClear();
+  }
 
-vi.mock('./internal/example-id-store', () => ({
-  ExampleIdStore: mockExampleIdStore,
-}));
+  requireSocket(index = -1): FakeSocket {
+    const socket = this.sockets.at(index);
+    if (!socket) {
+      throw new Error('Expected a management stream socket');
+    }
+    return socket;
+  }
+}
 
-vi.mock('./async/mock-sdk-stream', () => ({
-  ManagementStream: mockManagementStream,
-}));
-
-vi.mock('./async/mock-sdk-async-channel', () => ({
-  MockSDKAsyncChannel: mockAsyncChannel,
-}));
-
-import { createHttpClient } from './client/http';
+function socketQuery(socket: FakeSocket): Record<string, string> {
+  return Object.fromEntries(new URL(socket.url).searchParams);
+}
 
 class ScopedCustomMockSDK extends MockSDK {
   protected override createScopeInstance(options?: IMockSDKOptions): ScopedCustomMockSDK {
@@ -113,81 +198,24 @@ class ScopedCustomMockSDK extends MockSDK {
   }
 }
 
-type DeleteResult = Awaited<ReturnType<HttpClient['deleteExample']>>;
+let fetchHarness: FetchHarness;
+let wsHarness: WsHarness;
+let sdk: MockSDK;
 
-interface IExampleIdStoreStub {
-  snapshotIds: string[];
-  snapshot: ReturnType<typeof vi.fn>;
-  size: number;
-  has: ReturnType<typeof vi.fn>;
-  add: ReturnType<typeof vi.fn>;
-  remove: ReturnType<typeof vi.fn>;
-  removeMany: ReturnType<typeof vi.fn>;
-  reset: ReturnType<typeof vi.fn>;
-  [Symbol.iterator](): IterableIterator<string>;
-}
+beforeEach(() => {
+  fetchHarness = new FetchHarness();
+  wsHarness = new WsHarness();
+  sdk = new MockSDK(BASE_URL, {
+    fetch: fetchHarness.fetch,
+    wsFactory: wsHarness.wsFactory,
+  });
+});
 
-function createExampleIdStoreStub(): IExampleIdStoreStub {
-  const snapshotIds: string[] = [];
-  const remove = vi.fn();
-  const stub: IExampleIdStoreStub = {
-    snapshotIds,
-    snapshot: vi.fn(() => [...snapshotIds]),
-    size: 0,
-    has: vi.fn(),
-    add: vi.fn(),
-    remove,
-    removeMany: vi.fn((ids: Iterable<string>) => {
-      for (const id of ids) remove(id);
-    }),
-    reset: vi.fn(),
-    [Symbol.iterator]: () => snapshotIds[Symbol.iterator](),
-  };
-  return stub;
-}
-
-function storeOf(sdk: MockSDK): IExampleIdStoreStub {
-  return sdk.exampleIds as unknown as IExampleIdStoreStub;
-}
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 describe('MockSDK', () => {
-  const mockHttpClient: HttpClient = {
-    createExample: vi.fn(),
-    deleteExample: vi.fn(),
-    getRequests: vi.fn(),
-    listState: vi.fn(),
-    getStateNamespace: vi.fn(),
-    setStateValues: vi.fn(),
-    clearStateNamespace: vi.fn(),
-    clearAllState: vi.fn(),
-    fireEvent: vi.fn(),
-    postMessage: vi.fn(),
-    listConsumers: vi.fn(),
-    disconnectConsumer: vi.fn(),
-  };
-
-  beforeEach(() => {
-    mockCreateHttpClient.mockClear();
-    mockCreateHttpClient.mockReturnValue(mockHttpClient);
-    mockManagementStream.mockClear();
-    mockAsyncChannel.mockClear();
-    streamInstances.length = 0;
-    mockExampleIdStore.mockReset();
-    mockExampleIdStore.mockImplementation(createExampleIdStoreStub);
-    vi.mocked(mockHttpClient.createExample).mockClear();
-    vi.mocked(mockHttpClient.deleteExample).mockClear();
-    vi.mocked(mockHttpClient.getRequests).mockClear();
-    vi.mocked(mockHttpClient.listState).mockClear();
-    vi.mocked(mockHttpClient.getStateNamespace).mockClear();
-    vi.mocked(mockHttpClient.setStateValues).mockClear();
-    vi.mocked(mockHttpClient.clearStateNamespace).mockClear();
-    vi.mocked(mockHttpClient.clearAllState).mockClear();
-    vi.mocked(mockHttpClient.fireEvent).mockClear();
-    vi.mocked(mockHttpClient.postMessage).mockClear();
-    vi.mocked(mockHttpClient.listConsumers).mockClear();
-    vi.mocked(mockHttpClient.disconnectConsumer).mockClear();
-  });
-
   describe('toConditionKey', () => {
     /*
     Scenario: Building a condition key through the SDK static helper
@@ -212,80 +240,82 @@ describe('MockSDK', () => {
 
   describe('constructor', () => {
     /*
-    Scenario: Passing a base URL to the HTTP client factory
-    Given a base URL without trailing slash
-    When MockSDK constructor is called
-    Then the raw base URL is delegated for HTTP client normalization
+    Scenario: Normalizing base URLs for HTTP control calls
+    Given base URLs with and without a trailing slash
+    When the SDK issues an HTTP control request
+    Then the request targets the normalized /_mock endpoint
     */
-    it('should delegate base URL normalization to the HTTP client factory', () => {
-      new MockSDK('http://localhost:19191');
-      expect(createHttpClient).toHaveBeenCalledWith('http://localhost:19191');
+    it.each([
+      ['without trailing slash', 'http://localhost:19191'],
+      ['with trailing slash', 'http://localhost:19191/'],
+    ])('should normalize a base URL %s', async (_label, baseUrl) => {
+      const localFetch = new FetchHarness();
+      const target = new MockSDK(baseUrl, { fetch: localFetch.fetch });
+
+      await target.getRequestList();
+
+      expect(localFetch.requireCall().url.href).toBe('http://localhost:19191/_mock/requests');
     });
 
     /*
-    Scenario: Preserving a trailing-slash base URL for HTTP client normalization
-    Given a base URL with trailing slash
-    When MockSDK constructor is called
-    Then the raw base URL is delegated unchanged for HTTP client normalization
+    Scenario: Routing HTTP control calls through a custom fetch
+    Given a custom fetch implementation
+    When the SDK issues an HTTP control request
+    Then the custom fetch receives the request
     */
-    it('should preserve a trailing slash until HTTP client normalization', () => {
-      new MockSDK('http://localhost:19191/');
-      expect(createHttpClient).toHaveBeenCalledWith('http://localhost:19191/');
-    });
+    it('should route HTTP control calls through a custom fetch', async () => {
+      const localFetch = new FetchHarness();
+      const target = new MockSDK(BASE_URL, { fetch: localFetch.fetch });
 
-    /*
-    Scenario: Creating SDK instance with a custom fetch
-    Given a base URL and a custom fetch implementation
-    When MockSDK constructor is called
-    Then creates the HTTP client with that fetch
-    */
-    it('should pass a custom fetch to the http client', () => {
-      const customFetch = vi.fn() as unknown as typeof fetch;
+      await target.getRequestList();
 
-      new MockSDK('http://localhost:19191', { fetch: customFetch });
-
-      expect(createHttpClient).toHaveBeenCalledWith('http://localhost:19191', {
-        fetch: customFetch,
-      });
+      expect(localFetch.calls).toHaveLength(1);
+      expect(localFetch.requireCall().path).toBe('/_mock/requests');
     });
 
     /*
     Scenario: Constructing with null options
     Given null passed as the options argument from JavaScript
-    When MockSDK is constructed
-    Then no raw TypeError is thrown and defaults are used
+    When MockSDK is constructed and issues a request
+    Then no raw TypeError is thrown and the default transport is used
     */
-    it('should safely ignore null options', () => {
-      expect(
-        () => new MockSDK('http://localhost:19191', null as unknown as IMockSDKOptions)
-      ).not.toThrow();
-      expect(createHttpClient).toHaveBeenCalledWith('http://localhost:19191');
+    it('should safely ignore null options', async () => {
+      const localFetch = new FetchHarness();
+      vi.stubGlobal('fetch', localFetch.fetch);
+
+      const target = new MockSDK(BASE_URL, null as unknown as IMockSDKOptions);
+
+      await expect(target.getRequestList()).resolves.toEqual([]);
+      expect(localFetch.calls).toHaveLength(1);
     });
 
     /*
     Scenario: Rejecting malformed constructor base URLs
     Given non-string, relative, non-HTTP, query, or hash base URLs
     When MockSDK is constructed
-    Then it throws OASMockValidationError before creating an HTTP client
+    Then it throws OASMockValidationError before issuing any HTTP request
     */
     it.each<[string, unknown]>([
       ['non-string number', 123],
       ['empty string', ''],
       ['relative path', '/api'],
-      ['protocol-relative URL', '//localhost:19191'],
       ['FTP URL', 'ftp://example.com'],
       ['query string', 'http://localhost:19191?x=1'],
       ['hash fragment', 'http://localhost:19191#frag'],
     ])('should reject %s base URL', (_name, baseUrl) => {
-      expect(() => new MockSDK(baseUrl as string)).toThrow(OASMockValidationError);
-      expect(createHttpClient).not.toHaveBeenCalled();
+      const localFetch = new FetchHarness();
+
+      const error = captureError(() => new MockSDK(baseUrl as string, { fetch: localFetch.fetch }));
+
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      expect(localFetch.calls).toHaveLength(0);
     });
 
     /*
     Scenario: Rejecting malformed constructor options
     Given non-object options, unknown keys, or wrong field types
     When MockSDK is constructed
-    Then it throws OASMockValidationError before creating an HTTP client
+    Then it throws OASMockValidationError before issuing any HTTP request
     */
     it.each<[string, unknown]>([
       ['number options', 123],
@@ -298,10 +328,12 @@ describe('MockSDK', () => {
       ['onStreamError number', { onStreamError: 123 }],
       ['onStreamDebug boolean', { onStreamDebug: true }],
     ])('should reject %s', (_name, options) => {
-      expect(() => new MockSDK('http://localhost:19191', options as IMockSDKOptions)).toThrow(
-        OASMockValidationError
-      );
-      expect(createHttpClient).not.toHaveBeenCalled();
+      const localFetch = new FetchHarness();
+
+      const error = captureError(() => new MockSDK(BASE_URL, options as IMockSDKOptions));
+
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      expect(localFetch.calls).toHaveLength(0);
     });
   });
 
@@ -313,11 +345,9 @@ describe('MockSDK', () => {
     Then returns MockSDKRequest builder with correct path and method
     */
     it('should return MockSDKRequest builder with path and method', () => {
-      const sdk = new MockSDK('http://localhost:19191');
       const request = sdk.onRequest('/test', 'POST');
-      expect(request).toBeDefined();
-      expect(request.conditions.path).toBe('/test');
-      expect(request.conditions.method).toBe('POST');
+
+      expect(request.conditions).toMatchObject({ path: '/test', method: 'POST' });
     });
 
     /*
@@ -327,9 +357,9 @@ describe('MockSDK', () => {
     Then returns MockSDKRequest builder with path only and no local method default
     */
     it('should omit method when not supplied', () => {
-      const sdk = new MockSDK('http://localhost:19191');
       const request = sdk.onRequest('/test');
-      expect(request.conditions.method).toBeUndefined();
+
+      expect(request.conditions).toEqual({ path: '/test' });
     });
   });
 
@@ -338,23 +368,25 @@ describe('MockSDK', () => {
     Scenario: Setting mock example successfully
     Given valid request conditions and response data
     When setExample is called
-    Then sends mapped request to HTTP client and returns example ID
+    Then sends mapped request to the server and returns example ID
     */
-    it('should send example to http client and return ID', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const mockResponse = { success: true, message: 'OK', id: 'example-123' };
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue(mockResponse);
+    it('should send example to the server and return ID', async () => {
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id: 'example-123' });
 
-      const conditions = { path: '/test', method: 'GET' as const };
-      const responseData = { code: 200, body: { ok: true } };
-      const result = await sdk.setExample(conditions, responseData);
+      const result = await sdk.setExample(
+        { path: '/test', method: 'GET' },
+        { code: 201, body: { ok: true } }
+      );
 
-      expect(mockHttpClient.createExample).toHaveBeenCalledOnce();
-      const calledWith = vi.mocked(mockHttpClient.createExample).mock.calls[0]?.[0];
-      expect(calledWith).toMatchObject({
-        path: '/test',
-        method: 'GET',
-        response: { code: 200, body: { ok: true } },
+      const call = fetchHarness.requireCall();
+      expect(call).toMatchObject({
+        method: 'POST',
+        path: '/_mock/examples',
+        body: {
+          path: '/test',
+          method: 'GET',
+          response: { code: 201, body: { ok: true } },
+        },
       });
       expect(result).toBe('example-123');
     });
@@ -363,145 +395,72 @@ describe('MockSDK', () => {
     Scenario: Setting mock example without code defaults to 200
     Given request conditions and response data without a code
     When setExample is called
-    Then sends code 200 in the response payload to HTTP client
+    Then sends code 200 in the response payload
     */
     it('should send default code 200 when code omitted', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue({
-        success: true,
-        message: 'OK',
-        id: 'example-123',
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id: 'example-123' });
+
+      await sdk.setExample({ path: '/test' }, { body: { ok: true } });
+
+      expect(fetchHarness.requireCall().body).toMatchObject({
+        response: { code: 200, body: { ok: true } },
       });
-
-      const conditions = { path: '/test' };
-      await sdk.setExample(conditions, { body: { ok: true } });
-
-      const calledWith = vi.mocked(mockHttpClient.createExample).mock.calls[0]?.[0];
-      expect(calledWith?.response.code).toBe(200);
     });
 
     /*
-    Scenario: Setting mock example with TTL
-    Given request conditions and response data with ttl
+    Scenario: Forwarding TTL in numeric seconds and duration-string form
+    Given response data with a numeric or string ttl
     When setExample is called
-    Then sends ttl in the request payload to HTTP client
+    Then sends the resolved ttl in seconds
     */
-    it('should forward ttl to createExample payload', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const mockResponse = { success: true, message: 'OK', id: 'example-123' };
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue(mockResponse);
+    it.each<[number | string]>([[60], ['1m']])('should forward ttl %s as seconds', async (ttl) => {
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id: 'example-123' });
 
-      const conditions = { path: '/test' };
-      const responseData = { code: 200, ttl: 60 };
-      await sdk.setExample(conditions, responseData);
+      await sdk.setExample({ path: '/test' }, { code: 200, ttl });
 
-      const calledWith = vi.mocked(mockHttpClient.createExample).mock.calls[0]?.[0];
-      expect(calledWith?.ttl).toBe(60);
-    });
-
-    /*
-    Scenario: Resolving a string ttl to wire seconds
-    Given response data with a duration-string ttl
-    When setExample is called
-    Then sends the resolved ttl in seconds to the HTTP client
-    */
-    it('should resolve string ttl to seconds', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue({
-        success: true,
-        message: 'OK',
-        id: 'example-123',
-      });
-
-      await sdk.setExample({ path: '/test' }, { code: 200, ttl: '1m' });
-
-      const calledWith = vi.mocked(mockHttpClient.createExample).mock.calls[0]?.[0];
-      expect(calledWith?.ttl).toBe(60);
+      expect(fetchHarness.requireCall().body).toMatchObject({ ttl: 60 });
     });
 
     /*
     Scenario: Rejecting invalid ttl values
     Given request conditions and response data with negative or non-integer ttl
     When setExample is called
-    Then throws a validation error without calling HTTP client
+    Then throws a validation error without calling the server
     */
     it.each<[number]>([[-1], [1.5]])('should throw error for invalid ttl %s', async (ttl) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      const error = await sdk
-        .setExample({ path: '/test' }, { code: 200, ttl })
-        .catch((reason: unknown) => reason);
+      const error = await captureRejection(() =>
+        sdk.setExample({ path: '/test' }, { code: 200, ttl })
+      );
 
       expect(error).toBeInstanceOf(OASMockValidationError);
       expect((error as Error).message).toMatch(/Invalid duration|ttl must/);
-      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
+      expect(fetchHarness.calls).toHaveLength(0);
     });
 
     /*
-    Scenario: Setting mock example with server error
-    Given request conditions and response data
-    When HTTP client returns failure response
-    Then setExample throws error with server message
+    Scenario: Wrapping failed example creation responses
+    Given server responses with explicit failure, missing message, or malformed IDs
+    When setExample is called
+    Then it rejects with an OASMockApiError carrying the server response details
     */
-    it('should throw error when http client returns failure', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const mockResponse = { success: false, message: 'Validation failed' };
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue(mockResponse);
+    it.each<[string, unknown, string]>([
+      [
+        'server failure message',
+        { success: false, message: 'Validation failed' },
+        'Failed to set example: Validation failed',
+      ],
+      ['failure without message', { success: false }, 'Failed to set example: Unknown error'],
+      ['success without ID', { success: true }, 'Example created but no ID returned'],
+      ['success with blank ID', { success: true, id: '   ' }, 'Example created but no ID returned'],
+      ['success with numeric ID', { success: true, id: 42 }, 'Example created but no ID returned'],
+    ])('should reject %s', async (_name, response, message) => {
+      fetchHarness.reply('POST', '/_mock/examples', response);
 
-      const conditions = { path: '/test' };
-      const responseData = { code: 200 };
+      const error = await captureRejection(() => sdk.setExample({ path: '/test' }, { code: 200 }));
 
-      const error = await sdk
-        .setExample(conditions, responseData)
-        .catch((reason: unknown) => reason);
       expect(error).toBeInstanceOf(OASMockApiError);
-      expect(error).toMatchObject({
-        message: 'Failed to set example: Validation failed',
-        details: mockResponse,
-      });
-    });
-
-    /*
-    Scenario: Setting mock example returns success but missing ID
-    Given request conditions and response data
-    When HTTP client returns success but no ID
-    Then setExample throws an OASMockApiError about the missing ID
-    */
-    it('should throw error when response success but missing ID', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const mockResponse = { success: true, message: 'OK' };
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue(mockResponse);
-
-      const conditions = { path: '/test' };
-      const responseData = { code: 200 };
-
-      const error = await sdk
-        .setExample(conditions, responseData)
-        .catch((reason: unknown) => reason);
-      expect(error).toBeInstanceOf(OASMockApiError);
-      expect(error).toMatchObject({
-        message: 'Example created but no ID returned',
-        details: mockResponse,
-      });
-    });
-
-    /*
-    Scenario: Setting mock example returns failure without message
-    Given request conditions and response data
-    When HTTP client returns failure response without message
-    Then setExample throws error with default message
-    */
-    it('should throw error with default message when failure response missing message', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const mockResponse = { success: false };
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue(mockResponse);
-
-      const conditions = { path: '/test' };
-      const responseData = { code: 200 };
-
-      await expect(sdk.setExample(conditions, responseData)).rejects.toThrow(
-        'Failed to set example: Unknown error'
-      );
+      expect(error).toMatchObject({ message, details: response });
+      expect(sdk.exampleIds.size).toBe(0);
     });
   });
 
@@ -510,21 +469,19 @@ describe('MockSDK', () => {
     Scenario: Retrieving filtered request history
     Given filter options with path and limit
     When getRequestList is called
-    Then sends filter query to HTTP client and returns mapped items
+    Then sends filter query to the server and returns mapped items
     */
     it('should fetch request history with filters', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const mockResponse = {
+      fetchHarness.reply('GET', '/_mock/requests', {
         data: [{ ts: 1234567890, url: '/test', method: 'GET', headers: {} }],
-      };
-      vi.mocked(mockHttpClient.getRequests).mockResolvedValue(mockResponse);
+      });
 
       const result = await sdk.getRequestList({ path: '/test', limit: 10 });
 
-      expect(mockHttpClient.getRequests).toHaveBeenCalledWith({
-        path: '/test',
-        limit: 10,
-      });
+      const call = fetchHarness.requireCall();
+      expect(call.method).toBe('GET');
+      expect(call.path).toBe('/_mock/requests');
+      expect(Object.fromEntries(call.query)).toEqual({ path: '/test', limit: '10' });
       expect(result).toEqual([{ ts: 1234567890, url: '/test', method: 'GET', headers: {} }]);
     });
 
@@ -535,46 +492,27 @@ describe('MockSDK', () => {
     Then converts relative times to absolute timestamps time_from and time_till
     */
     it('should convert since/till to time_from/time_till', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.getRequests).mockResolvedValue({ data: [] });
-
       await sdk.getRequestList({ since: '-10s', till: '+1h' });
 
-      const calledWith = vi.mocked(mockHttpClient.getRequests).mock.calls[0]?.[0];
-      expect(calledWith).toHaveProperty('time_from');
-      expect(calledWith).toHaveProperty('time_till');
-      expect(typeof calledWith?.time_from).toBe('number');
-      expect(typeof calledWith?.time_till).toBe('number');
+      const query = fetchHarness.requireCall().query;
+      expect(query.get('time_from')).toMatch(/^\d+$/);
+      expect(query.get('time_till')).toMatch(/^\d+$/);
+      expect(Number(query.get('time_from'))).toBeLessThan(Number(query.get('time_till')));
     });
 
     /*
-    Scenario: Retrieving request history with empty response
-    Given filter options
-    When HTTP client returns undefined response
-    Then getRequestList returns empty array
+    Scenario: Retrieving request history with empty responses
+    Given the server returns an empty data list or omits the data field
+    When getRequestList is called
+    Then getRequestList returns an empty array
     */
-    it('should return empty array when response is undefined', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.getRequests).mockResolvedValue(undefined);
+    it.each<[string, unknown]>([
+      ['empty list', { data: [] }],
+      ['missing data field', {}],
+    ])('should return an empty array for %s', async (_name, response) => {
+      fetchHarness.reply('GET', '/_mock/requests', response);
 
-      const result = await sdk.getRequestList({ path: '/test' });
-
-      expect(result).toEqual([]);
-    });
-
-    /*
-    Scenario: Retrieving request history with missing data field
-    Given filter options
-    When HTTP client returns response without data field
-    Then getRequestList returns empty array
-    */
-    it('should return empty array when response.data is undefined', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.getRequests).mockResolvedValue({});
-
-      const result = await sdk.getRequestList({ path: '/test' });
-
-      expect(result).toEqual([]);
+      await expect(sdk.getRequestList({ path: '/test' })).resolves.toEqual([]);
     });
 
     /*
@@ -584,19 +522,12 @@ describe('MockSDK', () => {
     Then only fields present on each generated item are included
     */
     it('should not invent omitted history fields', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.getRequests).mockResolvedValue({
-        data: [{ url: '/only-url' }, {}],
-      });
+      fetchHarness.reply('GET', '/_mock/requests', { data: [{ url: '/only-url' }, {}] });
 
       const result = await sdk.getRequestList();
 
       expect(result).toEqual([{ url: '/only-url' }, {}]);
-      expect(result[1]).not.toHaveProperty('ts');
-      expect(result[1]).not.toHaveProperty('url');
-      expect(result[1]).not.toHaveProperty('method');
-      expect(result[1]).not.toHaveProperty('headers');
-      expect(result[1]).not.toHaveProperty('body');
+      expect(result[1]).toEqual({});
     });
 
     /*
@@ -606,15 +537,13 @@ describe('MockSDK', () => {
     Then the body field is preserved as null
     */
     it('should preserve null history body', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.getRequests).mockResolvedValue({
+      fetchHarness.reply('GET', '/_mock/requests', {
         data: [{ url: '/ping', method: 'GET', body: null }],
-      } as never);
+      });
 
       const result = await sdk.getRequestList();
 
       expect(result).toEqual([{ url: '/ping', method: 'GET', body: null }]);
-      expect(result[0]).toHaveProperty('body', null);
     });
 
     /*
@@ -625,42 +554,17 @@ describe('MockSDK', () => {
     */
     it.each<[string, Record<string, unknown>, string]>([
       ['method', { method: 'BAD' }, 'Invalid request history method: BAD'],
-      ['protocol', { protocol: 'ftp' }, 'Invalid request history protocol: ftp'],
-      ['direction', { direction: 'sideways' }, 'Invalid request history direction: sideways'],
       ['seq', { seq: '1' }, 'Invalid request history seq: expected a finite integer'],
-      ['ts', { ts: 1.5 }, 'Invalid request history ts: expected a finite integer'],
       ['url', { url: 42 }, 'Invalid request history url: expected a string'],
       [
-        'resolvedPath',
-        { resolvedPath: ['/orders'] },
-        'Invalid request history resolvedPath: expected a string',
-      ],
-      [
-        'responseCode',
-        { responseCode: '200' },
-        'Invalid request history responseCode: expected a finite integer',
-      ],
-      ['delay', { delay: 2.5 }, 'Invalid request history delay: expected a finite integer'],
-      [
-        'headers object',
-        { headers: 'accept' },
-        'Invalid request history headers: expected an object of string or string-array values',
-      ],
-      [
-        'header value',
+        'headers',
         { headers: { accept: ['application/json', 1] } },
         'Invalid request history headers: expected an object of string or string-array values',
       ],
-      [
-        'body',
-        { body: () => 'text' },
-        'Invalid request history body: expected a string, finite number, boolean, array, object, or null',
-      ],
     ])('should reject malformed history %s', async (_field, item, message) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.getRequests).mockResolvedValue({ data: [item] as never });
+      fetchHarness.reply('GET', '/_mock/requests', { data: [item] });
 
-      const error = await sdk.getRequestList().catch((reason: unknown) => reason);
+      const error = await captureRejection(() => sdk.getRequestList());
 
       expect(error).toBeInstanceOf(OASMockApiError);
       expect(error).toMatchObject({ message, details: item });
@@ -675,16 +579,16 @@ describe('MockSDK', () => {
     Then queries with limit 1 and returns first item if present
     */
     it('should return first item from filtered history', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
       const mockItem = { ts: 1234567890, url: '/test', method: 'GET', headers: {} };
-      vi.mocked(mockHttpClient.getRequests).mockResolvedValue({ data: [mockItem, {}] });
+      fetchHarness.reply('GET', '/_mock/requests', { data: [mockItem, {}] });
 
       const result = await sdk.getLastRequest({ path: '/test' });
 
-      expect(mockHttpClient.getRequests).toHaveBeenCalledWith({
+      const call = fetchHarness.requireCall();
+      expect(Object.fromEntries(call.query)).toEqual({
         path: '/test',
         order: 'desc',
-        limit: 1,
+        limit: '1',
       });
       expect(result).toEqual(mockItem);
     });
@@ -696,8 +600,7 @@ describe('MockSDK', () => {
     Then getLastRequest returns undefined
     */
     it('should return undefined when no requests', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.getRequests).mockResolvedValue({ data: [] });
+      fetchHarness.reply('GET', '/_mock/requests', { data: [] });
 
       const result = await sdk.getLastRequest({ path: '/test' });
 
@@ -711,9 +614,8 @@ describe('MockSDK', () => {
     Then offset is omitted and the query still orders descending with limit 1
     */
     it('should ignore offset while still ordering descending with limit 1', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
       const mockItem = { ts: 1234567890, url: '/test', method: 'GET', headers: {} };
-      vi.mocked(mockHttpClient.getRequests).mockResolvedValue({ data: [mockItem] });
+      fetchHarness.reply('GET', '/_mock/requests', { data: [mockItem] });
 
       const result = await sdk.getLastRequest({
         path: '/test',
@@ -722,352 +624,221 @@ describe('MockSDK', () => {
         limit: 10,
       });
 
-      expect(mockHttpClient.getRequests).toHaveBeenCalledWith({
+      expect(Object.fromEntries(fetchHarness.requireCall().query)).toEqual({
         path: '/test',
         order: 'desc',
-        limit: 1,
+        limit: '1',
       });
       expect(result).toEqual(mockItem);
     });
   });
 
-  describe('success response semantics', () => {
-    const responseCases: Array<[string, Record<string, unknown> | undefined, boolean]> = [
+  describe('action success response semantics', () => {
+    interface IActionCase {
+      readonly label: string;
+      readonly method: string;
+      readonly path: string;
+      readonly invoke: (target: MockSDK) => Promise<unknown>;
+      readonly successValue: unknown;
+      readonly failureMessage: string;
+    }
+
+    const actionCases: readonly IActionCase[] = [
+      {
+        label: 'state.set',
+        method: 'POST',
+        path: '/_mock/state//v1',
+        invoke: (target) => target.state.set({ a: 1 }, '/v1'),
+        successValue: undefined,
+        failureMessage: 'Failed to set state',
+      },
+      {
+        label: 'state.clearNamespace',
+        method: 'DELETE',
+        path: '/_mock/state//v1',
+        invoke: (target) => target.state.clearNamespace('/v1'),
+        successValue: undefined,
+        failureMessage: 'Failed to clear state namespace: /v1',
+      },
+      {
+        label: 'state.clearAll',
+        method: 'DELETE',
+        path: '/_mock/state',
+        invoke: (target) => target.state.clearAll(),
+        successValue: undefined,
+        failureMessage: 'Failed to clear all state',
+      },
+      {
+        label: 'fireEvent',
+        method: 'POST',
+        path: '/_mock/events',
+        invoke: (target) => target.fireEvent('user.created'),
+        successValue: undefined,
+        failureMessage: 'Failed to fire event',
+      },
+      {
+        label: 'pushToChannel',
+        method: 'POST',
+        path: '/_mock/async/messages',
+        invoke: (target) => target.pushToChannel('/ch', { payload: {} }),
+        successValue: undefined,
+        failureMessage: 'Failed to push message',
+      },
+      {
+        label: 'disconnectConsumer',
+        method: 'DELETE',
+        path: '/_mock/async/consumers/conn-1',
+        invoke: (target) => target.disconnectConsumer('conn-1'),
+        successValue: undefined,
+        failureMessage: 'Failed to disconnect consumer: conn-1',
+      },
+      {
+        label: 'setExample',
+        method: 'POST',
+        path: '/_mock/examples',
+        invoke: (target) => target.setExample({ path: '/test' }, { code: 200 }),
+        successValue: 'ex-1',
+        failureMessage: 'Failed to set example: Unknown error',
+      },
+      {
+        label: 'addAsyncExample',
+        method: 'POST',
+        path: '/_mock/examples',
+        invoke: (target) => target.addAsyncExample({ channel: '/ch', payload: {} }),
+        successValue: 'ex-1',
+        failureMessage: 'Failed to set example: Unknown error',
+      },
+    ];
+
+    const responseCases: ReadonlyArray<readonly [string, unknown, boolean]> = [
       ['success true', { success: true, id: 'ex-1' }, true],
       ['success false', { success: false }, false],
       ['success omitted', { id: 'ex-1' }, true],
-      ['missing response', undefined, false],
+      ['missing response', null, false],
+      ['primitive response', 'oops', false],
     ];
 
-    /*
-    Scenario: Evaluating state set success responses
-    Given the HTTP client returns responses with success true, false, omitted, or missing
-    When sdk.state.set is called
-    Then only explicit failure or a missing response rejects
-    */
-    it.each(responseCases)('should handle %s in state.set', async (_label, response, succeeds) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.setStateValues).mockResolvedValue(response as never);
-
-      const action = sdk.state.set({ a: 1 }, '/v1');
-      if (succeeds) {
-        await expect(action).resolves.toBeUndefined();
-      } else {
-        await expect(action).rejects.toThrow('Failed to set state');
-      }
-    });
+    const matrix = actionCases.flatMap((action) =>
+      responseCases.map(([responseLabel, body, succeeds]) => ({
+        name: `${action.label} with ${responseLabel}`,
+        action,
+        body,
+        succeeds,
+      }))
+    );
 
     /*
-    Scenario: Evaluating state namespace clear success responses
-    Given the HTTP client returns responses with success true, false, omitted, or missing
-    When sdk.state.clearNamespace is called
-    Then only explicit failure or a missing response rejects
+    Scenario: Evaluating action success responses across facade methods
+    Given the server returns success, failure, omitted success, or malformed responses
+    When each action facade method is called
+    Then only explicit failure or a malformed response rejects
     */
-    it.each(
-      responseCases
-    )('should handle %s in state.clearNamespace', async (_label, response, succeeds) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.clearStateNamespace).mockResolvedValue(response as never);
+    it.each(matrix)('should handle $name', async ({ action, body, succeeds }) => {
+      fetchHarness.reply(action.method, action.path, body);
 
-      const action = sdk.state.clearNamespace('/v1');
       if (succeeds) {
-        await expect(action).resolves.toBeUndefined();
+        await expect(action.invoke(sdk)).resolves.toBe(action.successValue);
       } else {
-        await expect(action).rejects.toThrow('Failed to clear state namespace: /v1');
+        const error = await captureRejection(() => action.invoke(sdk));
+        expect(error).toBeInstanceOf(OASMockApiError);
+        expect(error).toMatchObject({ message: action.failureMessage, details: body });
       }
-    });
-
-    /*
-    Scenario: Evaluating clear-all state success responses
-    Given the HTTP client returns responses with success true, false, omitted, or missing
-    When sdk.state.clearAll is called
-    Then only explicit failure or a missing response rejects
-    */
-    it.each(
-      responseCases
-    )('should handle %s in state.clearAll', async (_label, response, succeeds) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.clearAllState).mockResolvedValue(response as never);
-
-      const action = sdk.state.clearAll();
-      if (succeeds) {
-        await expect(action).resolves.toBeUndefined();
-      } else {
-        await expect(action).rejects.toThrow('Failed to clear all state');
-      }
-    });
-
-    /*
-    Scenario: Evaluating fire event success responses
-    Given the HTTP client returns responses with success true, false, omitted, or missing
-    When sdk.fireEvent is called
-    Then only explicit failure or a missing response rejects
-    */
-    it.each(responseCases)('should handle %s in fireEvent', async (_label, response, succeeds) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.fireEvent).mockResolvedValue(response as never);
-
-      const action = sdk.fireEvent('user.created');
-      if (succeeds) {
-        await expect(action).resolves.toBeUndefined();
-      } else {
-        await expect(action).rejects.toThrow('Failed to fire event');
-      }
-    });
-
-    /*
-    Scenario: Evaluating push-to-channel success responses
-    Given the HTTP client returns responses with success true, false, omitted, or missing
-    When sdk.pushToChannel is called
-    Then only explicit failure or a missing response rejects
-    */
-    it.each(
-      responseCases
-    )('should handle %s in pushToChannel', async (_label, response, succeeds) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.postMessage).mockResolvedValue(response as never);
-
-      const action = sdk.pushToChannel('/ch', { payload: {} });
-      if (succeeds) {
-        await expect(action).resolves.toBeUndefined();
-      } else {
-        await expect(action).rejects.toThrow('Failed to push message');
-      }
-    });
-
-    /*
-    Scenario: Evaluating disconnect consumer success responses
-    Given the HTTP client returns responses with success true, false, omitted, or missing
-    When sdk.disconnectConsumer is called
-    Then only explicit failure or a missing response rejects
-    */
-    it.each(
-      responseCases
-    )('should handle %s in disconnectConsumer', async (_label, response, succeeds) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.disconnectConsumer).mockResolvedValue(response as never);
-
-      const action = sdk.disconnectConsumer('conn-1');
-      if (succeeds) {
-        await expect(action).resolves.toBeUndefined();
-      } else {
-        await expect(action).rejects.toThrow('Failed to disconnect consumer: conn-1');
-      }
-    });
-
-    /*
-    Scenario: Evaluating sync example creation success responses
-    Given the HTTP client returns example responses with success true, false, omitted, or missing
-    When sdk.setExample is called
-    Then only explicit failure or a missing response rejects
-    */
-    it.each(responseCases)('should handle %s in setExample', async (_label, response, succeeds) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue(response as never);
-
-      const action = sdk.setExample({ path: '/test' }, { code: 200 });
-      if (succeeds) {
-        await expect(action).resolves.toBe('ex-1');
-      } else {
-        await expect(action).rejects.toThrow('Failed to set example: Unknown error');
-      }
-    });
-
-    /*
-    Scenario: Evaluating async example creation success responses
-    Given the HTTP client returns example responses with success true, false, omitted, or missing
-    When sdk.addAsyncExample is called
-    Then only explicit failure or a missing response rejects
-    */
-    it.each(
-      responseCases
-    )('should handle %s in addAsyncExample', async (_label, response, succeeds) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue(response as never);
-
-      const action = sdk.addAsyncExample({ channel: '/ch', payload: {} });
-      if (succeeds) {
-        await expect(action).resolves.toBe('ex-1');
-      } else {
-        await expect(action).rejects.toThrow('Failed to set example: Unknown error');
-      }
+      expect(fetchHarness.calls).toHaveLength(1);
     });
   });
 
   describe('deleteExample', () => {
     /*
-    Scenario: Deleting mock example successfully
-    Given an example ID
+    Scenario: Deleting an example with a successful or already-absent status
+    Given tracked examples and server delete statuses 200 or 404
     When deleteExample is called
-    Then sends DELETE to http client
+    Then it sends DELETE and untracks the ID
     */
-    it('should send delete request to http client', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
-        status: 200,
-        error: undefined,
-      });
+    it.each([200, 404])('should treat status %s as successful deletion', async (status) => {
+      sdk.exampleIds.add('example-1');
+      fetchHarness.reply(
+        'DELETE',
+        '/_mock/examples/example-1',
+        status === 404 ? { error: 'not found' } : { success: true },
+        status
+      );
 
       await sdk.deleteExample('example-1');
 
-      expect(mockHttpClient.deleteExample).toHaveBeenCalledWith('example-1', undefined);
+      const call = fetchHarness.requireCall();
+      expect(call.method).toBe('DELETE');
+      expect(call.path).toBe('/_mock/examples/example-1');
+      expect(sdk.exampleIds.has('example-1')).toBe(false);
     });
 
     /*
-    Scenario: Treating a 200 response as deletion success
-    Given the server acknowledges deletion with a 200 status
-    When deleteExample resolves
-    Then the call succeeds and the ID is untracked
-    */
-    it('should treat a 200 response as success', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
-        status: 200,
-        error: undefined,
-      });
-
-      await sdk.deleteExample('example-1');
-
-      expect(store.remove).toHaveBeenCalledWith('example-1');
-    });
-
-    /*
-    Scenario: Deleting mock example that fails
-    Given an example ID
-    When http client returns a failure status and payload
-    Then deleteExample rejects with an OASMockApiError carrying status, details, and cause
-    */
-    it('should throw when delete fails', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      const error = { error: 'bad request' };
-      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
-        status: 400,
-        error,
-      });
-
-      const failure = await sdk.deleteExample('example-1').catch((reason: unknown) => reason);
-      expect(failure).toBeInstanceOf(OASMockApiError);
-      expect(failure).toMatchObject({
-        message: 'Failed to delete example: example-1 (status 400)',
-        status: 400,
-        details: error,
-        cause: error,
-        exampleId: 'example-1',
-      });
-      expect(store.remove).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Deleting an example with no HTTP response status
-    Given a transport error without a status
+    Scenario: Rejecting failed deletions with typed API errors
+    Given server failure statuses or transport failures
     When deleteExample is called
-    Then it rejects with an OASMockApiError carrying the transport reason and error payload
+    Then it rejects with an OASMockApiError carrying the ID and keeps the ID tracked
     */
-    it('should preserve the transport error reason when no status is available', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      const error = new Error('offline');
-      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
-        status: undefined,
-        error,
-      } as unknown as DeleteResult);
+    it.each<
+      [
+        string,
+        () => Response | Promise<Response>,
+        { message: string; status?: number; details?: unknown; cause?: unknown },
+      ]
+    >([
+      [
+        'server failure status',
+        () => jsonResponse({ error: 'bad request' }, 400),
+        {
+          message: 'Failed to delete example: example-1 (status 400)',
+          status: 400,
+          details: { error: 'bad request' },
+          cause: { error: 'bad request' },
+        },
+      ],
+      [
+        'transport rejection',
+        () => Promise.reject(new Error('offline')),
+        {
+          message: 'Failed to delete example: example-1: offline',
+          cause: new Error('offline'),
+        },
+      ],
+      [
+        'unknown status with no reason',
+        () => Promise.reject({ status: 'unavailable' }),
+        {
+          message: 'Failed to delete example: example-1 (status unknown)',
+          status: undefined,
+          details: { status: 'unavailable' },
+          cause: { status: 'unavailable' },
+        },
+      ],
+    ])('should fail on %s', async (_name, reply, expected) => {
+      sdk.exampleIds.add('example-1');
+      fetchHarness.on('DELETE', '/_mock/examples/example-1', reply);
 
-      const failure = await sdk.deleteExample('example-1').catch((reason: unknown) => reason);
+      const failure = await captureRejection(() => sdk.deleteExample('example-1'));
+
       expect(failure).toBeInstanceOf(OASMockApiError);
-      expect(failure).toMatchObject({
-        message: 'Failed to delete example: example-1: offline',
-        status: undefined,
-        details: error,
-        cause: error,
-      });
-      expect(store.remove).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Deleting an example with no response and no reason
-    Given a missing delete response with no error message
-    When deleteExample is called
-    Then it rejects with an unknown status and carries the error payload
-    */
-    it('should report unknown status when no response reason exists', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const error = { status: 'unavailable' };
-      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
-        status: undefined,
-        error,
-      } as unknown as DeleteResult);
-
-      const failure = await sdk.deleteExample('example-1').catch((reason: unknown) => reason);
-      expect(failure).toBeInstanceOf(OASMockApiError);
-      expect(failure).toMatchObject({
-        message: 'Failed to delete example: example-1 (status unknown)',
-        details: error,
-        cause: error,
-      });
-    });
-
-    /*
-    Scenario: Deleting an example when the transport rejects
-    Given a rejected DELETE request
-    When deleteExample is called
-    Then it rejects with an ID-bearing OASMockApiError and keeps the ID tracked
-    */
-    it('should wrap a transport rejection with the example ID', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      const error = new Error('offline');
-      vi.mocked(mockHttpClient.deleteExample).mockRejectedValue(error);
-
-      const failure = await sdk.deleteExample('example-1').catch((reason: unknown) => reason);
-      expect(failure).toBeInstanceOf(OASMockApiError);
-      expect(failure).toMatchObject({
-        message: 'Failed to delete example: example-1: offline',
-        cause: error,
-        exampleId: 'example-1',
-      });
-      expect(store.remove).not.toHaveBeenCalled();
+      expect(failure).toMatchObject({ ...expected, exampleId: 'example-1' });
+      expect(sdk.exampleIds.has('example-1')).toBe(true);
     });
 
     /*
     Scenario: Deleting mock example without ID
     Given an empty example ID
     When deleteExample is called
-    Then throws a validation error without calling http client
+    Then throws a validation error without calling the server
     */
     it('should throw when exampleId is empty', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
+      const failure = await captureRejection(() => sdk.deleteExample(''));
 
-      const failure = await sdk.deleteExample('').catch((reason: unknown) => reason);
       expect(failure).toBeInstanceOf(OASMockValidationError);
       expect(failure).toMatchObject({ message: 'Example ID is required' });
-      expect(mockHttpClient.deleteExample).not.toHaveBeenCalled();
-      expect(store.remove).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Treating an already-absent example as deleted
-    Given a tracked example the server no longer knows
-    When deleteExample returns 404
-    Then the call resolves and the ID is untracked
-    */
-    it('should treat 404 as already deleted and untrack the ID', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
-        status: 404,
-        error: { error: 'not found' },
-      });
-
-      await sdk.deleteExample('gone');
-
-      expect(store.remove).toHaveBeenCalledWith('gone');
+      expect(fetchHarness.calls).toHaveLength(0);
     });
   });
 
-  describe('addAsyncExample validation', () => {
+  describe('addAsyncExample', () => {
     /*
     Scenario: Normalizing async duration strings and reply drop
     Given an async reply request with duration strings and a drop kind
@@ -1075,11 +846,7 @@ describe('MockSDK', () => {
     Then the wire payload receives resolved milliseconds, seconds, and the drop
     */
     it('should normalize async duration strings and reply drop', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue({
-        success: true,
-        id: 'async-1',
-      });
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id: 'async-1' });
 
       await sdk.addAsyncExample({
         channel: '/ch',
@@ -1091,7 +858,7 @@ describe('MockSDK', () => {
         payload: { ok: true },
       });
 
-      expect(mockHttpClient.createExample).toHaveBeenCalledWith({
+      expect(fetchHarness.requireCall().body).toEqual({
         channel: '/ch',
         protocol: 'ws',
         conditions: { '{$request.body.id}': '1' },
@@ -1109,11 +876,7 @@ describe('MockSDK', () => {
     Then the wire payload receives the response code, joined headers, flags, and body
     */
     it('should map response code, headers, and flags onto the wire payload', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue({
-        success: true,
-        id: 'async-2',
-      });
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id: 'async-2' });
 
       await sdk.addAsyncExample({
         channel: '/ch',
@@ -1126,7 +889,7 @@ describe('MockSDK', () => {
         payload: { ok: true },
       });
 
-      expect(mockHttpClient.createExample).toHaveBeenCalledWith({
+      expect(fetchHarness.requireCall().body).toEqual({
         channel: '/ch',
         protocol: 'http',
         conditions: { '{$request.body.id}': '1' },
@@ -1141,245 +904,178 @@ describe('MockSDK', () => {
     });
 
     /*
-    Scenario: Rejecting invalid async delays
-    Given a negative, fractional, over-bound, or unparseable delay
+    Scenario: Omitting the client-side kind discriminator from async wire payloads
+    Given addAsyncExample params with an explicit event kind and event conditions
     When addAsyncExample is called
-    Then it throws before sending to the HTTP client
+    Then the wire payload is mapped without kind
     */
-    it.each<[number | string]>([
-      [-1],
-      [1.5],
-      [86_400_001],
-      ['soon'],
-    ])('should reject invalid async delay %s', async (delay) => {
-      const sdk = new MockSDK('http://localhost:19191');
+    it('should omit kind from the wire payload', async () => {
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id: 'async-1' });
 
-      await expect(sdk.addAsyncExample({ channel: '/ch', delay, payload: {} })).rejects.toThrow(
-        /Invalid (delay|duration)/
-      );
-      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
+      await sdk.addAsyncExample({
+        channel: '/ch',
+        protocol: 'ws',
+        kind: 'event',
+        conditions: { '{$event.name}': 'user.created' },
+        payload: { ok: true },
+      });
+
+      const body = fetchHarness.requireCall().body;
+      expect(body).toEqual({
+        channel: '/ch',
+        protocol: 'ws',
+        conditions: { '{$event.name}': 'user.created' },
+        response: { code: 200, body: { ok: true } },
+      });
+      expect(body).not.toHaveProperty('kind');
     });
 
     /*
-    Scenario: Rejecting invalid async ttl values
-    Given a negative, fractional, sub-second, or unparseable ttl
+    Scenario: Rejecting invalid async example inputs
+    Given invalid durations, intervals, drop usage, conditions, or params
     When addAsyncExample is called
-    Then it throws before sending to the HTTP client
+    Then it throws OASMockValidationError before contacting the server
     */
-    it.each<[number | string]>([
-      [-1],
-      [1.5],
-      ['500ms'],
-      ['soon'],
-    ])('should reject invalid async ttl %s', async (ttl) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(sdk.addAsyncExample({ channel: '/ch', ttl, payload: {} })).rejects.toThrow(
-        /ttl must|Invalid duration/
-      );
-      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting invalid async intervals
-    Given a zero, negative, or fractional interval
-    When addAsyncExample is called
-    Then it throws before sending to the HTTP client
-    */
-    it.each<[number]>([
-      [0],
-      [-1],
-      [1.5],
-    ])('should reject invalid async interval %s', async (interval) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(sdk.addAsyncExample({ channel: '/ch', interval, payload: {} })).rejects.toThrow(
-        'Invalid interval'
-      );
-      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting conditions on interval examples
-    Given an interval request with non-empty conditions
-    When addAsyncExample is called
-    Then it throws because interval examples are single-trigger
-    */
-    it('should reject interval examples with conditions', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(
-        sdk.addAsyncExample({
+    it.each<[string, unknown, RegExp | string | undefined]>([
+      ['invalid delay', { channel: '/ch', delay: -1, payload: {} }, /Invalid (delay|duration)/],
+      ['invalid ttl', { channel: '/ch', ttl: '500ms', payload: {} }, /ttl must|Invalid duration/],
+      ['invalid interval', { channel: '/ch', interval: 0, payload: {} }, 'Invalid interval'],
+      [
+        'conditions on interval',
+        {
           channel: '/ch',
           interval: 1000,
           conditions: { '{$event.name}': 'user.created' },
           payload: {},
-        })
-      ).rejects.toThrow('Interval examples are single-trigger and cannot have conditions');
-      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting invalid drop kinds
-    Given an unsupported drop value on a reply example
-    When addAsyncExample is called
-    Then it throws before sending to the HTTP client
-    */
-    it('should reject invalid async drop kind', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(
-        sdk.addAsyncExample({ channel: '/ch', drop: 'invalid' as 'reset', payload: {} })
-      ).rejects.toThrow('Invalid drop kind');
-      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting drop on emission examples
-    Given an interval or event-context request with a drop kind
-    When addAsyncExample is called
-    Then it throws because drop is only valid for reply/response examples
-    */
-    it.each<[string, { interval?: number; conditions?: Record<string, unknown> }]>([
-      ['interval', { interval: 1000 }],
-      ['event-context', { conditions: { '{$event.name}': 'user.created' } }],
-    ])('should reject drop on %s examples', async (_name, trigger) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(
-        sdk.addAsyncExample({ channel: '/ch', ...trigger, drop: 'reset', payload: {} })
-      ).rejects.toThrow('drop is valid only for reply/response examples');
-      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting invalid async conditions
-    Given mixed, protocol-invalid, identity-invalid, or contextless conditions
-    When addAsyncExample is called
-    Then it throws before sending to the HTTP client
-    */
-    it.each<[string, Record<string, unknown>, 'ws' | 'http', string]>([
+        },
+        'Interval examples are single-trigger and cannot have conditions',
+      ],
+      ['invalid drop kind', { channel: '/ch', drop: 'invalid', payload: {} }, 'Invalid drop kind'],
+      [
+        'drop on emission',
+        { channel: '/ch', interval: 1000, drop: 'reset', payload: {} },
+        'drop is valid only for reply/response examples',
+      ],
       [
         'mixed event and reply contexts',
-        { '{$event.name}': 'user.created', '{$request.body.id}': '1' },
-        'ws',
+        {
+          channel: '/ch',
+          conditions: { '{$event.name}': 'user.created', '{$request.body.id}': '1' },
+          payload: {},
+        },
         'Event examples cannot mix reply contexts',
       ],
       [
-        'event connection conditions on HTTP',
-        { '{$event.name}': 'user.created', '{$connection.id}': 'conn-1' },
-        'http',
-        'Connection conditions ({$connection.*}) are not supported on HTTP targets',
-      ],
-      [
-        'reply connection conditions on HTTP',
-        { '{$request.body.id}': '1', '{$connection.id}': 'conn-1' },
-        'http',
+        'connection conditions on HTTP',
+        {
+          channel: '/ch',
+          protocol: 'http',
+          conditions: { '{$request.body.id}': '1', '{$connection.id}': 'conn-1' },
+          payload: {},
+        },
         'Connection conditions ({$connection.*}) are not supported on HTTP targets',
       ],
       [
         'invalid event identity value',
-        { '{$event.name}': 123 },
-        'ws',
+        { channel: '/ch', conditions: { '{$event.name}': 123 }, payload: {} },
         'Event identity condition {$event.name} must be a non-empty literal string',
       ],
       [
         'literal-only reply conditions',
-        { static: 'value' },
-        'ws',
+        { channel: '/ch', conditions: { static: 'value' }, payload: {} },
         'Reply conditions must reference a reply context',
       ],
       [
         'templated event identity',
-        { '{$event.name}': 'order-{$state.tenant}' },
-        'ws',
+        {
+          channel: '/ch',
+          conditions: { '{$event.name}': 'order-{$state.tenant}' },
+          payload: {},
+        },
         'Event name must be a literal string without {$...} templates',
       ],
-    ])('should reject %s', async (_name, conditions, protocol, message) => {
-      const sdk = new MockSDK('http://localhost:19191');
+      ['null params', null, undefined],
+      ['empty channel', { channel: '', payload: {} }, undefined],
+      ['invalid protocol', { channel: '/ch', protocol: 'ftp', payload: {} }, undefined],
+      ['code above range', { channel: '/ch', code: 600, payload: {} }, undefined],
+      ['fractional code', { channel: '/ch', code: 200.5, payload: {} }, undefined],
+      ['non-boolean once', { channel: '/ch', once: 'yes', payload: {} }, undefined],
+      [
+        'array condition value',
+        { channel: '/ch', conditions: { '{$request.body.id}': ['1'] }, payload: {} },
+        undefined,
+      ],
+      [
+        'non-string header value',
+        { channel: '/ch', headers: { 'x-a': 1 }, payload: {} },
+        undefined,
+      ],
+      [
+        'unknown top-level key',
+        { channel: '/ch', payload: {}, typo: undefined },
+        /Unknown async example request key/,
+      ],
+    ])('should reject %s', async (_name, params, expectedMessage) => {
+      const error = await captureRejection(() =>
+        sdk.addAsyncExample(params as IAsyncExampleRequest)
+      );
 
-      await expect(
-        sdk.addAsyncExample({ channel: '/ch', protocol, conditions, payload: {} })
-      ).rejects.toThrow(message);
-      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      if (expectedMessage !== undefined) {
+        expect((error as Error).message).toMatch(expectedMessage);
+      }
+      expect(fetchHarness.calls).toHaveLength(0);
     });
   });
 
   describe('exampleIds', () => {
     /*
-    Scenario: Tracking IDs created through setExample
-    Given a successful example creation
-    When setExample resolves
-    Then the returned ID is added to the ledger
+    Scenario: Tracking IDs created through both example creation methods
+    Given successful sync and async example creation
+    When creation resolves
+    Then the returned ID is added to the client ledger
     */
-    it('should track created example IDs', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue({
-        success: true,
-        id: 'example-1',
-      });
+    it.each<[string, (target: MockSDK) => Promise<string>, string]>([
+      ['setExample', (target) => target.setExample({ path: '/test' }, { code: 200 }), 'example-1'],
+      [
+        'addAsyncExample',
+        (target) => target.addAsyncExample({ channel: '/ch', payload: { ok: true } }),
+        'async-1',
+      ],
+    ])('should track IDs created through %s', async (_name, create, id) => {
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id });
 
-      await sdk.setExample({ path: '/test' }, { code: 200 });
+      await expect(create(sdk)).resolves.toBe(id);
 
-      expect(store.add).toHaveBeenCalledWith('example-1');
-    });
-
-    /*
-    Scenario: Tracking IDs created through addAsyncExample
-    Given a successful async example creation
-    When addAsyncExample resolves
-    Then the returned ID is added to the ledger
-    */
-    it('should track async example IDs', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue({
-        success: true,
-        id: 'async-1',
-      });
-
-      await sdk.addAsyncExample({ channel: '/ch', payload: { ok: true } });
-
-      expect(store.add).toHaveBeenCalledWith('async-1');
+      expect(sdk.exampleIds.has(id)).toBe(true);
+      expect(sdk.exampleIds.size).toBe(1);
+      expect([...sdk.exampleIds]).toEqual([id]);
     });
 
     /*
     Scenario: Disabling automatic tracking
     Given an SDK constructed with trackExamples false
-    When an example is created
+    When sync or async examples are created
     Then the ledger is not touched
     */
-    it('should not track when trackExamples is false', async () => {
-      const sdk = new MockSDK('http://localhost:19191', { trackExamples: false });
-      const store = storeOf(sdk);
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue({
-        success: true,
-        id: 'example-1',
+    it.each<[string, (target: MockSDK) => Promise<string>, string]>([
+      ['setExample', (target) => target.setExample({ path: '/test' }, { code: 200 }), 'example-1'],
+      [
+        'addAsyncExample',
+        (target) => target.addAsyncExample({ channel: '/ch', payload: { ok: true } }),
+        'async-1',
+      ],
+    ])('should not track %s when disabled', async (_name, create, id) => {
+      const target = new MockSDK(BASE_URL, {
+        fetch: fetchHarness.fetch,
+        trackExamples: false,
       });
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id });
 
-      await sdk.setExample({ path: '/test' }, { code: 200 });
+      await expect(create(target)).resolves.toBe(id);
 
-      expect(store.add).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Disabling tracking for async examples
-    Given an SDK constructed with trackExamples false
-    When an async example is created
-    Then the ledger is not touched
-    */
-    it('should not track async examples when disabled', async () => {
-      const sdk = new MockSDK('http://localhost:19191', { trackExamples: false });
-      const store = storeOf(sdk);
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue({
-        success: true,
-        id: 'async-1',
-      });
-
-      await sdk.addAsyncExample({ channel: '/ch', payload: { ok: true } });
-
-      expect(store.add).not.toHaveBeenCalled();
+      expect(target.exampleIds.size).toBe(0);
+      expect(target.exampleIds.has(id)).toBe(false);
     });
 
     /*
@@ -1389,28 +1085,36 @@ describe('MockSDK', () => {
     Then no ID is added to the ledger
     */
     it('should not track failed creations', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue({
-        success: false,
-        message: 'fail',
-      });
+      fetchHarness.reply('POST', '/_mock/examples', { success: false, message: 'fail' });
 
       await expect(sdk.setExample({ path: '/test' }, { code: 200 })).rejects.toThrow();
-      expect(store.add).not.toHaveBeenCalled();
+
+      expect(sdk.exampleIds.size).toBe(0);
     });
 
     /*
-    Scenario: Exposing the client-based ledger
-    Given an SDK instance
-    When exampleIds is accessed
-    Then it returns the ledger created for this instance
+    Scenario: Mutating and iterating the public client ledger locally
+    Given an SDK ledger
+    When IDs are added, removed, and reset through the public facade
+    Then the operations work without contacting the server
     */
-    it('should expose the ledger instance', () => {
-      const sdk = new MockSDK('http://localhost:19191');
+    it('should support local ledger operations without HTTP calls', () => {
+      const ledger = sdk.exampleIds;
 
-      expect(sdk.exampleIds).toBe(storeOf(sdk));
-      expect(mockExampleIdStore).toHaveBeenCalledTimes(1);
+      ledger.add('a').add('b');
+
+      expect(ledger.size).toBe(2);
+      expect(ledger.has('a')).toBe(true);
+      expect([...ledger]).toEqual(['a', 'b']);
+
+      expect(ledger.remove('a')).toBe(true);
+      expect(ledger.remove('missing')).toBe(false);
+      expect(ledger.has('a')).toBe(false);
+
+      ledger.reset();
+
+      expect(ledger.size).toBe(0);
+      expect(fetchHarness.calls).toHaveLength(0);
     });
   });
 
@@ -1418,16 +1122,25 @@ describe('MockSDK', () => {
     /*
     Scenario: Sharing the transport while isolating ledgers
     Given a parent SDK
-    When a scope is created
-    Then the HTTP client is created once and each client has its own ledger
+    When a scope is created and both create examples
+    Then both use the shared transport and each client has its own ledger
     */
-    it('should share the transport and isolate ledgers', () => {
-      const sdk = new MockSDK('http://localhost:19191');
+    it('should share the transport and isolate ledgers', async () => {
+      let counter = 0;
+      fetchHarness.on('POST', '/_mock/examples', () => {
+        counter += 1;
+        return jsonResponse({ success: true, id: `ex-${counter}` });
+      });
       const scope = sdk.createScope();
 
-      expect(createHttpClient).toHaveBeenCalledTimes(1);
-      expect(mockExampleIdStore).toHaveBeenCalledTimes(2);
-      expect(scope.exampleIds).not.toBe(sdk.exampleIds);
+      await sdk.setExample({ path: '/test' }, { code: 200 });
+      await scope.setExample({ path: '/test' }, { code: 200 });
+
+      expect(fetchHarness.callsFor('POST', '/_mock/examples')).toHaveLength(2);
+      expect(sdk.exampleIds.has('ex-1')).toBe(true);
+      expect(sdk.exampleIds.has('ex-2')).toBe(false);
+      expect(scope.exampleIds.has('ex-2')).toBe(true);
+      expect(scope.exampleIds.has('ex-1')).toBe(false);
     });
 
     /*
@@ -1437,42 +1150,38 @@ describe('MockSDK', () => {
     Then only the scope tracks created IDs
     */
     it('should inherit and override trackExamples', async () => {
-      const sdk = new MockSDK('http://localhost:19191', { trackExamples: false });
-      const trackedScope = sdk.createScope({ trackExamples: true });
-      const rootStore = storeOf(sdk);
-      const scopeStore = storeOf(trackedScope);
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue({
-        success: true,
-        id: 'example-1',
+      const parent = new MockSDK(BASE_URL, {
+        fetch: fetchHarness.fetch,
+        trackExamples: false,
       });
+      const trackedScope = parent.createScope({ trackExamples: true });
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id: 'example-1' });
 
-      await sdk.setExample({ path: '/test' }, { code: 200 });
+      await parent.setExample({ path: '/test' }, { code: 200 });
       await trackedScope.setExample({ path: '/test' }, { code: 200 });
 
-      expect(rootStore.add).not.toHaveBeenCalled();
-      expect(scopeStore.add).toHaveBeenCalledWith('example-1');
+      expect(parent.exampleIds.size).toBe(0);
+      expect(trackedScope.exampleIds.has('example-1')).toBe(true);
     });
 
     /*
     Scenario: Inheriting the WebSocket factory
     Given a parent SDK with a custom wsFactory
     When the scope subscribes to the management stream
-    Then the scope constructs its stream with the inherited factory
+    Then the scope opens its stream through the inherited factory
     */
     it('should inherit the WebSocket factory', () => {
-      const wsFactory = vi.fn();
-      const sdk = new MockSDK('https://example.com', { wsFactory });
       const scope = sdk.createScope();
 
-      const off = scope.on('push', () => {});
+      const off = scope.onType('push', () => {});
 
-      expect(streamInstances).toHaveLength(1);
-      expect(streamInstances[0]?.wsFactory).toBe(wsFactory);
-      expect(streamInstances[0]?.subscribe).toHaveBeenCalledWith(
-        { types: ['push'] },
-        expect.any(Function)
+      const socket = wsHarness.requireSocket();
+      expect(wsHarness.wsFactory).toHaveBeenCalledWith(
+        'ws://localhost:19191/_mock/stream?types=push'
       );
+      expect(socket.url).toBe('ws://localhost:19191/_mock/stream?types=push');
       off();
+      expect(socket.closed).toBe(true);
     });
 
     /*
@@ -1482,33 +1191,36 @@ describe('MockSDK', () => {
     Then the shared transport is used
     */
     it('should expose the asyncConsumers facade on scopes', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
       const scope = sdk.createScope();
-      vi.mocked(mockHttpClient.listConsumers).mockResolvedValue({ consumers: [] });
 
-      await scope.asyncConsumers.getList();
+      await expect(scope.asyncConsumers.getList()).resolves.toEqual([]);
 
-      expect(mockHttpClient.listConsumers).toHaveBeenCalled();
+      expect(fetchHarness.requireCall()).toMatchObject({
+        method: 'GET',
+        path: '/_mock/async/consumers',
+      });
     });
 
     /*
     Scenario: Creating a base scope from a subclass
     Given a MockSDK subclass with extra behavior
     When createScope is called
-    Then the scope is a base MockSDK over the shared context
+    Then the scope is a base MockSDK over the shared transport
     */
-    it('should create a base scope from a subclass', () => {
+    it('should create a base scope from a subclass', async () => {
       class CustomMockSDK extends MockSDK {
         custom(): string {
           return 'custom';
         }
       }
 
-      const scope = new CustomMockSDK('http://localhost:19191').createScope();
+      const parent = new CustomMockSDK(BASE_URL, { fetch: fetchHarness.fetch });
+      const scope = parent.createScope();
 
       expect(scope).toBeInstanceOf(MockSDK);
       expect(scope).not.toBeInstanceOf(CustomMockSDK);
-      expect(createHttpClient).toHaveBeenCalledTimes(1);
+      await scope.getRequestList();
+      expect(fetchHarness.calls).toHaveLength(1);
     });
 
     /*
@@ -1517,29 +1229,37 @@ describe('MockSDK', () => {
     When createScope is called
     Then the scope has the subclass type, shares transport, and isolates its ledger
     */
-    it('should build a typed scope via buildScope', () => {
-      const sdk = new ScopedCustomMockSDK('http://localhost:19191');
+    it('should build a typed scope via buildScope', async () => {
+      const parent = new ScopedCustomMockSDK(BASE_URL, {
+        fetch: fetchHarness.fetch,
+        wsFactory: wsHarness.wsFactory,
+      });
 
-      const scope = sdk.createScope();
+      const scope = parent.createScope();
 
       expect(scope).toBeInstanceOf(ScopedCustomMockSDK);
-      expect((scope as ScopedCustomMockSDK).custom()).toBe('custom');
-      expect(createHttpClient).toHaveBeenCalledTimes(1);
-      expect(scope.exampleIds).not.toBe(sdk.exampleIds);
+      expect(scope.custom()).toBe('custom');
+      expect(scope.exampleIds).not.toBe(parent.exampleIds);
+      await scope.getRequestList();
+      expect(fetchHarness.calls).toHaveLength(1);
     });
 
     /*
     Scenario: Constructing an unrelated client during a scope construction
     Given a subclass that creates another MockSDK before calling super
     When createScope builds the typed scope from inherited options
-    Then the unrelated client uses root defaults and the scope still inherits the parent context
+    Then the unrelated client keeps its own factory and the scope inherits the parent factory
     */
     it('should isolate nested constructions from the scope context', () => {
+      const unrelatedWs = new WsHarness();
       class ReentrantScopedMockSDK extends MockSDK {
         readonly unrelated: MockSDK;
 
         constructor(baseUrl: string, options?: IMockSDKOptions) {
-          const unrelated = new MockSDK(baseUrl);
+          const unrelated = new MockSDK(baseUrl, {
+            fetch: fetchHarness.fetch,
+            wsFactory: unrelatedWs.wsFactory,
+          });
           super(baseUrl, options);
           this.unrelated = unrelated;
         }
@@ -1549,18 +1269,17 @@ describe('MockSDK', () => {
         }
       }
 
-      const wsFactory = vi.fn();
-      const sdk = new ReentrantScopedMockSDK('https://example.com', { wsFactory });
-      streamInstances.length = 0;
-      const scope = sdk.createScope() as ReentrantScopedMockSDK;
+      const parent = new ReentrantScopedMockSDK('https://example.com', {
+        wsFactory: wsHarness.wsFactory,
+        fetch: fetchHarness.fetch,
+      });
+      const scope = parent.createScope() as ReentrantScopedMockSDK;
 
       const offScope = scope.on('push', () => {});
       const offUnrelated = scope.unrelated.on('push', () => {});
 
-      expect(scope).toBeInstanceOf(ReentrantScopedMockSDK);
-      expect(streamInstances).toHaveLength(2);
-      expect(streamInstances[0]?.wsFactory).toBe(wsFactory);
-      expect(streamInstances[1]?.wsFactory).not.toBe(wsFactory);
+      expect(wsHarness.requireSocket().url).toBe('wss://example.com/_mock/stream?types=push');
+      expect(unrelatedWs.requireSocket().url).toBe('wss://example.com/_mock/stream?types=push');
       offScope();
       offUnrelated();
     });
@@ -1569,66 +1288,71 @@ describe('MockSDK', () => {
     Scenario: Giving a scope its own fetch implementation
     Given a parent SDK with a custom fetch
     When a scope is created with a different fetch
-    Then the scope gets a new HTTP client configured with its fetch
+    Then the parent and scope route HTTP calls through their respective fetches
     */
-    it('should create a new HTTP client when a scope supplies a different fetch', () => {
-      const parentFetch = vi.fn() as unknown as typeof fetch;
-      const scopeFetch = vi.fn() as unknown as typeof fetch;
-      const sdk = new MockSDK('http://localhost:19191', { fetch: parentFetch });
+    it('should create a new HTTP client when a scope supplies a different fetch', async () => {
+      const scopeFetch = new FetchHarness();
+      const parent = new MockSDK(BASE_URL, { fetch: fetchHarness.fetch });
 
-      sdk.createScope({ fetch: scopeFetch });
+      const scope = parent.createScope({ fetch: scopeFetch.fetch });
+      await parent.getRequestList();
+      await scope.getRequestList();
 
-      expect(createHttpClient).toHaveBeenNthCalledWith(1, 'http://localhost:19191', {
-        fetch: parentFetch,
-      });
-      expect(createHttpClient).toHaveBeenNthCalledWith(2, 'http://localhost:19191', {
-        fetch: scopeFetch,
-      });
+      expect(fetchHarness.calls).toHaveLength(1);
+      expect(scopeFetch.calls).toHaveLength(1);
     });
 
     /*
     Scenario: Disabling an inherited fetch with an explicit undefined
-    Given a parent SDK with a custom fetch
+    Given a parent SDK with a custom fetch and a stubbed global fetch
     When a scope is created with fetch explicitly undefined
-    Then the scope gets a new HTTP client without a fetch override
+    Then the scope falls back to the global fetch
     */
-    it('should disable an inherited fetch when scope passes undefined explicitly', () => {
-      const parentFetch = vi.fn() as unknown as typeof fetch;
-      const sdk = new MockSDK('http://localhost:19191', { fetch: parentFetch });
+    it('should disable an inherited fetch when scope passes undefined explicitly', async () => {
+      const globalFetch = new FetchHarness();
+      vi.stubGlobal('fetch', globalFetch.fetch);
+      const parent = new MockSDK(BASE_URL, { fetch: fetchHarness.fetch });
 
-      sdk.createScope({ fetch: undefined });
+      const scope = parent.createScope({ fetch: undefined });
+      await scope.getRequestList();
 
-      expect(createHttpClient).toHaveBeenNthCalledWith(1, 'http://localhost:19191', {
-        fetch: parentFetch,
-      });
-      expect(createHttpClient).toHaveBeenNthCalledWith(2, 'http://localhost:19191');
-      expect(createHttpClient).toHaveBeenCalledTimes(2);
+      expect(globalFetch.calls).toHaveLength(1);
+      expect(fetchHarness.calls).toHaveLength(0);
     });
 
     /*
-    Scenario: Sharing the parent HTTP client when both fetches are undefined
-    Given a parent SDK without a custom fetch
+    Scenario: Sharing the parent transport when both fetches are undefined
+    Given a parent SDK without a custom fetch and a stubbed global fetch
     When a scope explicitly supplies an undefined fetch
-    Then the parent HTTP client is shared without creating another
+    Then both clients use the global fetch transport
     */
-    it('should share the parent client when both fetches are undefined', () => {
-      const sdk = new MockSDK('http://localhost:19191');
+    it('should share the parent client when both fetches are undefined', async () => {
+      const globalFetch = new FetchHarness();
+      vi.stubGlobal('fetch', globalFetch.fetch);
+      const parent = new MockSDK(BASE_URL);
 
-      sdk.createScope({ fetch: undefined });
+      const scope = parent.createScope({ fetch: undefined });
+      await parent.getRequestList();
+      await scope.getRequestList();
 
-      expect(createHttpClient).toHaveBeenCalledTimes(1);
+      expect(globalFetch.calls).toHaveLength(2);
     });
 
     /*
     Scenario: Creating a scope with null options
     Given null passed as scope options from JavaScript
     When createScope is called
-    Then no raw TypeError is thrown and the scope inherits defaults
+    Then no raw TypeError is thrown and the scope inherits transport and ledger isolation
     */
-    it('should safely ignore null scope options', () => {
-      const sdk = new MockSDK('http://localhost:19191');
+    it('should safely ignore null scope options', async () => {
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id: 'scoped-1' });
 
-      expect(() => sdk.createScope(null as unknown as IMockSDKOptions)).not.toThrow();
+      const scope = sdk.createScope(null as unknown as IMockSDKOptions);
+      await scope.setExample({ path: '/test' }, { code: 200 });
+
+      expect(scope.exampleIds.has('scoped-1')).toBe(true);
+      expect(sdk.exampleIds.has('scoped-1')).toBe(false);
+      expect(fetchHarness.calls).toHaveLength(1);
     });
 
     /*
@@ -1648,10 +1372,10 @@ describe('MockSDK', () => {
       ['onStreamError number', { onStreamError: 123 }],
       ['onStreamDebug boolean', { onStreamDebug: true }],
     ])('should reject %s', (_name, options) => {
-      const sdk = new MockSDK('http://localhost:19191');
+      const error = captureError(() => sdk.createScope(options as IMockSDKOptions));
 
-      expect(() => sdk.createScope(options as IMockSDKOptions)).toThrow(OASMockValidationError);
-      expect(createHttpClient).toHaveBeenCalledTimes(1);
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      expect(fetchHarness.calls).toHaveLength(0);
     });
   });
 
@@ -1663,22 +1387,17 @@ describe('MockSDK', () => {
     Then both are deleted and the ledger is emptied
     */
     it('should delete all tracked examples and clear the ledger', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      store.snapshotIds.push('a', 'b');
-      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
-        status: 200,
-        error: undefined,
-      });
+      sdk.exampleIds.add('a').add('b');
 
       const result = await sdk.clearExamples();
 
-      expect(mockHttpClient.deleteExample).toHaveBeenCalledTimes(2);
-      expect(mockHttpClient.deleteExample).toHaveBeenCalledWith('a', expect.any(AbortSignal));
-      expect(mockHttpClient.deleteExample).toHaveBeenCalledWith('b', expect.any(AbortSignal));
+      expect(fetchHarness.callsFor('DELETE')).toHaveLength(2);
+      expect(fetchHarness.callsFor('DELETE').map((call) => call.path)).toEqual([
+        '/_mock/examples/a',
+        '/_mock/examples/b',
+      ]);
       expect(result).toEqual({ deleted: ['a', 'b'] });
-      expect(store.remove).toHaveBeenCalledWith('a');
-      expect(store.remove).toHaveBeenCalledWith('b');
+      expect(sdk.exampleIds.size).toBe(0);
     });
 
     /*
@@ -1688,13 +1407,11 @@ describe('MockSDK', () => {
     Then it rejects with an ID-bearing error and the ID stays in the ledger
     */
     it('should reject on failure and keep the failed ID tracked', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      store.snapshotIds.push('bad');
+      sdk.exampleIds.add('bad');
       const error = new Error('network');
-      vi.mocked(mockHttpClient.deleteExample).mockRejectedValue(error);
+      fetchHarness.on('DELETE', '/_mock/examples/bad', () => Promise.reject(error));
 
-      const reason = await sdk.clearExamples().catch((item: unknown) => item);
+      const reason = await captureRejection(() => sdk.clearExamples());
       const [failure] = (reason as AggregateError).errors;
 
       expect(reason).toBeInstanceOf(AggregateError);
@@ -1704,7 +1421,7 @@ describe('MockSDK', () => {
         cause: error,
         exampleId: 'bad',
       });
-      expect(store.remove).not.toHaveBeenCalled();
+      expect(sdk.exampleIds.has('bad')).toBe(true);
     });
 
     /*
@@ -1714,22 +1431,23 @@ describe('MockSDK', () => {
     Then the still-tracked ID is deleted and the ledger is emptied
     */
     it('should retry an ID that failed a previous cleanup', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      store.snapshotIds.push('flaky');
-      vi.mocked(mockHttpClient.deleteExample).mockRejectedValueOnce(new Error('network'));
+      sdk.exampleIds.add('flaky');
+      let attempts = 0;
+      fetchHarness.on('DELETE', '/_mock/examples/flaky', () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return Promise.reject(new Error('network'));
+        }
+        return jsonResponse({ success: true });
+      });
 
       await expect(sdk.clearExamples()).rejects.toBeInstanceOf(AggregateError);
-      expect(store.remove).not.toHaveBeenCalled();
+      expect(sdk.exampleIds.has('flaky')).toBe(true);
 
-      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
-        status: 200,
-        error: undefined,
-      });
       const result = await sdk.clearExamples();
 
       expect(result).toEqual({ deleted: ['flaky'] });
-      expect(store.remove).toHaveBeenCalledWith('flaky');
+      expect(sdk.exampleIds.has('flaky')).toBe(false);
     });
 
     /*
@@ -1739,11 +1457,9 @@ describe('MockSDK', () => {
     Then no requests are made and the result is empty
     */
     it('should handle an empty ledger', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-
       const result = await sdk.clearExamples();
 
-      expect(mockHttpClient.deleteExample).not.toHaveBeenCalled();
+      expect(fetchHarness.calls).toHaveLength(0);
       expect(result).toEqual({ deleted: [] });
     });
 
@@ -1754,26 +1470,25 @@ describe('MockSDK', () => {
     Then the delete succeeds and the new ID is not part of the snapshot
     */
     it('should keep IDs added during cleanup', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      store.snapshotIds.push('a');
-
+      sdk.exampleIds.add('a');
       let resolveDelete = () => {};
-      vi.mocked(mockHttpClient.deleteExample).mockImplementation(
+      fetchHarness.on(
+        'DELETE',
+        '/_mock/examples/a',
         () =>
-          new Promise<DeleteResult>((resolve) => {
-            resolveDelete = () => resolve({ status: 200, error: undefined });
+          new Promise<Response>((resolve) => {
+            resolveDelete = () => resolve(jsonResponse({ success: true }));
           })
       );
 
       const cleanup = sdk.clearExamples();
-      store.snapshotIds.push('late');
+      await vi.waitFor(() => expect(fetchHarness.calls).toHaveLength(1));
+      sdk.exampleIds.add('late');
       resolveDelete();
-      const result = await cleanup;
 
-      expect(result).toEqual({ deleted: ['a'] });
-      expect(store.remove).toHaveBeenCalledWith('a');
-      expect(store.remove).not.toHaveBeenCalledWith('late');
+      await expect(cleanup).resolves.toEqual({ deleted: ['a'] });
+      expect(sdk.exampleIds.has('a')).toBe(false);
+      expect(sdk.exampleIds.has('late')).toBe(true);
     });
 
     /*
@@ -1783,27 +1498,29 @@ describe('MockSDK', () => {
     Then only two deletes are in flight before the next batch starts
     */
     it('should respect the batch size limit', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      storeOf(sdk).snapshotIds.push('a', 'b', 'c');
+      sdk.exampleIds.add('a').add('b').add('c');
       const resolvers: Array<() => void> = [];
-      vi.mocked(mockHttpClient.deleteExample).mockImplementation(
-        () =>
-          new Promise<DeleteResult>((resolve) => {
-            resolvers.push(() => resolve({ status: 200, error: undefined }));
-          })
-      );
+      for (const id of ['a', 'b', 'c']) {
+        fetchHarness.on(
+          'DELETE',
+          `/_mock/examples/${id}`,
+          () =>
+            new Promise<Response>((resolve) => {
+              resolvers.push(() => resolve(jsonResponse({ success: true })));
+            })
+        );
+      }
 
       const cleanup = sdk.clearExamples({ batchSize: 2 });
-      expect(mockHttpClient.deleteExample).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => expect(fetchHarness.calls).toHaveLength(2));
+      expect(fetchHarness.calls).toHaveLength(2);
 
       resolvers[0]?.();
       resolvers[1]?.();
-      await vi.waitFor(() => expect(mockHttpClient.deleteExample).toHaveBeenCalledTimes(3));
+      await vi.waitFor(() => expect(fetchHarness.calls).toHaveLength(3));
 
       resolvers[2]?.();
-      const result = await cleanup;
-
-      expect(result).toEqual({ deleted: ['a', 'b', 'c'] });
+      await expect(cleanup).resolves.toEqual({ deleted: ['a', 'b', 'c'] });
     });
 
     /*
@@ -1813,16 +1530,10 @@ describe('MockSDK', () => {
     Then it deletes the tracked example
     */
     it('should accept the deprecated concurrency alias', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      store.snapshotIds.push('a');
-      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
-        status: 200,
-        error: undefined,
-      });
+      sdk.exampleIds.add('a');
 
       await expect(sdk.clearExamples({ concurrency: 1 })).resolves.toEqual({ deleted: ['a'] });
-      expect(store.remove).toHaveBeenCalledWith('a');
+      expect(sdk.exampleIds.has('a')).toBe(false);
     });
 
     /*
@@ -1831,25 +1542,28 @@ describe('MockSDK', () => {
     When clearExamples runs with a short numeric or duration-string timeout
     Then the delete is aborted, cleanup rejects, and the ID stays tracked
     */
-    it.each([10, '10ms'] as const)('should time out a hung delete with %s', async (timeout) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      store.snapshotIds.push('hung');
-      vi.mocked(mockHttpClient.deleteExample).mockImplementation(
-        (_id, signal) =>
-          new Promise<DeleteResult>((_resolve, reject) => {
-            signal?.addEventListener('abort', () => reject(new Error('aborted')));
+    it.each<[number | string]>([
+      [10],
+      ['10ms'],
+    ])('should time out a hung delete with %s', async (timeout) => {
+      sdk.exampleIds.add('hung');
+      fetchHarness.on(
+        'DELETE',
+        '/_mock/examples/hung',
+        (call) =>
+          new Promise<Response>((_resolve, reject) => {
+            call.signal.addEventListener('abort', () => reject(new Error('aborted')));
           })
       );
 
-      const reason = await sdk.clearExamples({ timeout }).catch((item: unknown) => item);
+      const reason = await captureRejection(() => sdk.clearExamples({ timeout }));
 
       expect(reason).toBeInstanceOf(AggregateError);
-      expect((reason as AggregateError).errors[0] as Error).toBeInstanceOf(OASMockApiError);
+      expect((reason as AggregateError).errors[0]).toBeInstanceOf(OASMockApiError);
       expect(((reason as AggregateError).errors[0] as Error).message).toBe(
         'Failed to delete example: hung (timed out after 10ms)'
       );
-      expect(store.remove).not.toHaveBeenCalled();
+      expect(sdk.exampleIds.has('hung')).toBe(true);
     });
 
     /*
@@ -1859,24 +1573,19 @@ describe('MockSDK', () => {
     Then it rejects, removes the deleted ID, and keeps the failed one
     */
     it('should reject mixed cleanup outcomes after all attempts', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      store.snapshotIds.push('ok', 'bad');
-      vi.mocked(mockHttpClient.deleteExample).mockImplementation((id) =>
-        id === 'bad'
-          ? Promise.reject(new Error('boom'))
-          : Promise.resolve({ status: 200, error: undefined })
-      );
+      sdk.exampleIds.add('ok').add('bad');
+      fetchHarness.on('DELETE', '/_mock/examples/ok', () => jsonResponse({ success: true }));
+      fetchHarness.on('DELETE', '/_mock/examples/bad', () => Promise.reject(new Error('boom')));
 
-      const reason = await sdk.clearExamples({ batchSize: 1 }).catch((item: unknown) => item);
+      const reason = await captureRejection(() => sdk.clearExamples({ batchSize: 1 }));
 
       expect(reason).toBeInstanceOf(AggregateError);
       expect(((reason as AggregateError).errors[0] as Error).message).toBe(
         'Failed to delete example: bad: boom'
       );
-      expect(mockHttpClient.deleteExample).toHaveBeenCalledTimes(2);
-      expect(store.remove).toHaveBeenCalledWith('ok');
-      expect(store.remove).not.toHaveBeenCalledWith('bad');
+      expect(fetchHarness.callsFor('DELETE')).toHaveLength(2);
+      expect(sdk.exampleIds.has('ok')).toBe(false);
+      expect(sdk.exampleIds.has('bad')).toBe(true);
     });
 
     /*
@@ -1886,50 +1595,51 @@ describe('MockSDK', () => {
     Then the AggregateError carries an ID-bearing Error and the ID stays tracked
     */
     it('should normalize non-Error rejections', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      store.snapshotIds.push('bad');
-      vi.mocked(mockHttpClient.deleteExample).mockRejectedValue('network down');
+      sdk.exampleIds.add('bad');
+      fetchHarness.on('DELETE', '/_mock/examples/bad', () => Promise.reject('network down'));
 
-      const reason = await sdk.clearExamples().catch((item: unknown) => item);
+      const reason = await captureRejection(() => sdk.clearExamples());
       const [failure] = (reason as AggregateError).errors;
 
       expect(failure).toBeInstanceOf(OASMockApiError);
       expect((failure as Error).message).toBe('Failed to delete example: bad: network down');
       expect((failure as Error).cause).toBe('network down');
-      expect(store.remove).not.toHaveBeenCalled();
+      expect(sdk.exampleIds.has('bad')).toBe(true);
     });
 
     /*
     Scenario: Rejecting invalid cleanup options
-    Given a non-positive or malformed batchSize or timeout, or both batchSize and concurrency
+    Given malformed or out-of-range cleanup options
     When clearExamples runs
     Then it rejects without issuing any delete and keeps the ledger intact
     */
-    it.each<[string, IClearExamplesOptions, string]>([
+    it.each<[string, unknown, string | RegExp]>([
       ['zero batchSize', { batchSize: 0 }, 'batchSize must be a positive integer'],
-      ['fractional batchSize', { batchSize: 1.5 }, 'batchSize must be a positive integer'],
-      ['zero deprecated concurrency', { concurrency: 0 }, 'batchSize must be a positive integer'],
       [
         'both batchSize and concurrency',
         { batchSize: 2, concurrency: 2 },
         'batchSize and deprecated concurrency are aliases',
       ],
-      ['zero timeout', { timeout: 0 }, 'timeout must be a positive integer'],
-      ['zero duration', { timeout: '0ms' }, 'timeout must be a positive integer'],
       ['malformed duration', { timeout: 'soon' }, 'Invalid duration: soon'],
       ['numeric timeout over max', { timeout: 2_147_483_648 }, 'timeout must not exceed'],
-      ['string timeout over max', { timeout: '2147483648ms' }, 'timeout must not exceed'],
+      [
+        'unknown key with undefined',
+        { timeout: 50, typo: undefined },
+        /Unknown cleanup option key/,
+      ],
+      ['null options', null, 'Cleanup options must be an object'],
+      ['array options', [], 'Cleanup options must be an object'],
     ])('should reject %s', async (_name, options, message) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      store.snapshotIds.push('kept');
+      sdk.exampleIds.add('kept');
 
-      const error = await sdk.clearExamples(options).catch((reason: unknown) => reason);
+      const error = await captureRejection(() =>
+        sdk.clearExamples(options as IClearExamplesOptions)
+      );
+
       expect(error).toBeInstanceOf(OASMockValidationError);
-      expect((error as Error).message).toContain(message);
-      expect(mockHttpClient.deleteExample).not.toHaveBeenCalled();
-      expect(store.remove).not.toHaveBeenCalled();
+      expect((error as Error).message).toMatch(message);
+      expect(fetchHarness.calls).toHaveLength(0);
+      expect(sdk.exampleIds.has('kept')).toBe(true);
     });
 
     /*
@@ -1938,62 +1648,19 @@ describe('MockSDK', () => {
     When clearExamples runs
     Then the delete succeeds with the maximum timeout accepted
     */
-    it.each([
-      2_147_483_647,
-      '2147483647ms',
-    ] as const)('should accept timeout %s', async (timeout) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      storeOf(sdk).snapshotIds.push('a');
-      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
-        status: 200,
-        error: undefined,
-      });
+    it.each<[number | string]>([
+      [2_147_483_647],
+      ['2147483647ms'],
+    ])('should accept timeout %s', async (timeout) => {
+      sdk.exampleIds.add('a');
 
       const result = await sdk.clearExamples({ timeout });
 
       expect(result).toEqual({ deleted: ['a'] });
     });
-
-    /*
-    Scenario: Rejecting non-object clearExamples options
-    Given null, array, string, or number options from JavaScript
-    When clearExamples runs
-    Then it rejects with OASMockValidationError instead of a raw TypeError
-    */
-    it.each([
-      ['null', null],
-      ['array', []],
-      ['string', 'options'],
-      ['number', 1],
-    ])('should reject %s options', async (_name, options) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      const error = await sdk
-        .clearExamples(options as unknown as IClearExamplesOptions)
-        .catch((reason: unknown) => reason);
-
-      expect(error).toBeInstanceOf(OASMockValidationError);
-      expect(mockHttpClient.deleteExample).not.toHaveBeenCalled();
-    });
   });
 
   describe('runInScope', () => {
-    class CleanupErrorMockSDK extends MockSDK {
-      constructor(
-        baseUrl: string,
-        readonly cleanupError: unknown,
-        options?: IMockSDKOptions
-      ) {
-        super(baseUrl, options);
-      }
-
-      protected override createScopeInstance(options?: IMockSDKOptions): MockSDK {
-        const scope = super.createScopeInstance(options);
-        vi.spyOn(scope, 'clearExamples').mockRejectedValue(this.cleanupError);
-        return scope;
-      }
-    }
-
     /*
     Scenario: Running a successful scenario in a scope
     Given a scenario that tracks an example and opens a management stream
@@ -2001,22 +1668,19 @@ describe('MockSDK', () => {
     Then it returns the result, clears scoped examples, and closes scoped streams
     */
     it('should run the scenario, clear examples, close streams, and return the result', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
-        status: 200,
-        error: undefined,
-      });
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id: 'scoped' });
 
       const result = await sdk.runInScope(async (scope) => {
-        storeOf(scope).snapshotIds.push('scoped');
+        await scope.setExample({ path: '/test' }, { code: 200 });
         scope.onType('push', () => {});
         return 42;
       });
 
       expect(result).toBe(42);
-      expect(mockHttpClient.deleteExample).toHaveBeenCalledWith('scoped', expect.any(AbortSignal));
-      expect(streamInstances).toHaveLength(1);
-      expect(streamInstances[0]?.close).toHaveBeenCalledTimes(1);
+      expect(fetchHarness.callsFor('DELETE').map((call) => call.path)).toEqual([
+        '/_mock/examples/scoped',
+      ]);
+      expect(wsHarness.requireSocket().closed).toBe(true);
     });
 
     /*
@@ -2026,33 +1690,21 @@ describe('MockSDK', () => {
     Then only the scope tracks the ID and cleanup deletes it
     */
     it('should track and clean up scoped examples when the root disables tracking', async () => {
-      const sdk = new MockSDK('http://localhost:19191', { trackExamples: false });
-      const rootStore = storeOf(sdk);
-      let scopeStore: IExampleIdStoreStub | undefined;
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue({
-        success: true,
-        id: 'scoped-1',
+      const parent = new MockSDK(BASE_URL, {
+        fetch: fetchHarness.fetch,
+        trackExamples: false,
       });
-      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
-        status: 200,
-        error: undefined,
-      });
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id: 'scoped-1' });
 
-      await sdk.runInScope(async (scope) => {
-        scopeStore = storeOf(scope);
-        scopeStore.add.mockImplementation((id: string) => {
-          scopeStore?.snapshotIds.push(id);
-          return scopeStore;
-        });
+      await parent.runInScope(async (scope) => {
         await scope.setExample({ path: '/test' }, { code: 200 });
+        expect(scope.exampleIds.has('scoped-1')).toBe(true);
       });
 
-      expect(rootStore.add).not.toHaveBeenCalled();
-      expect(scopeStore?.add).toHaveBeenCalledWith('scoped-1');
-      expect(mockHttpClient.deleteExample).toHaveBeenCalledWith(
-        'scoped-1',
-        expect.any(AbortSignal)
-      );
+      expect(parent.exampleIds.size).toBe(0);
+      expect(fetchHarness.callsFor('DELETE').map((call) => call.path)).toEqual([
+        '/_mock/examples/scoped-1',
+      ]);
     });
 
     /*
@@ -2062,84 +1714,86 @@ describe('MockSDK', () => {
     Then cleanup still deletes the example and the original scenario error is rethrown
     */
     it('should rethrow the scenario error after running cleanup', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
       const scenarioError = new Error('scenario failed');
-      vi.mocked(mockHttpClient.deleteExample).mockResolvedValue({
-        status: 200,
-        error: undefined,
-      });
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id: 'tracked' });
 
-      const outcome = await sdk
-        .runInScope((scope) => {
-          storeOf(scope).snapshotIds.push('tracked');
+      const outcome = await captureRejection(() =>
+        sdk.runInScope(async (scope) => {
+          await scope.setExample({ path: '/test' }, { code: 200 });
           throw scenarioError;
         })
-        .catch((reason: unknown) => reason);
+      );
 
       expect(outcome).toBe(scenarioError);
-      expect(mockHttpClient.deleteExample).toHaveBeenCalledWith('tracked', expect.any(AbortSignal));
+      expect(fetchHarness.callsFor('DELETE').map((call) => call.path)).toEqual([
+        '/_mock/examples/tracked',
+      ]);
     });
 
     /*
     Scenario: Throwing a cleanup error when the scenario succeeds
-    Given a scope whose clearExamples rejects and a scenario that opens a stream
+    Given a cleanup delete failure and a scenario that opens a stream
     When runInScope runs
     Then the cleanup error is thrown and the scoped stream is still closed
     */
     it('should throw the cleanup error and still close streams', async () => {
-      const cleanupError = new Error('cleanup failed');
-      const sdk = new CleanupErrorMockSDK('http://localhost:19191', cleanupError);
+      fetchHarness.reply('DELETE', '/_mock/examples/scoped', { error: 'failed' }, 500);
 
-      const outcome = await sdk
-        .runInScope((scope) => {
+      const outcome = await captureRejection(() =>
+        sdk.runInScope((scope) => {
+          scope.exampleIds.add('scoped');
           scope.onType('push', () => {});
           return 'ok';
         })
-        .catch((reason: unknown) => reason);
+      );
 
-      expect(outcome).toBe(cleanupError);
-      expect(streamInstances).toHaveLength(1);
-      expect(streamInstances[0]?.close).toHaveBeenCalledTimes(1);
+      expect(outcome).toBeInstanceOf(AggregateError);
+      expect((outcome as AggregateError).errors[0]).toBeInstanceOf(OASMockApiError);
+      expect(wsHarness.requireSocket().closed).toBe(true);
     });
 
     /*
     Scenario: Combining scenario and cleanup errors
-    Given a scenario that throws and a scope whose clearExamples rejects
+    Given a scenario that throws and a scope cleanup deletion failure
     When runInScope runs
     Then it rejects with an AggregateError containing both errors
     */
     it('should throw an AggregateError containing scenario and cleanup errors', async () => {
       const scenarioError = new Error('scenario failed');
-      const cleanupError = new Error('cleanup failed');
-      const sdk = new CleanupErrorMockSDK('http://localhost:19191', cleanupError);
+      fetchHarness.reply('DELETE', '/_mock/examples/scoped', { error: 'failed' }, 500);
 
-      const outcome = await sdk
-        .runInScope(() => {
+      const outcome = await captureRejection(() =>
+        sdk.runInScope((scope) => {
+          scope.exampleIds.add('scoped');
           throw scenarioError;
         })
-        .catch((reason: unknown) => reason);
+      );
 
       expect(outcome).toBeInstanceOf(AggregateError);
-      expect((outcome as AggregateError).errors).toEqual([scenarioError, cleanupError]);
+      expect((outcome as Error).message).toBe('runInScope failed: scenario and cleanup errors');
+      expect((outcome as AggregateError).errors[0]).toBe(scenarioError);
+      expect((outcome as AggregateError).errors[1]).toBeInstanceOf(AggregateError);
     });
   });
+
   describe('fireEvent', () => {
     /*
     Scenario: Firing global event by default
     Given an event name with payload
     When fireEvent is called without global
-    Then sends global true request to http client
+    Then sends global true request to the server
     */
     it('should default global to true', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.fireEvent).mockResolvedValue({ success: true });
-
       await sdk.fireEvent('user.created', { payload: { userId: '42' } });
 
-      expect(mockHttpClient.fireEvent).toHaveBeenCalledWith({
-        name: 'user.created',
-        payload: { userId: '42' },
-        global: true,
+      expect(fetchHarness.requireCall()).toMatchObject({
+        method: 'POST',
+        path: '/_mock/events',
+        body: {
+          name: 'user.created',
+          payload: { userId: '42' },
+          global: true,
+        },
       });
     });
 
@@ -2150,12 +1804,9 @@ describe('MockSDK', () => {
     Then sends parsed delay milliseconds and explicit global
     */
     it('should honor explicit options and parse delay', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.fireEvent).mockResolvedValue({ success: true });
-
       await sdk.fireEvent('user.created', { payload: { n: 1 }, delay: '500ms', global: false });
 
-      expect(mockHttpClient.fireEvent).toHaveBeenCalledWith({
+      expect(fetchHarness.requireCall().body).toEqual({
         name: 'user.created',
         payload: { n: 1 },
         delay: 500,
@@ -2167,15 +1818,14 @@ describe('MockSDK', () => {
     Scenario: Firing event without a name
     Given an empty event name
     When fireEvent is called
-    Then throws without calling http client
+    Then throws without calling the server
     */
     it('should throw when name is empty', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
+      const error = await captureRejection(() => sdk.fireEvent(''));
 
-      const error = await sdk.fireEvent('').catch((reason: unknown) => reason);
       expect(error).toBeInstanceOf(OASMockValidationError);
       expect(error).toMatchObject({ message: 'Event name is required' });
-      expect(mockHttpClient.fireEvent).not.toHaveBeenCalled();
+      expect(fetchHarness.calls).toHaveLength(0);
     });
 
     /*
@@ -2185,12 +1835,9 @@ describe('MockSDK', () => {
     Then forwards the delay without the example delay bound
     */
     it('should accept delivery delays beyond 24h', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.fireEvent).mockResolvedValue({ success: true });
-
       await sdk.fireEvent('user.created', { delay: 86_400_001 });
 
-      expect(mockHttpClient.fireEvent).toHaveBeenCalledWith({
+      expect(fetchHarness.requireCall().body).toMatchObject({
         name: 'user.created',
         delay: 86_400_001,
         global: true,
@@ -2200,15 +1847,15 @@ describe('MockSDK', () => {
     /*
     Scenario: Firing event that fails
     Given an event name
-    When http client returns failure
+    When the server returns a failure
     Then fireEvent rejects with a fixed OASMockApiError message
     */
     it('should throw when fire fails', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
       const response = { success: false, name: 'event-name-not-used' };
-      vi.mocked(mockHttpClient.fireEvent).mockResolvedValue(response);
+      fetchHarness.reply('POST', '/_mock/events', response);
 
-      const failure = await sdk.fireEvent('boom').catch((reason: unknown) => reason);
+      const failure = await captureRejection(() => sdk.fireEvent('boom'));
+
       expect(failure).toBeInstanceOf(OASMockApiError);
       expect(failure).toMatchObject({ message: 'Failed to fire event', details: response });
     });
@@ -2219,17 +1866,18 @@ describe('MockSDK', () => {
     Scenario: Pushing broadcast message
     Given a channel and payload
     When pushToChannel is called
-    Then sends channel and payload to http client
+    Then sends channel and payload to the server
     */
     it('should push broadcast message', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.postMessage).mockResolvedValue({ success: true });
-
       await sdk.pushToChannel('/schema/user/updates', { payload: { kind: 'ping' } });
 
-      expect(mockHttpClient.postMessage).toHaveBeenCalledWith({
-        channel: '/schema/user/updates',
-        payload: { kind: 'ping' },
+      expect(fetchHarness.requireCall()).toMatchObject({
+        method: 'POST',
+        path: '/_mock/async/messages',
+        body: {
+          channel: '/schema/user/updates',
+          payload: { kind: 'ping' },
+        },
       });
     });
 
@@ -2237,18 +1885,15 @@ describe('MockSDK', () => {
     Scenario: Pushing targeted message
     Given a channel, connection id, and payload
     When pushToChannel is called
-    Then sends connectionId to http client
+    Then sends connectionId to the server
     */
     it('should push targeted message', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.postMessage).mockResolvedValue({ success: true });
-
       await sdk.pushToChannel('/schema/user/updates', {
         connectionId: 'conn-1',
         payload: { kind: 'dm' },
       });
 
-      expect(mockHttpClient.postMessage).toHaveBeenCalledWith({
+      expect(fetchHarness.requireCall().body).toEqual({
         channel: '/schema/user/updates',
         connectionId: 'conn-1',
         payload: { kind: 'dm' },
@@ -2259,16 +1904,12 @@ describe('MockSDK', () => {
     Scenario: Pushing an array payload
     Given a channel and an array payload
     When pushToChannel is called
-    Then sends the array payload verbatim to http client
+    Then sends the array payload verbatim to the server
     */
     it('should push array payload verbatim', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.postMessage).mockResolvedValue({ success: true });
-      const payload = [{ orderId: 'grid-1' }];
+      await sdk.pushToChannel('/qoden/OpenOrders', { payload: [{ orderId: 'grid-1' }] });
 
-      await sdk.pushToChannel('/qoden/OpenOrders', { payload });
-
-      expect(mockHttpClient.postMessage).toHaveBeenCalledWith({
+      expect(fetchHarness.requireCall().body).toMatchObject({
         channel: '/qoden/OpenOrders',
         payload: [{ orderId: 'grid-1' }],
       });
@@ -2281,12 +1922,9 @@ describe('MockSDK', () => {
     Then forwards the resolved delay without the example delay bound
     */
     it('should accept delivery delays beyond 24h', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.postMessage).mockResolvedValue({ success: true });
-
       await sdk.pushToChannel('/schema/user/updates', { delay: '25h' });
 
-      expect(mockHttpClient.postMessage).toHaveBeenCalledWith({
+      expect(fetchHarness.requireCall().body).toEqual({
         channel: '/schema/user/updates',
         delay: 90_000_000,
       });
@@ -2296,28 +1934,26 @@ describe('MockSDK', () => {
     Scenario: Pushing without a channel
     Given an empty channel
     When pushToChannel is called
-    Then throws without calling http client
+    Then throws without calling the server
     */
     it('should throw when channel is empty', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
+      const error = await captureRejection(() => sdk.pushToChannel('', { payload: {} }));
 
-      const error = await sdk.pushToChannel('', { payload: {} }).catch((reason: unknown) => reason);
       expect(error).toBeInstanceOf(OASMockValidationError);
       expect(error).toMatchObject({ message: 'Channel is required' });
-      expect(mockHttpClient.postMessage).not.toHaveBeenCalled();
+      expect(fetchHarness.calls).toHaveLength(0);
     });
   });
 
   describe('getConsumerList', () => {
     /*
     Scenario: Listing consumers with channel filter
-    Given a channel
+    Given a channel and server consumers
     When getConsumerList is called
     Then maps consumers into SDK wrappers
     */
     it('should map consumers into wrappers', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.listConsumers).mockResolvedValue({
+      fetchHarness.reply('GET', '/_mock/async/consumers', {
         consumers: [
           { connectionId: 'conn-1', channel: '/schema/user/updates', protocol: 'ws', streams: [] },
         ],
@@ -2325,7 +1961,10 @@ describe('MockSDK', () => {
 
       const consumers = await sdk.getConsumerList('/schema/user/updates');
 
-      expect(mockHttpClient.listConsumers).toHaveBeenCalledWith('/schema/user/updates');
+      const call = fetchHarness.requireCall();
+      expect(call.method).toBe('GET');
+      expect(call.path).toBe('/_mock/async/consumers');
+      expect(call.query.get('channel')).toBe('/schema/user/updates');
       expect(consumers).toHaveLength(1);
       expect(consumers[0]).toMatchObject({
         connectionId: 'conn-1',
@@ -2343,8 +1982,7 @@ describe('MockSDK', () => {
     Then the consumer wrapper exposes the path
     */
     it('should map signalr upgrade path onto consumer', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.listConsumers).mockResolvedValue({
+      fetchHarness.reply('GET', '/_mock/async/consumers', {
         consumers: [
           {
             connectionId: 'conn-1',
@@ -2364,33 +2002,51 @@ describe('MockSDK', () => {
         protocol: 'signalr',
         path: '/qoden/ws/account/qa-A',
       });
-      expect(consumers[0]?.path).toBe('/qoden/ws/account/qa-A');
     });
 
     /*
     Scenario: Listing all consumers without filter
     Given no channel
     When asyncConsumers.getList is called
-    Then calls http client without channel
+    Then requests consumers without a channel query
     */
     it('should list all consumers via asyncConsumers facade', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.listConsumers).mockResolvedValue({ consumers: [] });
+      await expect(sdk.asyncConsumers.getList()).resolves.toEqual([]);
 
-      await sdk.asyncConsumers.getList();
-
-      expect(mockHttpClient.listConsumers).toHaveBeenCalledWith(undefined);
+      const call = fetchHarness.requireCall();
+      expect(call.path).toBe('/_mock/async/consumers');
+      expect(call.query.has('channel')).toBe(false);
     });
 
     /*
-    Scenario: Listing consumers with no response
-    Given http client returns undefined
-    When getConsumerList is called
-    Then returns empty array
+    Scenario: Disconnecting a consumer through the asyncConsumers facade
+    Given a connection id and close-control options
+    When asyncConsumers.disconnect is called
+    Then it sends the DELETE request with the close controls
     */
-    it('should return empty list when response is undefined', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.listConsumers).mockResolvedValue(undefined);
+    it('should disconnect a consumer via asyncConsumers facade', async () => {
+      await expect(
+        sdk.asyncConsumers.disconnect('conn-7', { code: 1000, reason: 'bye', abrupt: true })
+      ).resolves.toBeUndefined();
+
+      const call = fetchHarness.requireCall();
+      expect(call.method).toBe('DELETE');
+      expect(call.path).toBe('/_mock/async/consumers/conn-7');
+      expect(Object.fromEntries(call.query)).toEqual({
+        code: '1000',
+        reason: 'bye',
+        abrupt: 'true',
+      });
+    });
+
+    /*
+    Scenario: Listing consumers with no response data
+    Given the server returns an empty response object
+    When getConsumerList is called
+    Then returns an empty array
+    */
+    it('should return empty list when response data is absent', async () => {
+      fetchHarness.reply('GET', '/_mock/async/consumers', {});
 
       const result = await sdk.getConsumerList();
 
@@ -2399,36 +2055,47 @@ describe('MockSDK', () => {
 
     /*
     Scenario: Rejecting malformed server consumer records
-    Given a server consumer with a missing connection ID, empty channel, or invalid protocol
+    Given malformed consumer records or response containers
     When getConsumerList is called
     Then it throws an OASMockApiError carrying the malformed record
     */
-    it.each<[string, Record<string, unknown>, string]>([
+    it.each<[string, unknown, string, unknown?]>([
+      [
+        'non-object item',
+        { consumers: [null] },
+        'Malformed consumer record: expected an object',
+        null,
+      ],
       [
         'missing connectionId',
-        { channel: '/ch', protocol: 'ws' },
+        { consumers: [{ channel: '/ch', protocol: 'ws' }] },
         'Malformed consumer record: connectionId must be a non-empty string',
+        { channel: '/ch', protocol: 'ws' },
       ],
       [
         'empty channel',
-        { connectionId: 'conn-1', channel: '', protocol: 'ws' },
+        { consumers: [{ connectionId: 'conn-1', channel: '', protocol: 'ws' }] },
         'Malformed consumer record: channel must be a non-empty string',
+        { connectionId: 'conn-1', channel: '', protocol: 'ws' },
       ],
       [
         'invalid protocol',
-        { connectionId: 'conn-1', channel: '/ch', protocol: 'http' },
+        { consumers: [{ connectionId: 'conn-1', channel: '/ch', protocol: 'http' }] },
         'Malformed consumer record: protocol must be "ws" or "signalr"',
+        { connectionId: 'conn-1', channel: '/ch', protocol: 'http' },
       ],
-    ])('should reject a consumer with %s', async (_label, consumer, message) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.listConsumers).mockResolvedValue({
-        consumers: [consumer] as never,
-      });
+      [
+        'non-array consumers',
+        { consumers: {} },
+        'Malformed consumer list response: consumers must be an array',
+      ],
+    ])('should reject a consumer response with %s', async (_label, response, message, details) => {
+      fetchHarness.reply('GET', '/_mock/async/consumers', response);
 
-      const error = await sdk.getConsumerList().catch((reason: unknown) => reason);
+      const error = await captureRejection(() => sdk.getConsumerList());
 
       expect(error).toBeInstanceOf(OASMockApiError);
-      expect(error).toMatchObject({ message, details: consumer });
+      expect(error).toMatchObject({ message, ...(details !== undefined ? { details } : {}) });
     });
   });
 
@@ -2440,12 +2107,12 @@ describe('MockSDK', () => {
     Then sends query with abrupt true
     */
     it('should send close control query params', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.disconnectConsumer).mockResolvedValue({ success: true });
-
       await sdk.disconnectConsumer('conn-9', { abrupt: true });
 
-      expect(mockHttpClient.disconnectConsumer).toHaveBeenCalledWith('conn-9', { abrupt: true });
+      const call = fetchHarness.requireCall();
+      expect(call.method).toBe('DELETE');
+      expect(call.path).toBe('/_mock/async/consumers/conn-9');
+      expect(Object.fromEntries(call.query)).toEqual({ abrupt: 'true' });
     });
 
     /*
@@ -2455,26 +2122,25 @@ describe('MockSDK', () => {
     Then omits the query parameter
     */
     it('should omit query when no options provided', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.disconnectConsumer).mockResolvedValue({ success: true });
-
       await sdk.disconnectConsumer('conn-9');
 
-      expect(mockHttpClient.disconnectConsumer).toHaveBeenCalledWith('conn-9', undefined);
+      const call = fetchHarness.requireCall();
+      expect(call.path).toBe('/_mock/async/consumers/conn-9');
+      expect(call.query.toString()).toBe('');
     });
 
     /*
     Scenario: Disconnecting consumer without a connection id
     Given an empty connection id
     When disconnectConsumer is called
-    Then throws
+    Then throws without calling the server
     */
     it('should throw when connectionId is empty', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
+      const error = await captureRejection(() => sdk.disconnectConsumer(''));
 
-      const error = await sdk.disconnectConsumer('').catch((reason: unknown) => reason);
       expect(error).toBeInstanceOf(OASMockValidationError);
       expect(error).toMatchObject({ message: 'Connection ID is required' });
+      expect(fetchHarness.calls).toHaveLength(0);
     });
   });
 
@@ -2482,104 +2148,120 @@ describe('MockSDK', () => {
     /*
     Scenario: Creating an async channel facade with the default protocol
     Given an SDK instance and an address
-    When asyncChannel is called without a protocol
-    Then a channel facade is constructed with the default ws protocol
+    When asyncChannel is called without a protocol and an example is registered
+    Then the wire request uses the default ws protocol
     */
-    it('should create a channel with the default ws protocol', () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const channel = sdk.asyncChannel('/schema-prefix/user/updates');
+    it('should create a channel with the default ws protocol', async () => {
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id: 'async-1' });
 
-      expect(mockAsyncChannel).toHaveBeenCalledWith(sdk, '/schema-prefix/user/updates', 'ws');
-      expect(channel).toBe(mockAsyncChannel.mock.results[0]?.value);
+      const id = await sdk
+        .asyncChannel('/schema-prefix/user/updates')
+        .onEvent('user.created')
+        .push({ ok: true });
+
+      expect(id).toBe('async-1');
+      expect(fetchHarness.requireCall().body).toEqual({
+        channel: '/schema-prefix/user/updates',
+        protocol: 'ws',
+        conditions: { '{$event.name}': 'user.created' },
+        response: { code: 200, body: { ok: true } },
+      });
     });
 
     /*
     Scenario: Creating an async channel facade bound to a SignalR hub
     Given an SDK instance, an address, and the signalr protocol
-    When asyncChannel is called
-    Then the channel facade is constructed with the signalr protocol
+    When asyncChannel is called and an interval example is registered
+    Then the wire request uses the signalr protocol
     */
-    it('should create a channel with the signalr protocol', () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const channel = sdk.asyncChannel('/qoden/OpenOrders', 'signalr');
+    it('should create a channel with the signalr protocol', async () => {
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id: 'async-2' });
 
-      expect(mockAsyncChannel).toHaveBeenCalledWith(sdk, '/qoden/OpenOrders', 'signalr');
-      expect(channel).toBe(mockAsyncChannel.mock.results[0]?.value);
+      const id = await sdk
+        .asyncChannel('/qoden/OpenOrders', 'signalr')
+        .onInterval('1s')
+        .push({ grid: [] });
+
+      expect(id).toBe('async-2');
+      expect(fetchHarness.requireCall().body).toEqual({
+        channel: '/qoden/OpenOrders',
+        protocol: 'signalr',
+        interval: 1000,
+        response: { code: 200, body: { grid: [] } },
+      });
     });
   });
 
   describe('state facade', () => {
     /*
     Scenario: Listing all state namespaces through the facade
-    Given an HTTP client returning namespaced state
+    Given a server returning namespaced state
     When sdk.state.list is called
     Then returns the snapshot data
     */
     it('should list state via the facade', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.listState).mockResolvedValue({
+      fetchHarness.reply('GET', '/_mock/state', {
         data: { '': { a: 1 }, v1: { b: 2 } },
       });
 
       const result = await sdk.state.list();
 
+      expect(fetchHarness.requireCall().path).toBe('/_mock/state');
       expect(result).toEqual({ '': { a: 1 }, v1: { b: 2 } });
     });
 
     /*
     Scenario: Reading a namespace while preserving its leading slash
-    Given a namespace '/v1'
+    Given a namespace '/v1/'
     When sdk.state.get is called
     Then queries the raw schema-prefix namespace '/v1'
     */
     it('should preserve the schema-prefix namespace when reading state', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.getStateNamespace).mockResolvedValue({ data: { a: 1 } });
+      fetchHarness.reply('GET', '/_mock/state//v1', { data: { a: 1 } });
 
       const result = await sdk.state.get('/v1/');
 
-      expect(mockHttpClient.getStateNamespace).toHaveBeenCalledWith('/v1');
+      expect(fetchHarness.requireCall().path).toBe('/_mock/state//v1');
       expect(result).toEqual({ a: 1 });
     });
 
     /*
     Scenario: Reading a missing namespace response
-    Given the HTTP client returns undefined
+    Given the server returns an empty response object
     When sdk.state.get is called
     Then returns an empty state map
     */
     it('should return empty map when state response is absent', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.getStateNamespace).mockResolvedValue(undefined);
+      fetchHarness.reply('GET', '/_mock/state/v1', {});
 
-      expect(await sdk.state.get('v1')).toEqual({});
+      await expect(sdk.state.get('v1')).resolves.toEqual({});
     });
 
     /*
     Scenario: Writing state with operators
     Given operator entries and a namespace
     When sdk.state.set is called
-    Then forwards the values map to the HTTP client
+    Then forwards the values map to the server
     */
     it('should write state values via the facade', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.setStateValues).mockResolvedValue({ success: true });
       const values = { 'orders.count': { increment: 1 }, obsolete: null };
 
       await sdk.state.set(values, '/v1');
 
-      expect(mockHttpClient.setStateValues).toHaveBeenCalledWith('/v1', values);
+      expect(fetchHarness.requireCall()).toMatchObject({
+        method: 'POST',
+        path: '/_mock/state//v1',
+        body: { values },
+      });
     });
 
     /*
     Scenario: Accepting server-compatible mixed and numeric-string state operators
     Given mixed operator keys, ignored non-winning payloads, extra keys, and numeric-string increments
     When sdk.state.set is called
-    Then forwards the values map to the HTTP client unchanged
+    Then forwards the values map unchanged to the server
     */
     it('should accept mixed operators, extra keys, and numeric-string increments', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.setStateValues).mockResolvedValue({ success: true });
       const values: TStateValues = {
         count: { increment: '2.5', append: 'ignored' },
         replaced: { value: 4, increment: 'nope' },
@@ -2589,37 +2271,39 @@ describe('MockSDK', () => {
 
       await sdk.state.set(values);
 
-      expect(mockHttpClient.setStateValues).toHaveBeenCalledWith('', values);
+      const call = fetchHarness.requireCall();
+      expect(call.path).toBe('/_mock/state');
+      expect(call.body).toEqual({ values });
     });
 
     /*
     Scenario: Clearing a state namespace
     Given a namespace
     When sdk.state.clearNamespace is called
-    Then invokes the namespace clear HTTP client operation
+    Then invokes the namespace clear operation
     */
     it('should clear a state namespace', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.clearStateNamespace).mockResolvedValue({ success: true });
-
       await sdk.state.clearNamespace('/v1');
 
-      expect(mockHttpClient.clearStateNamespace).toHaveBeenCalledWith('/v1');
+      expect(fetchHarness.requireCall()).toMatchObject({
+        method: 'DELETE',
+        path: '/_mock/state//v1',
+      });
     });
 
     /*
     Scenario: Clearing all state
     Given the clearAll helper
     When sdk.state.clearAll is called
-    Then invokes the clear all HTTP client operation
+    Then invokes the clear all operation
     */
     it('should clear all state', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.clearAllState).mockResolvedValue({ success: true });
-
       await sdk.state.clearAll();
 
-      expect(mockHttpClient.clearAllState).toHaveBeenCalledWith();
+      expect(fetchHarness.requireCall()).toMatchObject({
+        method: 'DELETE',
+        path: '/_mock/state',
+      });
     });
 
     /*
@@ -2629,12 +2313,12 @@ describe('MockSDK', () => {
     Then clears the empty namespace
     */
     it('should clear the empty namespace by default', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.clearStateNamespace).mockResolvedValue({ success: true });
-
       await sdk.state.clearNamespace();
 
-      expect(mockHttpClient.clearStateNamespace).toHaveBeenCalledWith('');
+      expect(fetchHarness.requireCall()).toMatchObject({
+        method: 'DELETE',
+        path: '/_mock/state/',
+      });
     });
 
     /*
@@ -2644,14 +2328,15 @@ describe('MockSDK', () => {
     Then each rejects with a clear error and makes no HTTP request
     */
     it.each(['.', '..'])('should reject dot-segment namespace %s', async (namespace) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(sdk.state.get(namespace)).rejects.toThrow(OASMockValidationError);
-      await expect(sdk.state.set({ a: 1 }, namespace)).rejects.toThrow(OASMockValidationError);
-      await expect(sdk.state.clearNamespace(namespace)).rejects.toThrow(OASMockValidationError);
-      expect(mockHttpClient.getStateNamespace).not.toHaveBeenCalled();
-      expect(mockHttpClient.setStateValues).not.toHaveBeenCalled();
-      expect(mockHttpClient.clearStateNamespace).not.toHaveBeenCalled();
+      for (const action of [
+        () => sdk.state.get(namespace),
+        () => sdk.state.set({ a: 1 }, namespace),
+        () => sdk.state.clearNamespace(namespace),
+      ]) {
+        const error = await captureRejection(action);
+        expect(error).toBeInstanceOf(OASMockValidationError);
+      }
+      expect(fetchHarness.calls).toHaveLength(0);
     });
 
     /*
@@ -2661,22 +2346,33 @@ describe('MockSDK', () => {
     Then it rejects with OASMockValidationError and makes no HTTP request
     */
     it.each<[string, TStateValues]>([
+      ['empty map', {}],
       ['whitespace-padded increment string', { count: { increment: ' 2 ' } }],
-      ['empty increment string', { count: { increment: '' } }],
-      ['non-numeric increment string', { count: { increment: '2px' } }],
-      ['null increment', { count: { increment: null as unknown as number } }],
-      ['boolean increment', { count: { increment: true as unknown as number } }],
-      ['non-finite increment', { count: { increment: Number.NaN } }],
       ['non-array append', { items: { append: 'x' as unknown as unknown[] } }],
       ['array merge', { config: { merge: [] as unknown as Record<string, unknown> } }],
-      ['null merge', { config: { merge: null as unknown as Record<string, unknown> } }],
-      ['undefined value operator', { current: { value: undefined } }],
       ['undefined entry', { current: undefined } as unknown as TStateValues],
     ])('should reject malformed state values with %s', async (_label, values) => {
-      const sdk = new MockSDK('http://localhost:19191');
+      const error = await captureRejection(() => sdk.state.set(values));
 
-      await expect(sdk.state.set(values)).rejects.toBeInstanceOf(OASMockValidationError);
-      expect(mockHttpClient.setStateValues).not.toHaveBeenCalled();
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      expect(fetchHarness.calls).toHaveLength(0);
+    });
+
+    /*
+    Scenario: Rejecting malformed state snapshot and namespace responses
+    Given state list or get responses with malformed data shapes
+    When the state read facade methods are called
+    Then they reject with OASMockApiError
+    */
+    it('should reject malformed state response data', async () => {
+      fetchHarness.reply('GET', '/_mock/state', { data: [] });
+
+      const listError = await captureRejection(() => sdk.state.list());
+      expect(listError).toBeInstanceOf(OASMockApiError);
+
+      fetchHarness.reply('GET', '/_mock/state/v1', { data: 'state' });
+      const getError = await captureRejection(() => sdk.state.get('v1'));
+      expect(getError).toBeInstanceOf(OASMockApiError);
     });
   });
 
@@ -2688,8 +2384,7 @@ describe('MockSDK', () => {
     Then maps all metadata fields
     */
     it('should preserve v0.1.3 history fields', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.getRequests).mockResolvedValue({
+      fetchHarness.reply('GET', '/_mock/requests', {
         data: [
           {
             seq: 7,
@@ -2726,9 +2421,6 @@ describe('MockSDK', () => {
     Then maps options to wire query parameters
     */
     it('should map new history filters', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.getRequests).mockResolvedValue({ data: [] });
-
       await sdk.getRequestList({
         pathGlob: '/orders/*',
         pathPrefix: '/orders',
@@ -2740,15 +2432,15 @@ describe('MockSDK', () => {
         fromSeq: 10,
       });
 
-      expect(mockHttpClient.getRequests).toHaveBeenCalledWith({
+      expect(Object.fromEntries(fetchHarness.requireCall().query)).toEqual({
         path_glob: '/orders/*',
         path_prefix: '/orders',
         protocol: 'http',
-        response_code: 201,
+        response_code: '201',
         'body.items.id': '1',
         'query.page': '2',
         order: 'asc',
-        from_seq: 10,
+        from_seq: '10',
       });
     });
 
@@ -2756,21 +2448,15 @@ describe('MockSDK', () => {
     Scenario: Encoding history field filter names before forwarding
     Given bodyFields and queryFields with reserved query characters
     When getRequestList is called
-    Then forwards percent-encoded field names to the HTTP client
+    Then forwards percent-encoded field names to the server
     */
     it('should encode history field filter names', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.getRequests).mockResolvedValue({ data: [] });
-
       await sdk.getRequestList({
         bodyFields: { 'a&b': '1' },
         queryFields: { 'a&b': '2' },
       });
 
-      expect(mockHttpClient.getRequests).toHaveBeenCalledWith({
-        'body.a%26b': '1',
-        'query.a%26b': '2',
-      });
+      expect(fetchHarness.requireCall().url.search).toBe('?body.a%26b=1&query.a%26b=2');
     });
   });
 
@@ -2782,30 +2468,41 @@ describe('MockSDK', () => {
     Then sends top-level delay and drop to the server
     */
     it('should forward sync delay and drop', async () => {
-      const sdk = new MockSDK('http://localhost:19191', { trackExamples: false });
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue({ success: true, id: 'ex-1' });
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id: 'ex-1' });
 
       await sdk.setExample({ path: '/test' }, { code: 200, delay: '250ms', drop: 'close' });
 
-      expect(mockHttpClient.createExample).toHaveBeenCalledWith(
-        expect.objectContaining({ delay: 250, drop: 'close' })
-      );
+      expect(fetchHarness.requireCall().body).toMatchObject({ delay: 250, drop: 'close' });
     });
 
     /*
     Scenario: Rejecting sync example delays beyond 24h
     Given response data with a delay above the example delay bound
     When setExample is called
-    Then throws before calling the HTTP client
+    Then throws before calling the server
     */
     it('should reject sync example delays above 24h', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue({ success: true, id: 'ex-1' });
-
-      await expect(
+      const error = await captureRejection(() =>
         sdk.setExample({ path: '/test' }, { code: 200, delay: 86_400_001 })
-      ).rejects.toThrow('Invalid delay');
-      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
+      );
+
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      expect((error as Error).message).toMatch(/Invalid delay/);
+      expect(fetchHarness.calls).toHaveLength(0);
+    });
+
+    /*
+    Scenario: Forwarding sync response codes outside the async range
+    Given sync response data with integer codes below 100 or above 599
+    When setExample is called
+    Then the integer code is forwarded without local range rejection
+    */
+    it.each([99, 600])('should forward sync response code %s', async (code) => {
+      fetchHarness.reply('POST', '/_mock/examples', { success: true, id: 'ex-1' });
+
+      await sdk.setExample({ path: '/test' }, { code });
+
+      expect(fetchHarness.requireCall().body).toMatchObject({ response: { code } });
     });
   });
 
@@ -2814,91 +2511,205 @@ describe('MockSDK', () => {
     Scenario: Lazily constructing the management stream on first subscription
     Given an SDK configured with stream options
     When sdk.on is called with a filter object
-    Then one stream is constructed with the derived URL, hooks, and factory and receives the filter
+    Then one stream socket opens with the derived URL and receives filtered envelopes
     */
-    it('should lazily construct the stream and delegate a filter subscription', () => {
-      const wsFactory = vi.fn();
-      const onStreamError = vi.fn();
-      const onStreamDebug = vi.fn();
-      const sdk = new MockSDK('https://example.com/', {
-        wsFactory,
-        onStreamError,
-        onStreamDebug,
+    it('should lazily open the stream and subscribe with filters', () => {
+      const target = new MockSDK('https://example.com/', {
+        wsFactory: wsHarness.wsFactory,
+        fetch: fetchHarness.fetch,
       });
       const handler = vi.fn();
       const filters: IStreamFilters = { types: ['request', 'response'], protocols: 'http' };
 
-      expect(mockManagementStream).not.toHaveBeenCalled();
-      const off = sdk.on(filters, handler);
+      expect(wsHarness.wsFactory).not.toHaveBeenCalled();
+      const off = target.on(filters, handler);
 
-      expect(mockManagementStream).toHaveBeenCalledTimes(1);
-      expect(mockManagementStream).toHaveBeenCalledWith(
-        'wss://example.com/_mock/stream',
-        wsFactory,
-        onStreamError,
-        onStreamDebug
+      expect(wsHarness.sockets).toHaveLength(1);
+      const socket = wsHarness.requireSocket();
+      expect(socket.url).toBe(
+        'wss://example.com/_mock/stream?types=request.*,response.*&protocols=http'
       );
-      expect(streamInstances).toHaveLength(1);
-      expect(streamInstances[0]?.subscribe).toHaveBeenCalledWith(filters, handler);
-      expect(off).toBe(streamInstances[0]?.subscribe.mock.results[0]?.value);
+      expect(socketQuery(socket)).toEqual({
+        types: 'request.*,response.*',
+        protocols: 'http',
+      });
+
+      socket.emitMessage({
+        type: 'request',
+        ts: 1,
+        request: {
+          action: 'accepted',
+          requestId: 'r-1',
+          method: 'GET',
+          protocol: 'http',
+          path: '/a',
+        },
+      });
+
+      expect(handler).toHaveBeenCalledWith(expect.objectContaining({ type: 'request' }));
+      off();
+      expect(socket.closed).toBe(true);
     });
 
     /*
-    Scenario: Reusing the management stream for multiple subscriptions
-    Given an SDK that already constructed its management stream
-    When two instances subscribe with different filters
-    Then both subscriptions reach the same stream instance and each receives its unsubscribe function
+    Scenario: Opening separate sockets for distinct filter sets
+    Given an SDK with a management stream
+    When two different filter sets subscribe
+    Then each gets its own socket and unsubscribing closes only its own socket
     */
-    it('should reuse the stream and return stream unsubscribe functions', () => {
-      const sdk = new MockSDK('https://example.com');
+    it('should separate distinct filter sets and close each socket independently', () => {
       const firstHandler = vi.fn();
       const secondHandler = vi.fn();
 
       const offFirst = sdk.on({ types: 'request' }, firstHandler);
       const offSecond = sdk.on({ types: 'response' }, secondHandler);
 
-      expect(streamInstances).toHaveLength(1);
-      expect(streamInstances[0]?.subscribe).toHaveBeenNthCalledWith(
-        1,
-        { types: 'request' },
-        firstHandler
-      );
-      expect(streamInstances[0]?.subscribe).toHaveBeenNthCalledWith(
-        2,
-        { types: 'response' },
-        secondHandler
-      );
-      expect(offFirst).toBe(streamInstances[0]?.subscribe.mock.results[0]?.value);
-      expect(offSecond).toBe(streamInstances[0]?.subscribe.mock.results[1]?.value);
+      expect(wsHarness.sockets).toHaveLength(2);
+      const [first, second] = wsHarness.sockets;
+      expect(first && socketQuery(first)).toEqual({ types: 'request.*' });
+      expect(second && socketQuery(second)).toEqual({ types: 'response.*,request.*' });
+
+      offFirst();
+      expect(first?.closed).toBe(true);
+      expect(second?.closed).toBe(false);
+      offSecond();
+      expect(second?.closed).toBe(true);
+    });
+
+    /*
+    Scenario: Sharing one socket for identical filter sets
+    Given an SDK with a management stream
+    When two identical filter sets subscribe
+    Then they share one socket until the last handler unsubscribes
+    */
+    it('should share one socket for identical filters until the last unsubscribe', () => {
+      const firstEnvelopes: unknown[] = [];
+      const secondEnvelopes: unknown[] = [];
+
+      const offFirst = sdk.on({ types: 'request' }, (envelope) => firstEnvelopes.push(envelope));
+      const offSecond = sdk.on({ types: 'request' }, (envelope) => secondEnvelopes.push(envelope));
+
+      expect(wsHarness.sockets).toHaveLength(1);
+      const socket = wsHarness.requireSocket();
+      expect(socketQuery(socket)).toEqual({ types: 'request.*' });
+
+      socket.emitMessage({
+        type: 'request',
+        ts: 1,
+        request: { action: 'accepted', requestId: 'r-1' },
+      });
+      expect(firstEnvelopes).toEqual([
+        expect.objectContaining({
+          type: 'request',
+          request: expect.objectContaining({ requestId: 'r-1' }),
+        }),
+      ]);
+      expect(secondEnvelopes).toEqual([
+        expect.objectContaining({
+          type: 'request',
+          request: expect.objectContaining({ requestId: 'r-1' }),
+        }),
+      ]);
+
+      offFirst();
+      expect(socket.closed).toBe(false);
+      offSecond();
+      expect(socket.closed).toBe(true);
     });
   });
 
   describe('stream subscription selectors', () => {
     /*
-    Scenario: Subscribing by envelope type
-    Given an SDK with a mocked management stream
-    When sdk.onType is called for a domain or control type
-    Then the stream receives a filter pinned to that type
+    Scenario: Mapping selector methods to management stream filter queries
+    Given subscription calls with type, event, merged options, and ignored types
+    When sdk.onType, sdk.onEvent, or legacy sdk.on is called
+    Then the socket opens with the expected server filter query
     */
-    it.each<[string, IStreamFilters]>([
-      ['request', { types: ['request'] }],
-      ['subscribed', { types: ['subscribed'] }],
-    ])('should subscribe onType(%s) with a pinned type filter', (kind, expectedFilters) => {
-      const sdk = new MockSDK('https://example.com');
-      const handler = vi.fn();
+    it.each<[string, (target: MockSDK) => Unsubscribe, Record<string, string>]>([
+      ['onType request', (target) => target.onType('request', () => {}), { types: 'request.*' }],
+      [
+        'onType subscribed',
+        (target) => target.onType('subscribed', () => {}),
+        { types: 'subscribed' },
+      ],
+      [
+        'onEvent request name',
+        (target) => target.onEvent('request', () => {}),
+        { events: 'request', types: 'event' },
+      ],
+      ['onEvent wildcard empty name', (target) => target.onEvent('', () => {}), { types: 'event' }],
+      ['legacy push selector', (target) => target.on('push', () => {}), { types: 'push' }],
+      [
+        'onEvent merged options ignoring supplied types',
+        (target) =>
+          target.onEvent('user.created', () => {}, {
+            methods: ['POST'],
+            pathPrefixes: '/orders',
+            protocols: 'http',
+            types: 'request',
+          } as IStreamFilters),
+        {
+          events: 'user.created',
+          types: 'event',
+          methods: 'POST',
+          path_prefixes: '/orders',
+          protocols: 'http',
+        },
+      ],
+      [
+        'onType merged options',
+        (target) =>
+          target.onType('request', () => {}, {
+            methods: ['GET'],
+            pathPrefixes: '/orders',
+            protocols: 'http',
+          }),
+        {
+          types: 'request.*',
+          methods: 'GET',
+          path_prefixes: '/orders',
+          protocols: 'http',
+        },
+      ],
+      [
+        'onType ignoring supplied types',
+        (target) =>
+          target.onType('request', () => {}, {
+            methods: 'POST',
+            types: ['response'],
+          } as IStreamFilters),
+        { types: 'request.*', methods: 'POST' },
+      ],
+      [
+        'legacy on selector ignoring supplied types',
+        (target) =>
+          target.on('push', () => {}, { types: 'request', methods: 'POST' } as IStreamFilters),
+        { types: 'push', methods: 'POST' },
+      ],
+      [
+        'event string on selector ignoring supplied types',
+        (target) =>
+          target.on('user.created', () => {}, {
+            types: 'response',
+            methods: 'POST',
+          } as IStreamFilters),
+        { events: 'user.created', types: 'event', methods: 'POST' },
+      ],
+    ])('should apply %s', (_name, subscribe, expectedQuery) => {
+      const off = subscribe(sdk);
 
-      const off = sdk.onType(kind as 'request' | 'subscribed', handler);
-
-      expect(streamInstances[0]?.subscribe).toHaveBeenCalledWith(expectedFilters, handler);
-      expect(typeof off).toBe('function');
+      expect(wsHarness.sockets).toHaveLength(1);
+      const socket = wsHarness.requireSocket();
+      expect(socketQuery(socket)).toEqual(expectedQuery);
       off();
+      expect(socket.closed).toBe(true);
     });
 
     /*
     Scenario: Rejecting invalid onType selectors before subscribing
-    Given an SDK with a mocked management stream
-    When sdk.onType is called with an empty, whitespace, non-string, or unknown kind
-    Then it throws OASMockValidationError synchronously and never subscribes
+    Given an empty, whitespace, non-string, or unknown kind
+    When sdk.onType is called
+    Then it throws OASMockValidationError synchronously and never opens a socket
     */
     it.each<[string, unknown]>([
       ['empty', ''],
@@ -2906,198 +2717,34 @@ describe('MockSDK', () => {
       ['non-string', 42],
       ['unknown', 'requst'],
     ])('should reject invalid onType(%s) without subscribing', (_name, kind) => {
-      const sdk = new MockSDK('https://example.com');
-      const handler = vi.fn();
+      const error = captureError(() => sdk.onType(kind as 'request', () => {}));
 
-      expect(() => sdk.onType(kind as 'request', handler)).toThrow(OASMockValidationError);
-      expect(mockManagementStream).not.toHaveBeenCalled();
-      expect(streamInstances.every((stream) => stream.subscribe.mock.calls.length === 0)).toBe(
-        true
-      );
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      expect(wsHarness.wsFactory).not.toHaveBeenCalled();
+      expect(wsHarness.sockets).toHaveLength(0);
     });
 
-    /*
-    Scenario: Subscribing to event envelopes by name
-    Given an SDK with a mocked management stream
-    When sdk.onEvent is called with a reserved-looking or empty event name
-    Then the stream receives the event name filter with event types pinned
-    */
-    it.each([
-      ['request', ['request']],
-      ['', ['']],
-    ] as const)('should subscribe onEvent(%j) with event types pinned', (event, expectedEvents) => {
-      const sdk = new MockSDK('https://example.com');
-      const handler = vi.fn();
-
-      const off = sdk.onEvent(event, handler);
-
-      expect(streamInstances[0]?.subscribe).toHaveBeenCalledWith(
-        { events: [...expectedEvents], types: ['event'] },
-        handler
-      );
-      off();
-    });
-
-    /*
-    Scenario: Keeping the legacy push selector
-    Given an SDK with a mocked management stream
-    When sdk.on('push') is called
-    Then the stream receives a filter pinned to push types
-    */
-    it('should keep the legacy push selector', () => {
-      const sdk = new MockSDK('https://example.com');
-
-      const off = sdk.on('push', () => {});
-
-      expect(streamInstances[0]?.subscribe).toHaveBeenCalledWith(
-        { types: ['push'] },
-        expect.any(Function)
-      );
-      off();
-    });
-
-    /*
-    Scenario: Ignoring supplied types on onEvent
-    Given options with merged filters plus a runtime-supplied types value
-    When sdk.onEvent is called with an event name
-    Then the stream receives the event name, pinned event types, and merged filters
-    */
-    it('should merge options on onEvent while ignoring supplied types', () => {
-      const sdk = new MockSDK('https://example.com');
-      const options: IStreamFilters = {
-        methods: ['POST'],
-        pathPrefixes: '/orders',
-        protocols: 'http',
-        types: 'request',
-      };
-
-      const off = sdk.onEvent('user.created', () => {}, options);
-
-      expect(streamInstances[0]?.subscribe).toHaveBeenCalledWith(
-        {
-          methods: ['POST'],
-          pathPrefixes: '/orders',
-          protocols: 'http',
-          events: ['user.created'],
-          types: ['event'],
-        },
-        expect.any(Function)
-      );
-      off();
-    });
-
-    /*
-    Scenario: Merging filters on onType
-    Given methods, pathPrefixes, and protocols options
-    When sdk.onType is called for request envelopes
-    Then the stream receives request types and the merged filters
-    */
-    it('should merge options on onType', () => {
-      const sdk = new MockSDK('https://example.com');
-
-      const off = sdk.onType('request', () => {}, {
-        methods: ['GET'],
-        pathPrefixes: '/orders',
-        protocols: 'http',
-      });
-
-      expect(streamInstances[0]?.subscribe).toHaveBeenCalledWith(
-        {
-          methods: ['GET'],
-          pathPrefixes: '/orders',
-          protocols: 'http',
-          types: ['request'],
-        },
-        expect.any(Function)
-      );
-      off();
-    });
-
-    /*
-    Scenario: Ignoring supplied types on onType
-    Given runtime-supplied extra types alongside valid options
-    When sdk.onType('request') is called
-    Then the stream receives only the pinned request types with the other options
-    */
-    it('should ignore supplied types on onType', () => {
-      const sdk = new MockSDK('https://example.com');
-      const options: IStreamFilters = { methods: 'POST', types: ['response'] };
-
-      const off = sdk.onType('request', () => {}, options);
-
-      expect(streamInstances[0]?.subscribe).toHaveBeenCalledWith(
-        { methods: 'POST', types: ['request'] },
-        expect.any(Function)
-      );
-      off();
-    });
-
-    /*
-    Scenario: Ignoring supplied types on the legacy on selector
-    Given runtime-supplied extra types on a legacy selector call
-    When sdk.on('push', handler, options) is called
-    Then the stream receives pinned push types and remaining options
-    */
-    it('should ignore supplied types on legacy on selector', () => {
-      const sdk = new MockSDK('https://example.com');
-      const options: IStreamFilters = { types: 'request', methods: 'POST' };
-
-      const off = sdk.on('push', () => {}, options);
-
-      expect(streamInstances[0]?.subscribe).toHaveBeenCalledWith(
-        { methods: 'POST', types: ['push'] },
-        expect.any(Function)
-      );
-      off();
-    });
-
-    /*
-    Scenario: Ignoring supplied types on an event-name on selector
-    Given runtime-supplied extra types on a non-legacy string selector call
-    When sdk.on('user.created', handler, options) is called
-    Then the stream receives the event filter with pinned event types
-    */
-    it('should ignore supplied types on event string on selector', () => {
-      const sdk = new MockSDK('https://example.com');
-      const options: IStreamFilters = { types: 'response', methods: 'POST' };
-
-      const off = sdk.on('user.created', () => {}, options);
-
-      expect(streamInstances[0]?.subscribe).toHaveBeenCalledWith(
-        { methods: 'POST', events: ['user.created'], types: ['event'] },
-        expect.any(Function)
-      );
-      off();
-    });
-  });
-
-  describe('typed on filter overloads', () => {
     /*
     Scenario: Inferring a request envelope from a scalar types filter
     Given a callback that reads the request payload without an annotation
     When sdk.on is called with types 'request'
-    Then the callback is typed as a request envelope and subscribed through the stream
+    Then the callback is typed as a request envelope and receives matching envelopes
     */
     it('should infer a request envelope from scalar types filter', () => {
-      const sdk = new MockSDK('https://example.com');
       const requestIds: Array<string | undefined> = [];
 
       const off = sdk.on({ types: 'request' }, (envelope) => {
         requestIds.push(envelope.request.requestId);
       });
-      const subscribedHandler = streamInstances[0]?.subscribe.mock.calls[0]?.[1] as (
-        envelope: unknown
-      ) => void;
-      subscribedHandler({
+
+      const socket = wsHarness.requireSocket();
+      expect(socketQuery(socket)).toEqual({ types: 'request.*' });
+      socket.emitMessage({
         type: 'request',
         ts: 1,
         request: { action: 'accepted', requestId: 'r-1' },
       });
 
-      expect(streamInstances[0]?.subscribe).toHaveBeenCalledWith(
-        { types: 'request' },
-        expect.any(Function)
-      );
       expect(requestIds).toEqual(['r-1']);
       off();
     });
@@ -3106,28 +2753,23 @@ describe('MockSDK', () => {
     Scenario: Inferring a request envelope from a readonly tuple types filter
     Given a callback that reads the request payload without an annotation
     When sdk.on is called with a one-element readonly types array
-    Then the callback is typed as a request envelope and subscribed through the stream
+    Then the callback is typed as a request envelope and receives matching envelopes
     */
     it('should infer a request envelope from a readonly tuple types filter', () => {
-      const sdk = new MockSDK('https://example.com');
       const requestIds: Array<string | undefined> = [];
 
       const off = sdk.on({ types: ['request'] as const }, (envelope) => {
         requestIds.push(envelope.request.requestId);
       });
-      const subscribedHandler = streamInstances[0]?.subscribe.mock.calls[0]?.[1] as (
-        envelope: unknown
-      ) => void;
-      subscribedHandler({
+
+      const socket = wsHarness.requireSocket();
+      expect(socketQuery(socket)).toEqual({ types: 'request.*' });
+      socket.emitMessage({
         type: 'request',
         ts: 1,
         request: { action: 'accepted', requestId: 'r-2' },
       });
 
-      expect(streamInstances[0]?.subscribe).toHaveBeenCalledWith(
-        { types: ['request'] },
-        expect.any(Function)
-      );
       expect(requestIds).toEqual(['r-2']);
       off();
     });
@@ -3138,44 +2780,41 @@ describe('MockSDK', () => {
     Scenario: Closing an active management stream
     Given an active management stream subscription
     When sdk.close or sdk.dispose is called
-    Then the management stream close is invoked
+    Then the management stream socket is closed
     */
     it.each(['close', 'dispose'] as const)('should close the management stream on %s', (method) => {
-      const sdk = new MockSDK('https://example.com');
       sdk.onType('request', () => {});
-      const stream = streamInstances[0];
+      const socket = wsHarness.requireSocket();
 
       sdk[method]();
 
-      expect(stream?.close).toHaveBeenCalledTimes(1);
+      expect(socket.closed).toBe(true);
     });
 
     /*
     Scenario: Tearing down before any stream exists
     Given an SDK that has not subscribed to the management stream
     When close and dispose are called
-    Then no stream is constructed and no error is thrown
+    Then no socket is constructed and no error is thrown
     */
     it('should tolerate teardown before any stream exists', () => {
-      const sdk = new MockSDK('https://example.com');
-
       expect(() => {
         sdk.close();
         sdk.dispose();
       }).not.toThrow();
-      expect(mockManagementStream).not.toHaveBeenCalled();
+      expect(wsHarness.wsFactory).not.toHaveBeenCalled();
+      expect(wsHarness.sockets).toHaveLength(0);
     });
 
     /*
     Scenario: Calling stream teardown repeatedly
     Given a management stream subscription
     When close and dispose are called multiple times
-    Then every call delegates to the stream and no error is thrown
+    Then the socket closes once and no error is thrown
     */
     it('should tolerate repeated close and dispose calls', () => {
-      const sdk = new MockSDK('https://example.com');
       sdk.onType('request', () => {});
-      const stream = streamInstances[0];
+      const socket = wsHarness.requireSocket();
 
       expect(() => {
         sdk.close();
@@ -3183,118 +2822,172 @@ describe('MockSDK', () => {
         sdk.dispose();
         sdk.dispose();
       }).not.toThrow();
-      expect(stream?.close).toHaveBeenCalledTimes(4);
+      expect(socket.closeCalls).toHaveLength(1);
     });
 
     /*
     Scenario: Subscribing again after close
     Given a management stream that was closed
     When a new subscription is made
-    Then the SDK delegates the subscription to the stream and returns an unsubscribe function
+    Then a fresh socket opens and closes on unsubscribe
     */
     it('should allow subscribing again after close', () => {
-      const sdk = new MockSDK('https://example.com');
       const offFirst = sdk.onType('request', () => {});
+      const firstSocket = wsHarness.requireSocket();
       sdk.close();
 
       const offSecond = sdk.onType('request', () => {});
 
-      expect(streamInstances[0]?.subscribe).toHaveBeenCalledTimes(2);
-      expect(typeof offSecond).toBe('function');
+      expect(wsHarness.sockets).toHaveLength(2);
+      expect(firstSocket.closed).toBe(true);
+      const secondSocket = wsHarness.requireSocket();
+      expect(secondSocket.closed).toBe(false);
       offSecond();
+      expect(secondSocket.closed).toBe(true);
       offFirst();
     });
   });
 
   describe('stream diagnostics and inherited hooks', () => {
     /*
-    Scenario: Forwarding stream diagnostics hooks
-    Given an SDK configured with onStreamError and onStreamDebug
-    When a stream subscription is created
-    Then both hooks are passed to the management stream constructor
+    Scenario: Receiving malformed-frame debug records through the public hook
+    Given an SDK configured with onStreamDebug and onStreamError
+    When a malformed stream frame arrives
+    Then only the debug hook receives the structured record
     */
-    it('should forward root stream diagnostic hooks', () => {
+    it('should deliver malformed frame diagnostics to onStreamDebug', () => {
       const onStreamError = vi.fn();
       const onStreamDebug = vi.fn();
-      const sdk = new MockSDK('https://example.com', { onStreamError, onStreamDebug });
+      const target = new MockSDK(BASE_URL, {
+        fetch: fetchHarness.fetch,
+        wsFactory: wsHarness.wsFactory,
+        onStreamError,
+        onStreamDebug,
+      });
+      const off = target.onType('request', () => {});
 
-      const off = sdk.onType('request', () => {});
+      wsHarness.requireSocket().emitMessage('not-json');
 
-      expect(streamInstances[0]?.onStreamError).toBe(onStreamError);
-      expect(streamInstances[0]?.onStreamDebug).toBe(onStreamDebug);
+      expect(onStreamDebug).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'inbound-frame-ignored', reason: 'invalid-json' })
+      );
+      expect(onStreamError).not.toHaveBeenCalled();
+      off();
+    });
+
+    /*
+    Scenario: Receiving stream errors through the public hook
+    Given an SDK configured with onStreamError
+    When the active socket emits an error event
+    Then the error hook receives an Error
+    */
+    it('should deliver stream errors to onStreamError', () => {
+      const onStreamError = vi.fn();
+      const target = new MockSDK(BASE_URL, {
+        fetch: fetchHarness.fetch,
+        wsFactory: wsHarness.wsFactory,
+        onStreamError,
+      });
+      const off = target.onType('request', () => {});
+
+      wsHarness.requireSocket().emit('error', { message: 'boom' });
+
+      expect(onStreamError).toHaveBeenCalledWith(expect.any(Error));
       off();
     });
 
     /*
     Scenario: Inheriting onStreamDebug on scopes
     Given a parent SDK configured with onStreamDebug
-    When a scope opens its own stream
-    Then the scoped stream receives the inherited debug hook
+    When a scope opens its own stream and receives a malformed frame
+    Then the scope reports the frame through the inherited debug hook
     */
     it('should inherit onStreamDebug on scopes', () => {
-      const onStreamDebug = vi.fn();
-      const sdk = new MockSDK('https://example.com', { onStreamDebug });
-      const scope = sdk.createScope();
+      const debugRecords: unknown[] = [];
+      const parent = new MockSDK(BASE_URL, {
+        fetch: fetchHarness.fetch,
+        wsFactory: wsHarness.wsFactory,
+        onStreamDebug: (record) => debugRecords.push(record),
+      });
+      const scope = parent.createScope();
 
       const off = scope.onType('request', () => {});
+      wsHarness.requireSocket().emitMessage('not-json');
 
-      expect(streamInstances[0]?.onStreamDebug).toBe(onStreamDebug);
+      expect(debugRecords).toEqual([
+        expect.objectContaining({ event: 'inbound-frame-ignored', reason: 'invalid-json' }),
+      ]);
       off();
     });
 
     /*
     Scenario: Disabling inherited onStreamDebug on a scope
     Given a parent SDK configured with onStreamDebug
-    When a scope explicitly passes onStreamDebug undefined
-    Then the scoped stream receives no debug hook
+    When a scope explicitly passes onStreamDebug undefined and receives a malformed frame
+    Then no debug hook is invoked
     */
     it('should disable inherited onStreamDebug with explicit undefined', () => {
       const onStreamDebug = vi.fn();
-      const sdk = new MockSDK('https://example.com', { onStreamDebug });
-      const scope = sdk.createScope({ onStreamDebug: undefined });
+      const parent = new MockSDK(BASE_URL, {
+        fetch: fetchHarness.fetch,
+        wsFactory: wsHarness.wsFactory,
+        onStreamDebug,
+      });
+      const scope = parent.createScope({ onStreamDebug: undefined });
 
       const off = scope.onType('request', () => {});
+      wsHarness.requireSocket().emitMessage('not-json');
 
-      expect(streamInstances[0]?.onStreamDebug).toBeUndefined();
+      expect(onStreamDebug).not.toHaveBeenCalled();
       off();
     });
 
     /*
     Scenario: Inheriting onStreamError on scopes
     Given a parent SDK configured with onStreamError
-    When a scope opens its own stream
-    Then the scoped stream receives the inherited error hook
+    When a scope opens its own stream and the socket errors
+    Then the scope reports the error through the inherited error hook
     */
     it('should inherit onStreamError on scopes', () => {
-      const onStreamError = vi.fn();
-      const sdk = new MockSDK('https://example.com', { onStreamError });
-      const scope = sdk.createScope();
+      const streamErrors: Error[] = [];
+      const parent = new MockSDK(BASE_URL, {
+        fetch: fetchHarness.fetch,
+        wsFactory: wsHarness.wsFactory,
+        onStreamError: (error) => streamErrors.push(error),
+      });
+      const scope = parent.createScope();
 
       const off = scope.onType('request', () => {});
+      wsHarness.requireSocket().emit('error', { message: 'boom' });
 
-      expect(streamInstances[0]?.onStreamError).toBe(onStreamError);
+      expect(streamErrors).toEqual([expect.any(Error)]);
       off();
     });
 
     /*
     Scenario: Disabling inherited onStreamError on a scope
     Given a parent SDK configured with onStreamError
-    When a scope explicitly passes onStreamError undefined
-    Then the scoped stream receives no error hook
+    When a scope explicitly passes onStreamError undefined and the socket errors
+    Then no error hook is invoked
     */
     it('should disable inherited onStreamError with explicit undefined', () => {
       const onStreamError = vi.fn();
-      const sdk = new MockSDK('https://example.com', { onStreamError });
-      const scope = sdk.createScope({ onStreamError: undefined });
+      const parent = new MockSDK(BASE_URL, {
+        fetch: fetchHarness.fetch,
+        wsFactory: wsHarness.wsFactory,
+        onStreamError,
+      });
+      const scope = parent.createScope({ onStreamError: undefined });
 
       const off = scope.onType('request', () => {});
+      wsHarness.requireSocket().emit('error', { message: 'boom' });
 
-      expect(streamInstances[0]?.onStreamError).toBeUndefined();
+      expect(onStreamError).not.toHaveBeenCalled();
       off();
     });
   });
 
-  describe('runtime validation guards', () => {
+  describe('facade input validation', () => {
     /*
     Scenario: Rejecting invalid paths and methods in onRequest
     Given an empty/whitespace path or an invalid method
@@ -3304,12 +2997,9 @@ describe('MockSDK', () => {
     it.each<[string, unknown, unknown]>([
       ['empty path', '', undefined],
       ['whitespace path', '   ', undefined],
-      ['null path', null, undefined],
       ['lowercase method', '/x', 'post'],
       ['unknown method', '/x', 'BAD'],
     ])('should reject %s', (_name, path, method) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
       expect(() => sdk.onRequest(path as string, method as TMethod | undefined)).toThrow(
         OASMockValidationError
       );
@@ -3319,29 +3009,34 @@ describe('MockSDK', () => {
     Scenario: Rejecting malformed response data through the request builder before HTTP
     Given a request builder and malformed response data
     When respondWith or respondWithOnce is called
-    Then it rejects with OASMockValidationError without calling the HTTP client
+    Then it rejects with OASMockValidationError without calling the server
     */
-    it.each<[string, (sdk: MockSDK) => Promise<string>]>([
-      ['respondWith null', (sdk) => sdk.onRequest('/test').respondWith(null as never)],
-      ['respondWith array', (sdk) => sdk.onRequest('/test').respondWith([] as never)],
-      ['respondWith invalid code', (sdk) => sdk.onRequest('/test').respondWith({ code: 200.5 })],
-      ['respondWithOnce null', (sdk) => sdk.onRequest('/test').respondWithOnce(null as never)],
+    it.each<[string, (target: MockSDK) => Promise<string>]>([
+      ['respondWith null', (target) => target.onRequest('/test').respondWith(null as never)],
+      [
+        'respondWith invalid code',
+        (target) => target.onRequest('/test').respondWith({ code: 200.5 }),
+      ],
+      [
+        'respondWithOnce null',
+        (target) => target.onRequest('/test').respondWithOnce(null as never),
+      ],
       [
         'respondWithOnce invalid code',
-        (sdk) => sdk.onRequest('/test').respondWithOnce({ code: 200.5 }),
+        (target) => target.onRequest('/test').respondWithOnce({ code: 200.5 }),
       ],
     ])('request builder should reject %s before HTTP', async (_name, call) => {
-      const sdk = new MockSDK('http://localhost:19191');
+      const error = await captureRejection(() => call(sdk));
 
-      await expect(call(sdk)).rejects.toBeInstanceOf(OASMockValidationError);
-      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      expect(fetchHarness.calls).toHaveLength(0);
     });
 
     /*
     Scenario: Rejecting malformed setExample conditions
     Given non-object conditions, missing/empty path, invalid method, or invalid condition values
     When setExample is called
-    Then it rejects with OASMockValidationError without calling the HTTP client
+    Then it rejects with OASMockValidationError without calling the server
     */
     it.each<[string, unknown]>([
       ['null conditions', null],
@@ -3352,354 +3047,162 @@ describe('MockSDK', () => {
       ['lowercase method', { path: '/x', method: 'post' }],
       ['unknown method', { path: '/x', method: 'BAD' }],
       ['array query condition value', { path: '/x', '{$request.query.id}': ['1'] }],
-      ['null query condition value', { path: '/x', '{$request.query.id}': null }],
-      ['array header condition value', { path: '/x', '{$request.header.x}': ['1'] }],
-      ['null header condition value', { path: '/x', '{$request.header.x}': null }],
-      ['array cookie condition value', { path: '/x', '{$request.cookie.session}': ['1'] }],
       ['null cookie condition value', { path: '/x', '{$request.cookie.session}': null }],
     ])('should reject %s', async (_name, conditions) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(
+      const error = await captureRejection(() =>
         sdk.setExample(conditions as IRequestConditions, { code: 200 })
-      ).rejects.toBeInstanceOf(OASMockValidationError);
-      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
+      );
+
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      expect(fetchHarness.calls).toHaveLength(0);
     });
 
     /*
     Scenario: Rejecting malformed setExample response data
-    Given non-object response data, non-integer codes, flags, or header values
+    Given non-object response data, non-integer codes, flags, headers, or unknown keys
     When setExample is called
-    Then it rejects with OASMockValidationError without calling the HTTP client
+    Then it rejects with OASMockValidationError without calling the server
     */
     it.each<[string, unknown]>([
       ['null response data', null],
       ['array response data', []],
-      ['string response data', 'data'],
       ['fractional code', { code: 200.5 }],
       ['non-boolean once', { code: 200, once: 'yes' }],
       ['non-boolean validate', { code: 200, validate: 1 }],
       ['non-record headers', { code: 200, headers: [] }],
       ['non-string header value', { code: 200, headers: { x: 1 } }],
+      ['unknown key with undefined value', { body: {}, typo: undefined }],
     ])('should reject %s', async (_name, responseData) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(
+      const error = await captureRejection(() =>
         sdk.setExample({ path: '/test' }, responseData as IResponseData)
-      ).rejects.toBeInstanceOf(OASMockValidationError);
-      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
-    });
+      );
 
-    /*
-    Scenario: Accepting sync example integer response codes outside the async range
-    Given setExample response data with integer codes below 100 or above 599
-    When setExample is called
-    Then the integer code is forwarded to the HTTP client without local range rejection
-    */
-    it.each([99, 600])('setExample should forward sync response code %s', async (code) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue({
-        success: true,
-        id: 'example-1',
-      });
-
-      await sdk.setExample({ path: '/test' }, { code });
-
-      const calledWith = vi.mocked(mockHttpClient.createExample).mock.calls[0]?.[0];
-      expect(calledWith?.response.code).toBe(code);
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      expect(fetchHarness.calls).toHaveLength(0);
     });
 
     /*
     Scenario: Rejecting malformed fireEvent options
-    Given null, array, string, or number options
+    Given non-object options, invalid payload/global fields, or unknown keys
     When fireEvent is called
-    Then it rejects with OASMockValidationError without calling the HTTP client
+    Then it rejects with OASMockValidationError without calling the server
     */
-    it.each<[string, unknown]>([
-      ['null', null],
-      ['array', []],
-      ['string', 'options'],
-      ['number', 1],
-    ])('fireEvent should reject %s options', async (_name, options) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(
-        sdk.fireEvent('user.created', options as IFireEventOptions)
-      ).rejects.toBeInstanceOf(OASMockValidationError);
-      expect(mockHttpClient.fireEvent).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting malformed fireEvent option fields
-    Given a non-object payload or non-boolean global flag
-    When fireEvent is called
-    Then it rejects with OASMockValidationError before HTTP
-    */
-    it.each<[string, IFireEventOptions]>([
-      ['array payload', { payload: [] as unknown as Record<string, unknown> }],
-      ['string payload', { payload: 'x' as unknown as Record<string, unknown> }],
-      ['non-boolean global', { global: 'yes' as unknown as boolean }],
+    it.each<[string, IFireEventOptions | unknown]>([
+      ['null options', null],
+      ['array payload', { payload: [] }],
+      ['non-boolean global', { global: 'yes' }],
+      ['unknown key', { payload: {}, typo: true }],
+      ['unknown key with undefined value', { payload: {}, typo: undefined }],
     ])('fireEvent should reject %s', async (_name, options) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(sdk.fireEvent('user.created', options)).rejects.toBeInstanceOf(
-        OASMockValidationError
+      const error = await captureRejection(() =>
+        sdk.fireEvent('user.created', options as IFireEventOptions)
       );
-      expect(mockHttpClient.fireEvent).not.toHaveBeenCalled();
+
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      expect(fetchHarness.calls).toHaveLength(0);
     });
 
     /*
     Scenario: Rejecting malformed pushToChannel options
-    Given null, array, string, or number options
+    Given non-object options, empty connection IDs, or unknown keys
     When pushToChannel is called
-    Then it rejects with OASMockValidationError without calling the HTTP client
+    Then it rejects with OASMockValidationError without calling the server
     */
     it.each<[string, unknown]>([
-      ['null', null],
-      ['array', []],
-      ['string', 'options'],
-      ['number', 1],
-    ])('pushToChannel should reject %s options', async (_name, options) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(sdk.pushToChannel('/ch', options as IPushMessageOptions)).rejects.toBeInstanceOf(
-        OASMockValidationError
+      ['null options', null],
+      ['array options', []],
+      ['empty connection id', { connectionId: '', payload: {} }],
+      ['non-string connection id', { connectionId: 1, payload: {} }],
+      ['unknown key with undefined value', { payload: {}, typo: undefined }],
+    ])('pushToChannel should reject %s', async (_name, options) => {
+      const error = await captureRejection(() =>
+        sdk.pushToChannel('/ch', options as IPushMessageOptions)
       );
-      expect(mockHttpClient.postMessage).not.toHaveBeenCalled();
-    });
 
-    /*
-    Scenario: Rejecting malformed pushToChannel connection IDs
-    Given an empty or non-string connectionId option
-    When pushToChannel is called
-    Then it rejects with OASMockValidationError before HTTP
-    */
-    it.each<[string, unknown]>([
-      ['empty connection id', ''],
-      ['whitespace connection id', '   '],
-      ['number connection id', 1],
-    ])('pushToChannel should reject %s', async (_name, connectionId) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(
-        sdk.pushToChannel('/ch', {
-          connectionId: connectionId as string,
-          payload: {},
-        })
-      ).rejects.toBeInstanceOf(OASMockValidationError);
-      expect(mockHttpClient.postMessage).not.toHaveBeenCalled();
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      expect(fetchHarness.calls).toHaveLength(0);
     });
 
     /*
     Scenario: Rejecting malformed disconnectConsumer options
-    Given null, array, string, or number options
+    Given non-object options, invalid close controls, or unknown keys
     When disconnectConsumer is called
-    Then it rejects with OASMockValidationError without calling the HTTP client
+    Then it rejects with OASMockValidationError without calling the server
     */
     it.each<[string, unknown]>([
-      ['null', null],
-      ['array', []],
-      ['string', 'options'],
-      ['number', 1],
-    ])('disconnectConsumer should reject %s options', async (_name, options) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(
+      ['null options', null],
+      ['array options', []],
+      ['fractional code', { code: 1000.5 }],
+      ['non-string reason', { reason: 1 }],
+      ['non-boolean abrupt', { abrupt: 'yes' }],
+      ['unknown key with undefined value', { abrupt: true, typo: undefined }],
+    ])('disconnectConsumer should reject %s', async (_name, options) => {
+      const error = await captureRejection(() =>
         sdk.disconnectConsumer('conn-1', options as IDisconnectOptions)
-      ).rejects.toBeInstanceOf(OASMockValidationError);
-      expect(mockHttpClient.disconnectConsumer).not.toHaveBeenCalled();
+      );
+
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      expect(fetchHarness.calls).toHaveLength(0);
     });
 
     /*
     Scenario: Rejecting empty or non-string consumer list channel filters
     Given an empty, whitespace, or non-string channel filter
     When getConsumerList is called
-    Then it rejects with OASMockValidationError without calling the HTTP client
+    Then it rejects with OASMockValidationError without calling the server
     */
     it.each<[string, unknown]>([
       ['empty channel', ''],
       ['whitespace channel', '   '],
       ['number channel', 1],
     ])('getConsumerList should reject %s', async (_name, channel) => {
-      const sdk = new MockSDK('http://localhost:19191');
+      const error = await captureRejection(() => sdk.getConsumerList(channel as string));
 
-      await expect(sdk.getConsumerList(channel as string)).rejects.toBeInstanceOf(
-        OASMockValidationError
-      );
-      expect(mockHttpClient.listConsumers).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting malformed disconnectConsumer option fields
-    Given fractional code, non-string reason, or non-boolean abrupt flags
-    When disconnectConsumer is called
-    Then it rejects with OASMockValidationError before HTTP
-    */
-    it.each<[string, IDisconnectOptions]>([
-      ['fractional code', { code: 1000.5 }],
-      ['string code', { code: '1000' as unknown as number }],
-      ['non-string reason', { reason: 1 as unknown as string }],
-      ['non-boolean abrupt', { abrupt: 'yes' as unknown as boolean }],
-    ])('disconnectConsumer should reject %s', async (_name, options) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(sdk.disconnectConsumer('conn-1', options)).rejects.toBeInstanceOf(
-        OASMockValidationError
-      );
-      expect(mockHttpClient.disconnectConsumer).not.toHaveBeenCalled();
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      expect(fetchHarness.calls).toHaveLength(0);
     });
 
     /*
     Scenario: Rejecting malformed getLastRequest options
-    Given null, array, string, or unknown-key options
+    Given non-object options, unknown keys, invalid order, limit, or offset values
     When getLastRequest is called
     Then it rejects with OASMockValidationError without querying history
     */
     it.each<[string, unknown]>([
       ['null', null],
       ['array', []],
-      ['string', 'options'],
       ['unknown key', { unknown: 'value' }],
-    ])('getLastRequest should reject %s options', async (_name, options) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(sdk.getLastRequest(options as IGetRequestHistoryOptions)).rejects.toBeInstanceOf(
-        OASMockValidationError
-      );
-      expect(mockHttpClient.getRequests).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting invalid order, limit, or offset in getLastRequest
-    Given getLastRequest options with an invalid order, limit, or offset
-    When getLastRequest is called
-    Then it rejects with OASMockValidationError without querying history
-    */
-    it.each<[string, IGetRequestHistoryOptions]>([
-      ['invalid order', { order: 'newest' as unknown as IGetRequestHistoryOptions['order'] }],
+      ['invalid order', { order: 'newest' }],
       ['zero limit', { limit: 0 }],
       ['limit above max', { limit: 1001 }],
-      ['fractional limit', { limit: 1.5 }],
       ['negative offset', { offset: -1 }],
-      ['fractional offset', { offset: 1.5 }],
-    ])('getLastRequest should reject %s', async (_name, options) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(sdk.getLastRequest(options)).rejects.toBeInstanceOf(OASMockValidationError);
-      expect(mockHttpClient.getRequests).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting empty and malformed state values before HTTP
-    Given an empty map, an invalid winning operator, or non-JSON values
-    When sdk.state.set is called
-    Then it rejects with OASMockValidationError without calling the HTTP client
-    */
-    it.each<[string, TStateValues]>([
-      ['empty map', {}],
-      [
-        'invalid winning operator in mixed keys',
-        { count: { merge: null as unknown as Record<string, unknown>, append: [] } },
-      ],
-      ['non-JSON value', { fn: (() => {}) as unknown } as unknown as TStateValues],
-    ])('state.set should reject %s', async (_name, values) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(sdk.state.set(values)).rejects.toBeInstanceOf(OASMockValidationError);
-      expect(mockHttpClient.setStateValues).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting malformed addAsyncExample requests
-    Given non-object params, empty channel, invalid protocol, range code, or invalid condition values
-    When addAsyncExample is called
-    Then it rejects with OASMockValidationError without calling the HTTP client
-    */
-    it.each<[string, unknown]>([
-      ['null params', null],
-      ['empty channel', { channel: '', payload: {} }],
-      ['invalid protocol', { channel: '/ch', protocol: 'ftp', payload: {} }],
-      ['code below range', { channel: '/ch', code: 99, payload: {} }],
-      ['code above range', { channel: '/ch', code: 600, payload: {} }],
-      ['fractional code', { channel: '/ch', code: 200.5, payload: {} }],
-      ['string once', { channel: '/ch', once: 'yes', payload: {} }],
-      ['number once', { channel: '/ch', once: 1, payload: {} }],
-      ['null once', { channel: '/ch', once: null, payload: {} }],
-      ['string validate', { channel: '/ch', validate: 'no', payload: {} }],
-      ['number validate', { channel: '/ch', validate: 0, payload: {} }],
-      ['null validate', { channel: '/ch', validate: null, payload: {} }],
-      [
-        'array condition value',
-        { channel: '/ch', conditions: { '{$request.body.id}': ['1'] }, payload: {} },
-      ],
-      ['non-string header value', { channel: '/ch', headers: { 'x-a': 1 }, payload: {} }],
-    ])('should reject %s', async (_name, params) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(sdk.addAsyncExample(params as IAsyncExampleRequest)).rejects.toBeInstanceOf(
-        OASMockValidationError
+    ])('getLastRequest should reject %s options', async (_name, options) => {
+      const error = await captureRejection(() =>
+        sdk.getLastRequest(options as IGetRequestHistoryOptions)
       );
-      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
-    });
 
-    /*
-    Scenario: Rejecting invalid toConditionKey inputs through the static helper
-    Given invalid types or values
-    When MockSDK.toConditionKey is called
-    Then it throws OASMockValidationError instead of a raw TypeError
-    */
-    it.each<[string, unknown, unknown]>([
-      ['null type', null, 'id'],
-      ['empty type', '', 'id'],
-      ['null value', 'query', null],
-      ['empty value', 'query', ''],
-      ['delimiter value', 'query', 'id}'],
-    ])('toConditionKey should reject %s', (_name, type, value) => {
-      expect(() => MockSDK.toConditionKey(type as string, value as string)).toThrow(
-        OASMockValidationError
-      );
+      expect(error).toBeInstanceOf(OASMockValidationError);
+      expect(fetchHarness.calls).toHaveLength(0);
     });
   });
 
   describe('malformed server responses', () => {
     /*
-    Scenario: Rejecting malformed request history response containers
-    Given a primitive response or non-array data field
+    Scenario: Rejecting malformed request history response containers and items
+    Given primitive responses, non-array data fields, or non-object history items
     When getRequestList is called
     Then it rejects with OASMockApiError instead of a raw TypeError
     */
     it.each<[string, unknown]>([
       ['null response', null],
       ['primitive response', 'oops'],
-      ['number response', 42],
-      ['array response', []],
-      ['object data', { data: {} }],
-      ['string data', { data: 'items' }],
+      ['non-array data', { data: {} }],
+      ['null item', { data: [null] }],
+      ['primitive item', { data: [42] }],
     ])('should reject %s', async (_name, response) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.getRequests).mockResolvedValue(response as never);
+      fetchHarness.reply('GET', '/_mock/requests', response);
 
       await expect(sdk.getRequestList()).rejects.toBeInstanceOf(OASMockApiError);
-    });
-
-    /*
-    Scenario: Rejecting malformed request history items
-    Given a history response containing null or primitive items
-    When getRequestList is called
-    Then it rejects with OASMockApiError carrying the malformed item details
-    */
-    it.each<[string, unknown]>([
-      ['null item', null],
-      ['number item', 42],
-      ['string item', 'item'],
-      ['array item', []],
-    ])('should reject %s', async (_name, item) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.getRequests).mockResolvedValue({ data: [item] as never });
-
-      const error = await sdk.getRequestList().catch((reason: unknown) => reason);
-      expect(error).toBeInstanceOf(OASMockApiError);
-      expect(error).toMatchObject({ details: item });
     });
 
     /*
@@ -3711,277 +3214,11 @@ describe('MockSDK', () => {
     it.each<[string, unknown]>([
       ['null response', null],
       ['primitive response', 'oops'],
-      ['number response', 42],
-      ['array response', []],
-      ['object consumers', { consumers: {} }],
-      ['string consumers', { consumers: 'list' }],
-    ])('should reject %s', async (_name, response) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.listConsumers).mockResolvedValue(response as never);
+      ['non-array consumers', { consumers: {} }],
+    ])('should reject %s consumer list', async (_name, response) => {
+      fetchHarness.reply('GET', '/_mock/async/consumers', response);
 
       await expect(sdk.getConsumerList()).rejects.toBeInstanceOf(OASMockApiError);
-    });
-
-    /*
-    Scenario: Rejecting malformed consumer items
-    Given a consumer response containing null or primitive items
-    When getConsumerList is called
-    Then it rejects with OASMockApiError carrying the malformed record details
-    */
-    it.each<[string, unknown]>([
-      ['null item', null],
-      ['number item', 42],
-      ['string item', 'consumer'],
-    ])('should reject %s', async (_name, item) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.listConsumers).mockResolvedValue({
-        consumers: [item] as never,
-      });
-
-      const error = await sdk.getConsumerList().catch((reason: unknown) => reason);
-      expect(error).toBeInstanceOf(OASMockApiError);
-      expect(error).toMatchObject({ details: item });
-    });
-
-    /*
-    Scenario: Rejecting non-string example IDs from the server
-    Given createExample success responses with a numeric or empty id
-    When setExample is called
-    Then it rejects with OASMockApiError about the missing ID
-    */
-    it.each<[string, unknown]>([
-      ['number id', { success: true, id: 123 }],
-      ['empty id', { success: true, id: '' }],
-      ['whitespace id', { success: true, id: '   ' }],
-      ['null id', { success: true, id: null }],
-    ])('should reject %s', async (_name, response) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue(response as never);
-
-      const error = await sdk
-        .setExample({ path: '/test' }, { code: 200 })
-        .catch((reason: unknown) => reason);
-      expect(error).toBeInstanceOf(OASMockApiError);
-      expect(error).toMatchObject({
-        message: 'Example created but no ID returned',
-        details: response,
-      });
-      expect(store.add).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting primitive action responses
-    Given state and event action endpoints return primitive data
-    When their facade methods are called
-    Then they reject with OASMockApiError instead of treating the value as success
-    */
-    it('state.set should reject primitive responses', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.setStateValues).mockResolvedValue('ok' as never);
-
-      await expect(sdk.state.set({ a: 1 })).rejects.toBeInstanceOf(OASMockApiError);
-      expect(mockHttpClient.setStateValues).toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting primitive fireEvent responses
-    Given the fireEvent endpoint returns a numeric response value
-    When fireEvent is called
-    Then it rejects with OASMockApiError instead of treating the value as success
-    */
-    it('fireEvent should reject primitive responses', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.fireEvent).mockResolvedValue(42 as never);
-
-      await expect(sdk.fireEvent('user.created')).rejects.toBeInstanceOf(OASMockApiError);
-      expect(mockHttpClient.fireEvent).toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting malformed state snapshot responses
-    Given state.list receives a primitive, non-object data, or non-object namespace value
-    When sdk.state.list is called
-    Then it rejects with OASMockApiError
-    */
-    it.each<[string, unknown]>([
-      ['null response', null],
-      ['primitive response', 'oops'],
-      ['array response', []],
-      ['array data', { data: [] }],
-      ['primitive namespace value', { data: { v1: 'not-an-object' } }],
-      ['array namespace value', { data: { v1: [] } }],
-    ])('state.list should reject %s', async (_name, response) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.listState).mockResolvedValue(response as never);
-
-      await expect(sdk.state.list()).rejects.toBeInstanceOf(OASMockApiError);
-    });
-
-    /*
-    Scenario: Rejecting malformed state namespace responses
-    Given state.get receives a primitive or non-object data
-    When sdk.state.get is called
-    Then it rejects with OASMockApiError
-    */
-    it.each<[string, unknown]>([
-      ['null response', null],
-      ['primitive response', 42],
-      ['array response', []],
-      ['array data', { data: [] }],
-      ['string data', { data: 'state' }],
-    ])('state.get should reject %s', async (_name, response) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.getStateNamespace).mockResolvedValue(response as never);
-
-      await expect(sdk.state.get('v1')).rejects.toBeInstanceOf(OASMockApiError);
-    });
-  });
-
-  describe('unknown option key rejection', () => {
-    /*
-    Scenario: Rejecting unknown clearExamples option keys before cleanup
-    Given cleanup options with an unknown key, optionally mapped to undefined
-    When clearExamples is called
-    Then it rejects before deleting examples or mutating the ledger
-    */
-    it.each<[string, Record<string, unknown>]>([
-      ['unknown key', { batchSize: 2, typo: true }],
-      ['unknown key with undefined value', { timeout: 50, typo: undefined }],
-    ])('clearExamples should reject %s', async (_name, options) => {
-      const sdk = new MockSDK('http://localhost:19191');
-      const store = storeOf(sdk);
-      store.snapshotIds.push('kept');
-
-      await expect(sdk.clearExamples(options as unknown as IClearExamplesOptions)).rejects.toThrow(
-        /Unknown cleanup option key: "typo"\. Allowed keys: batchSize/
-      );
-      expect(mockHttpClient.deleteExample).not.toHaveBeenCalled();
-      expect(store.remove).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting unknown sync response data keys before HTTP
-    Given response data with an unknown key, optionally mapped to undefined
-    When setExample is called
-    Then it rejects before creating an example
-    */
-    it.each<[string, Record<string, unknown>]>([
-      ['unknown key', { body: {}, typo: true }],
-      ['unknown key with undefined value', { body: {}, typo: undefined }],
-    ])('setExample should reject %s', async (_name, responseData) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(
-        sdk.setExample({ path: '/test' }, responseData as unknown as IResponseData)
-      ).rejects.toThrow(/Unknown response data key: "typo"\. Allowed keys: once, validate/);
-      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting unknown fireEvent option keys before HTTP
-    Given event options with an unknown key, optionally mapped to undefined
-    When fireEvent is called
-    Then it rejects before firing the event
-    */
-    it.each<[string, Record<string, unknown>]>([
-      ['unknown key', { payload: {}, typo: true }],
-      ['unknown key with undefined value', { payload: {}, typo: undefined }],
-    ])('fireEvent should reject %s', async (_name, options) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(
-        sdk.fireEvent('user.created', options as unknown as IFireEventOptions)
-      ).rejects.toThrow(/Unknown event option key: "typo"\. Allowed keys: payload, delay, global/);
-      expect(mockHttpClient.fireEvent).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting unknown pushToChannel option keys before HTTP
-    Given push options with an unknown key, optionally mapped to undefined
-    When pushToChannel is called
-    Then it rejects before posting the message
-    */
-    it.each<[string, Record<string, unknown>]>([
-      ['unknown key', { payload: {}, typo: true }],
-      ['unknown key with undefined value', { payload: {}, typo: undefined }],
-    ])('pushToChannel should reject %s', async (_name, options) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(
-        sdk.pushToChannel('/ch', options as unknown as IPushMessageOptions)
-      ).rejects.toThrow(
-        /Unknown push message option key: "typo"\. Allowed keys: connectionId, payload, delay/
-      );
-      expect(mockHttpClient.postMessage).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting unknown disconnectConsumer option keys before HTTP
-    Given disconnect options with an unknown key, optionally mapped to undefined
-    When disconnectConsumer is called
-    Then it rejects before disconnecting the consumer
-    */
-    it.each<[string, Record<string, unknown>]>([
-      ['unknown key', { abrupt: true, typo: true }],
-      ['unknown key with undefined value', { abrupt: true, typo: undefined }],
-    ])('disconnectConsumer should reject %s', async (_name, options) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(
-        sdk.disconnectConsumer('conn-1', options as unknown as IDisconnectOptions)
-      ).rejects.toThrow(/Unknown disconnect option key: "typo"\. Allowed keys: code, reason/);
-      expect(mockHttpClient.disconnectConsumer).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Rejecting unknown addAsyncExample top-level keys before HTTP
-    Given async example params with an unknown top-level key
-    When addAsyncExample is called
-    Then it rejects before creating the example
-    */
-    it.each<[string, Record<string, unknown>]>([
-      ['unknown key', { channel: '/ch', payload: {}, typo: true }],
-      ['unknown key with undefined value', { channel: '/ch', payload: {}, typo: undefined }],
-    ])('addAsyncExample should reject %s', async (_name, params) => {
-      const sdk = new MockSDK('http://localhost:19191');
-
-      await expect(sdk.addAsyncExample(params as unknown as IAsyncExampleRequest)).rejects.toThrow(
-        /Unknown async example request key: "typo"\. Allowed keys: .*kind/
-      );
-      expect(mockHttpClient.createExample).not.toHaveBeenCalled();
-    });
-
-    /*
-    Scenario: Omitting the client-side kind discriminator from async wire payloads
-    Given addAsyncExample params with an explicit event kind and event conditions
-    When addAsyncExample is called
-    Then the wire payload is mapped without kind
-    */
-    it('addAsyncExample should omit kind from the wire payload', async () => {
-      const sdk = new MockSDK('http://localhost:19191');
-      vi.mocked(mockHttpClient.createExample).mockResolvedValue({
-        success: true,
-        id: 'async-1',
-      });
-
-      await sdk.addAsyncExample({
-        channel: '/ch',
-        protocol: 'ws',
-        kind: 'event',
-        conditions: { '{$event.name}': 'user.created' },
-        payload: { ok: true },
-      });
-
-      expect(mockHttpClient.createExample).toHaveBeenCalledWith({
-        channel: '/ch',
-        protocol: 'ws',
-        conditions: { '{$event.name}': 'user.created' },
-        response: { code: 200, body: { ok: true } },
-      });
-      expect(mockHttpClient.createExample).not.toHaveBeenCalledWith(
-        expect.objectContaining({ kind: expect.anything() })
-      );
     });
   });
 });

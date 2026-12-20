@@ -7,6 +7,7 @@ Then membership and validation errors follow the shared local-validation contrac
 
 import { describe, expect, it } from 'vitest';
 import { OASMockValidationError } from '../errors';
+import { captureError } from '../test-support/errors';
 import {
   assertKnownKeys,
   assertRecord,
@@ -91,8 +92,10 @@ describe('assertRecord', () => {
     ['number', 1],
     ['array', []],
   ])('should reject %s', (_name, value) => {
-    expect(() => assertRecord(value, 'Options')).toThrow(OASMockValidationError);
-    expect(() => assertRecord(value, 'Options')).toThrow('Options must be a non-null object');
+    const error = captureError<OASMockValidationError>(() => assertRecord(value, 'Options'));
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toBe('Options must be a non-null object');
   });
 });
 
@@ -121,8 +124,12 @@ describe('assertRequiredString', () => {
     ['empty string', ''],
     ['whitespace string', '   '],
   ])('should reject %s', (_name, value) => {
-    expect(() => assertRequiredString(value, 'Value is required')).toThrow(OASMockValidationError);
-    expect(() => assertRequiredString(value, 'Value is required')).toThrow('Value is required');
+    const error = captureError<OASMockValidationError>(() =>
+      assertRequiredString(value, 'Value is required')
+    );
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toBe('Value is required');
   });
 });
 
@@ -147,11 +154,11 @@ describe('assertKnownKeys', () => {
     ['unknown key', { allowed: 1, typo: true }],
     ['unknown key with undefined value', { allowed: 1, typo: undefined }],
   ])('should reject %s', (_name, record) => {
-    expect(() => assertKnownKeys(record, ['allowed', 'other'], 'test option')).toThrow(
-      OASMockValidationError
+    const error = captureError<OASMockValidationError>(() =>
+      assertKnownKeys(record, ['allowed', 'other'], 'test option')
     );
-    expect(() => assertKnownKeys(record, ['allowed', 'other'], 'test option')).toThrow(
-      'Unknown test option: "typo". Allowed keys: allowed, other'
-    );
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toBe('Unknown test option: "typo". Allowed keys: allowed, other');
   });
 });

@@ -22,7 +22,9 @@ import {
 
 const ASYNC_PUSH_OPTION_KEYS = ['ttl', 'validate', 'once', 'code', 'headers', 'drop'] as const;
 
-type AsyncTrigger = { kind: 'event'; name?: string } | { kind: 'interval'; interval: number };
+export type AsyncTrigger =
+  | { kind: 'event'; name?: string }
+  | { kind: 'interval'; interval: number };
 
 function isWildcardIdentity(name: string | undefined): boolean {
   return name === undefined || name === SDKEvent.ANY;

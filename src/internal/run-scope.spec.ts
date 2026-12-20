@@ -6,6 +6,7 @@ Then cleanup is attempted in order and error precedence matches runInScope
 */
 
 import { describe, expect, it, vi } from 'vitest';
+import { captureError } from '../test-support/errors';
 import {
   type IScenarioRunOutcome,
   type IScenarioScope,
@@ -121,9 +122,11 @@ describe('unwrapOutcome', () => {
   Then the original scenario error is thrown
   */
   it('should rethrow a scenario error after successful cleanup', () => {
-    expect(() =>
+    const error = captureError(() =>
       unwrapOutcome({ scenario: { status: 'rejected', error: scenarioError }, cleanupErrors: [] })
-    ).toThrow(scenarioError);
+    );
+
+    expect(error).toBe(scenarioError);
   });
 
   /*
@@ -133,12 +136,14 @@ describe('unwrapOutcome', () => {
   Then that cleanup error is thrown directly
   */
   it('should rethrow a single cleanup error', () => {
-    expect(() =>
+    const error = captureError(() =>
       unwrapOutcome({
         scenario: { status: 'fulfilled', value: 1 },
         cleanupErrors: [firstCleanupError],
       })
-    ).toThrow(firstCleanupError);
+    );
+
+    expect(error).toBe(firstCleanupError);
   });
 
   /*
@@ -148,19 +153,16 @@ describe('unwrapOutcome', () => {
   Then it throws an AggregateError with the cleanup-only message
   */
   it('should aggregate multiple cleanup errors', () => {
-    let thrown: unknown;
-    try {
+    const error = captureError<AggregateError>(() =>
       unwrapOutcome({
         scenario: { status: 'fulfilled', value: 1 },
         cleanupErrors: [firstCleanupError, secondCleanupError],
-      });
-    } catch (error) {
-      thrown = error;
-    }
+      })
+    );
 
-    expect(thrown).toBeInstanceOf(AggregateError);
-    expect((thrown as AggregateError).errors).toEqual([firstCleanupError, secondCleanupError]);
-    expect((thrown as Error).message).toBe('runInScope cleanup failed');
+    expect(error).toBeInstanceOf(AggregateError);
+    expect(error.errors).toEqual([firstCleanupError, secondCleanupError]);
+    expect(error.message).toBe('runInScope cleanup failed');
   });
 
   /*
@@ -177,18 +179,15 @@ describe('unwrapOutcome', () => {
       [scenarioError, firstCleanupError, secondCleanupError],
     ],
   ])('should aggregate scenario and %s', (_name, cleanupErrors, expectedErrors) => {
-    let thrown: unknown;
-    try {
+    const error = captureError<AggregateError>(() =>
       unwrapOutcome({
         scenario: { status: 'rejected', error: scenarioError },
         cleanupErrors,
-      });
-    } catch (error) {
-      thrown = error;
-    }
+      })
+    );
 
-    expect(thrown).toBeInstanceOf(AggregateError);
-    expect((thrown as AggregateError).errors).toEqual(expectedErrors);
-    expect((thrown as Error).message).toBe('runInScope failed: scenario and cleanup errors');
+    expect(error).toBeInstanceOf(AggregateError);
+    expect(error.errors).toEqual(expectedErrors);
+    expect(error.message).toBe('runInScope failed: scenario and cleanup errors');
   });
 });

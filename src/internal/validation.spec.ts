@@ -5,9 +5,10 @@ When validation functions run
 Then valid shapes pass and malformed inputs reject with OASMockValidationError
 */
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { HTTP_METHODS, VALID_PROTOCOLS } from '../constants';
+import { describe, expect, it } from 'vitest';
+import { HTTP_METHODS, MAX_RESPONSE_CODE, MIN_RESPONSE_CODE, VALID_PROTOCOLS } from '../constants';
 import { OASMockValidationError } from '../errors';
+import { captureError } from '../test-support/errors';
 import type { IResponseData } from '../types';
 import {
   validateAsyncProtocol,
@@ -20,19 +21,6 @@ import {
   validateResponseData,
   validateSyncResponseCode,
 } from './validation';
-
-const { mockAssertHeaderRecord } = vi.hoisted(() => ({
-  mockAssertHeaderRecord: vi.fn(),
-}));
-
-vi.mock('./headers', () => ({
-  assertHeaderRecord: mockAssertHeaderRecord,
-}));
-
-beforeEach(() => {
-  mockAssertHeaderRecord.mockReset();
-  mockAssertHeaderRecord.mockImplementation((record: unknown) => record);
-});
 
 describe('validateRequestPath', () => {
   /*
@@ -57,10 +45,10 @@ describe('validateRequestPath', () => {
     ['null', null],
     ['number', 1],
   ])('should reject %s path', (_name, path) => {
-    expect(() => validateRequestPath(path, 'Custom path')).toThrow(OASMockValidationError);
-    expect(() => validateRequestPath(path, 'Custom path')).toThrow(
-      'Custom path must be a non-empty string'
-    );
+    const failure = captureError(() => validateRequestPath(path, 'Custom path'));
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe('Custom path must be a non-empty string');
   });
 });
 
@@ -97,7 +85,10 @@ describe('validateRequestMethod', () => {
     ['number', 1],
     ['null', null],
   ])('should reject %s method', (_name, method) => {
-    expect(() => validateRequestMethod(method)).toThrow(OASMockValidationError);
+    const failure = captureError(() => validateRequestMethod(method));
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toContain('Invalid request method:');
   });
 });
 
@@ -124,7 +115,10 @@ describe('validateAsyncProtocol', () => {
     ['null', null],
     ['number', 1],
   ])('should reject %s protocol', (_name, protocol) => {
-    expect(() => validateAsyncProtocol(protocol)).toThrow(OASMockValidationError);
+    const failure = captureError(() => validateAsyncProtocol(protocol));
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toContain('Invalid async protocol:');
   });
 });
 
@@ -158,8 +152,11 @@ describe('condition value validation', () => {
     ['function', () => {}],
     ['undefined', undefined],
   ])('should reject %s condition values', (_name, value) => {
-    expect(() => validateConditionValue(value, '{$request.query.id}')).toThrow(
-      OASMockValidationError
+    const failure = captureError(() => validateConditionValue(value, '{$request.query.id}'));
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe(
+      'Invalid condition value for "{$request.query.id}": expected a string, number, boolean, or object'
     );
   });
 
@@ -181,12 +178,23 @@ describe('condition value validation', () => {
   When validateConditionValues is called
   Then OASMockValidationError is thrown
   */
-  it.each<[string, Record<string, unknown>]>([
-    ['whitespace key', { '   ': 'value' }],
-    ['array value', { '{$request.query.id}': ['1'] }],
-    ['null value', { '{$request.query.id}': null }],
-  ])('should reject a condition map with %s', (_name, conditions) => {
-    expect(() => validateConditionValues(conditions)).toThrow(OASMockValidationError);
+  it.each<[string, Record<string, unknown>, string]>([
+    ['whitespace key', { '   ': 'value' }, 'Invalid condition key: must be a non-empty string'],
+    [
+      'array value',
+      { '{$request.query.id}': ['1'] },
+      'Invalid condition value for "{$request.query.id}": expected a string, number, boolean, or object',
+    ],
+    [
+      'null value',
+      { '{$request.query.id}': null },
+      'Invalid condition value for "{$request.query.id}": expected a string, number, boolean, or object',
+    ],
+  ])('should reject a condition map with %s', (_name, conditions, message) => {
+    const failure = captureError(() => validateConditionValues(conditions));
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe(message);
   });
 });
 
@@ -215,20 +223,47 @@ describe('validateRequestConditions', () => {
   When validateRequestConditions is called
   Then OASMockValidationError is thrown
   */
-  it.each<[string, unknown]>([
-    ['null conditions', null],
-    ['array conditions', []],
-    ['string conditions', 'conditions'],
-    ['missing path', {}],
-    ['empty path', { path: '' }],
-    ['lowercase method', { path: '/x', method: 'post' }],
-    ['unknown method', { path: '/x', method: 'BAD' }],
-    ['array query condition', { path: '/x', '{$request.query.id}': ['1'] }],
-    ['null query condition', { path: '/x', '{$request.query.id}': null }],
-    ['array header condition', { path: '/x', '{$request.header.x}': ['a'] }],
-    ['null cookie condition', { path: '/x', '{$request.cookie.session}': null }],
-  ])('should reject %s', (_name, conditions) => {
-    expect(() => validateRequestConditions(conditions)).toThrow(OASMockValidationError);
+  it.each<[string, unknown, string]>([
+    ['null conditions', null, 'Request conditions must be a non-null object'],
+    ['array conditions', [], 'Request conditions must be a non-null object'],
+    ['string conditions', 'conditions', 'Request conditions must be a non-null object'],
+    ['missing path', {}, 'Request conditions path must be a non-empty string'],
+    ['empty path', { path: '' }, 'Request conditions path must be a non-empty string'],
+    [
+      'lowercase method',
+      { path: '/x', method: 'post' },
+      `Invalid request method: post. Must be one of: ${HTTP_METHODS.join(', ')}`,
+    ],
+    [
+      'unknown method',
+      { path: '/x', method: 'BAD' },
+      `Invalid request method: BAD. Must be one of: ${HTTP_METHODS.join(', ')}`,
+    ],
+    [
+      'array query condition',
+      { path: '/x', '{$request.query.id}': ['1'] },
+      'Invalid condition value for "{$request.query.id}": expected a string, number, boolean, or object',
+    ],
+    [
+      'null query condition',
+      { path: '/x', '{$request.query.id}': null },
+      'Invalid condition value for "{$request.query.id}": expected a string, number, boolean, or object',
+    ],
+    [
+      'array header condition',
+      { path: '/x', '{$request.header.x}': ['a'] },
+      'Invalid condition value for "{$request.header.x}": expected a string, number, boolean, or object',
+    ],
+    [
+      'null cookie condition',
+      { path: '/x', '{$request.cookie.session}': null },
+      'Invalid condition value for "{$request.cookie.session}": expected a string, number, boolean, or object',
+    ],
+  ])('should reject %s', (_name, conditions, message) => {
+    const failure = captureError(() => validateRequestConditions(conditions));
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe(message);
   });
 });
 
@@ -254,7 +289,12 @@ describe('response code validation', () => {
     ['string', '200'],
     ['NaN', Number.NaN],
   ])('should reject %s sync response code', (_name, code) => {
-    expect(() => validateSyncResponseCode(code)).toThrow(OASMockValidationError);
+    const failure = captureError(() => validateSyncResponseCode(code));
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe(
+      `Invalid response code: ${String(code)}. Must be an integer`
+    );
   });
 
   /*
@@ -263,7 +303,11 @@ describe('response code validation', () => {
   When validateAsyncResponseCode is called
   Then the code is returned
   */
-  it.each([100, 200, 599])('should accept async response code %s', (code) => {
+  it.each([
+    MIN_RESPONSE_CODE,
+    200,
+    MAX_RESPONSE_CODE,
+  ])('should accept async response code %s', (code) => {
     expect(validateAsyncResponseCode(code)).toBe(code);
   });
 
@@ -280,7 +324,12 @@ describe('response code validation', () => {
     ['string', '200'],
     ['NaN', Number.NaN],
   ])('should reject %s async response code', (_name, code) => {
-    expect(() => validateAsyncResponseCode(code)).toThrow(OASMockValidationError);
+    const failure = captureError(() => validateAsyncResponseCode(code));
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe(
+      `Invalid response code: ${String(code)}. Must be an integer between ${MIN_RESPONSE_CODE} and ${MAX_RESPONSE_CODE}`
+    );
   });
 });
 
@@ -289,7 +338,7 @@ describe('validateResponseData', () => {
   Scenario: Accepting valid sync response data
   Given response data with code, flags, headers, and body
   When validateResponseData is called
-  Then header validation runs and the original data is returned
+  Then the original data is returned
   */
   it('should validate and return response data', () => {
     const data: IResponseData = {
@@ -301,7 +350,6 @@ describe('validateResponseData', () => {
     };
 
     expect(validateResponseData(data)).toBe(data);
-    expect(mockAssertHeaderRecord).toHaveBeenCalledWith(data.headers, 'Response headers');
   });
 
   /*
@@ -320,22 +368,29 @@ describe('validateResponseData', () => {
     ['non-boolean validate', { code: 200, validate: 1 }],
     ['unknown key', { code: 200, typo: true }],
     ['unknown key with undefined value', { code: 200, typo: undefined }],
+    ['non-object headers', { code: 200, headers: 'x' }],
+    ['numeric header value', { code: 200, headers: { 'x-response': 123 } }],
+    ['non-string header array entry', { code: 200, headers: { 'x-response': ['a', 1] } }],
   ])('should reject %s', (_name, data) => {
-    expect(() => validateResponseData(data)).toThrow(OASMockValidationError);
+    const failure = captureError(() => validateResponseData(data));
+
+    expect(failure).toBeInstanceOf(OASMockValidationError);
   });
 
   /*
-  Scenario: Propagating header validation failures
-  Given header validation rejects a header record
+  Scenario: Rejecting malformed header records
+  Given a response with a non-string header value
   When validateResponseData is called
   Then the header validation error propagates
   */
-  it('should propagate header validation errors', () => {
-    const failure = new OASMockValidationError({ message: 'invalid headers' });
-    mockAssertHeaderRecord.mockImplementationOnce(() => {
-      throw failure;
-    });
+  it('should reject malformed header values', () => {
+    const failure = captureError(() =>
+      validateResponseData({ code: 200, headers: { 'x-response': 123 } })
+    );
 
-    expect(() => validateResponseData({ code: 200, headers: { x: '1' } })).toThrow(failure);
+    expect(failure).toBeInstanceOf(OASMockValidationError);
+    expect((failure as Error).message).toBe(
+      'Invalid header value for "x-response": expected a string or an array of strings'
+    );
   });
 });

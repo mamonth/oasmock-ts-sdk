@@ -7,12 +7,32 @@ Then valid fields are copied sparsely, enums are validated, and malformed data r
 
 import { describe, expect, it, vi } from 'vitest';
 import { OASMockApiError, OASMockValidationError } from '../errors';
+import { captureError } from '../test-support/errors';
 import {
   mapHistoryItem,
   mapHistoryOptionsToGetRequestsData,
   mapRequestHistoryResponse,
   mapValidatedHistoryOptionsToGetRequestsData,
 } from './history-mapper';
+
+const INVALID_SEQ = 'Invalid request history seq: expected a finite integer';
+const INVALID_TS = 'Invalid request history ts: expected a finite integer';
+const INVALID_RESPONSE_CODE = 'Invalid request history responseCode: expected a finite integer';
+const INVALID_DELAY = 'Invalid request history delay: expected a finite integer';
+const INVALID_HEADERS =
+  'Invalid request history headers: expected an object of string or string-array values';
+const INVALID_BODY =
+  'Invalid request history body: expected a string, finite number, boolean, array, object, or null';
+const MOCK_NOW = 1_700_000_000_000;
+
+function withMockedNow<T>(fn: () => T): T {
+  const spy = vi.spyOn(Date, 'now').mockReturnValue(MOCK_NOW);
+  try {
+    return fn();
+  } finally {
+    spy.mockRestore();
+  }
+}
 
 describe('mapHistoryItem', () => {
   /*
@@ -128,86 +148,31 @@ describe('mapHistoryItem', () => {
   Then it rejects with OASMockApiError naming the field and carrying the record
   */
   it.each<[string, Record<string, unknown>, string]>([
-    ['string seq', { seq: '1' }, 'Invalid request history seq: expected a finite integer'],
-    ['fractional seq', { seq: 1.5 }, 'Invalid request history seq: expected a finite integer'],
-    [
-      'infinite seq',
-      { seq: Number.POSITIVE_INFINITY },
-      'Invalid request history seq: expected a finite integer',
-    ],
-    ['non-number ts', { ts: '1000' }, 'Invalid request history ts: expected a finite integer'],
-    ['NaN ts', { ts: Number.NaN }, 'Invalid request history ts: expected a finite integer'],
+    ['string seq', { seq: '1' }, INVALID_SEQ],
+    ['fractional seq', { seq: 1.5 }, INVALID_SEQ],
+    ['infinite seq', { seq: Number.POSITIVE_INFINITY }, INVALID_SEQ],
+    ['non-number ts', { ts: '1000' }, INVALID_TS],
+    ['NaN ts', { ts: Number.NaN }, INVALID_TS],
     ['non-string url', { url: 42 }, 'Invalid request history url: expected a string'],
     [
       'non-string resolvedPath',
       { resolvedPath: null },
       'Invalid request history resolvedPath: expected a string',
     ],
-    [
-      'string responseCode',
-      { responseCode: '200' },
-      'Invalid request history responseCode: expected a finite integer',
-    ],
-    [
-      'fractional responseCode',
-      { responseCode: 200.5 },
-      'Invalid request history responseCode: expected a finite integer',
-    ],
-    ['string delay', { delay: '25' }, 'Invalid request history delay: expected a finite integer'],
-    [
-      'fractional delay',
-      { delay: 0.5 },
-      'Invalid request history delay: expected a finite integer',
-    ],
-    [
-      'null headers',
-      { headers: null },
-      'Invalid request history headers: expected an object of string or string-array values',
-    ],
-    [
-      'array headers',
-      { headers: [] },
-      'Invalid request history headers: expected an object of string or string-array values',
-    ],
-    [
-      'string headers',
-      { headers: 'accept' },
-      'Invalid request history headers: expected an object of string or string-array values',
-    ],
-    [
-      'non-plain headers',
-      { headers: new Date() },
-      'Invalid request history headers: expected an object of string or string-array values',
-    ],
-    [
-      'non-string header value',
-      { headers: { 'x-a': 1 } },
-      'Invalid request history headers: expected an object of string or string-array values',
-    ],
-    [
-      'malformed header array value',
-      { headers: { accept: ['a', 2] } },
-      'Invalid request history headers: expected an object of string or string-array values',
-    ],
-    [
-      'infinite body',
-      { body: Number.POSITIVE_INFINITY },
-      'Invalid request history body: expected a string, finite number, boolean, array, object, or null',
-    ],
-    [
-      'function body',
-      { body: () => 'text' },
-      'Invalid request history body: expected a string, finite number, boolean, array, object, or null',
-    ],
-  ])('should reject malformed %s', (_name, item, message) => {
-    const error = (() => {
-      try {
-        mapHistoryItem(item);
-      } catch (reason) {
-        return reason;
-      }
-      return undefined;
-    })();
+    ['string responseCode', { responseCode: '200' }, INVALID_RESPONSE_CODE],
+    ['fractional responseCode', { responseCode: 200.5 }, INVALID_RESPONSE_CODE],
+    ['string delay', { delay: '25' }, INVALID_DELAY],
+    ['fractional delay', { delay: 0.5 }, INVALID_DELAY],
+    ['null headers', { headers: null }, INVALID_HEADERS],
+    ['array headers', { headers: [] }, INVALID_HEADERS],
+    ['string headers', { headers: 'accept' }, INVALID_HEADERS],
+    ['non-plain headers', { headers: new Date() }, INVALID_HEADERS],
+    ['non-string header value', { headers: { 'x-a': 1 } }, INVALID_HEADERS],
+    ['malformed header array value', { headers: { accept: ['a', 2] } }, INVALID_HEADERS],
+    ['infinite body', { body: Number.POSITIVE_INFINITY }, INVALID_BODY],
+    ['function body', { body: () => 'text' }, INVALID_BODY],
+  ])('should reject malformed typed %s', (_name, item, message) => {
+    const error = captureError<OASMockApiError>(() => mapHistoryItem(item));
 
     expect(error).toBeInstanceOf(OASMockApiError);
     expect(error).toMatchObject({ message, details: item });
@@ -393,11 +358,14 @@ describe('mapHistoryOptionsToGetRequestsData', () => {
       'Invalid query field filter "\t\n"',
     ],
   ])('should reject %s', (_name, options, message) => {
-    expect(() =>
+    const error = captureError<OASMockValidationError>(() =>
       mapHistoryOptionsToGetRequestsData(
         options as unknown as Parameters<typeof mapHistoryOptionsToGetRequestsData>[0]
       )
-    ).toThrow(new OASMockValidationError(`${message}: field name must not be empty`));
+    );
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toBe(`${message}: field name must not be empty`);
   });
 
   /*
@@ -407,17 +375,14 @@ describe('mapHistoryOptionsToGetRequestsData', () => {
   Then converts relative times to absolute timestamps
   */
   it('should convert relative time strings to timestamps', () => {
-    const now = Date.now();
-    const result = mapHistoryOptionsToGetRequestsData({ since: '-10s', till: '+1h' });
+    const result = withMockedNow(() =>
+      mapHistoryOptionsToGetRequestsData({ since: '-10s', till: '+1h' })
+    );
 
-    expect(result).toHaveProperty('time_from');
-    expect(result).toHaveProperty('time_till');
-    expect(typeof result?.time_from).toBe('number');
-    expect(typeof result?.time_till).toBe('number');
-    expect(result?.time_from).toBeLessThan(now);
-    expect(result?.time_from).toBeGreaterThan(now - 11000);
-    expect(result?.time_till).toBeGreaterThan(now);
-    expect(result?.time_till).toBeLessThan(now + 3601000);
+    expect(result).toEqual({
+      time_from: MOCK_NOW - 10_000,
+      time_till: MOCK_NOW + 3_600_000,
+    });
   });
 
   /*
@@ -440,11 +405,14 @@ describe('mapHistoryOptionsToGetRequestsData', () => {
   Then converts relative since and passes numeric till unchanged
   */
   it('should handle mixed relative and absolute times', () => {
-    const now = Date.now();
-    const result = mapHistoryOptionsToGetRequestsData({ since: '-5m', till: 9876543210 });
+    const result = withMockedNow(() =>
+      mapHistoryOptionsToGetRequestsData({ since: '-5m', till: 9876543210 })
+    );
 
-    expect(result?.time_from).toBeLessThan(now);
-    expect(result?.time_till).toBe(9876543210);
+    expect(result).toEqual({
+      time_from: MOCK_NOW - 300_000,
+      time_till: 9876543210,
+    });
   });
 
   /*
@@ -472,7 +440,12 @@ describe('mapHistoryOptionsToGetRequestsData', () => {
   Then throws an informative validation error
   */
   it.each(['invalid', '10'])('should reject relative time %s', (since) => {
-    expect(() => mapHistoryOptionsToGetRequestsData({ since })).toThrow(
+    const error = captureError<OASMockValidationError>(() =>
+      mapHistoryOptionsToGetRequestsData({ since })
+    );
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toBe(
       `Invalid relative time format: ${since}. Expected format like '-10s', '+2h'`
     );
   });
@@ -484,13 +457,9 @@ describe('mapHistoryOptionsToGetRequestsData', () => {
   Then the timestamp equals the current time
   */
   it('should handle zero amount', () => {
-    const mockNow = 1234567890;
-    const spy = vi.spyOn(Date, 'now').mockReturnValue(mockNow);
-    try {
-      expect(mapHistoryOptionsToGetRequestsData({ since: '-0s' })?.time_from).toBe(mockNow);
-    } finally {
-      spy.mockRestore();
-    }
+    const result = withMockedNow(() => mapHistoryOptionsToGetRequestsData({ since: '-0s' }));
+
+    expect(result).toEqual({ time_from: MOCK_NOW });
   });
 
   /*
@@ -505,13 +474,9 @@ describe('mapHistoryOptionsToGetRequestsData', () => {
     ['-3h', 10_800_000],
     ['-1d', 86_400_000],
   ] as const)('should convert relative time %s', (since, offsetMs) => {
-    const mockNow = 1_700_000_000_000;
-    const spy = vi.spyOn(Date, 'now').mockReturnValue(mockNow);
-    try {
-      expect(mapHistoryOptionsToGetRequestsData({ since })?.time_from).toBe(mockNow - offsetMs);
-    } finally {
-      spy.mockRestore();
-    }
+    const result = withMockedNow(() => mapHistoryOptionsToGetRequestsData({ since }));
+
+    expect(result).toEqual({ time_from: MOCK_NOW - offsetMs });
   });
 
   /*
@@ -521,11 +486,9 @@ describe('mapHistoryOptionsToGetRequestsData', () => {
   Then returns a future timestamp
   */
   it('should handle positive offset (future time)', () => {
-    const now = Date.now();
-    const result = mapHistoryOptionsToGetRequestsData({ till: '+30s' });
+    const result = withMockedNow(() => mapHistoryOptionsToGetRequestsData({ till: '+30s' }));
 
-    expect(result?.time_till).toBeGreaterThan(now);
-    expect(result?.time_till).toBeLessThan(now + 31000);
+    expect(result).toEqual({ time_till: MOCK_NOW + 30_000 });
   });
 
   /*
@@ -535,7 +498,7 @@ describe('mapHistoryOptionsToGetRequestsData', () => {
   Then the time filter is omitted
   */
   it('should treat empty string as undefined', () => {
-    expect(mapHistoryOptionsToGetRequestsData({ since: '' })).not.toHaveProperty('time_from');
+    expect(mapHistoryOptionsToGetRequestsData({ since: '' })).toEqual({});
   });
 
   /*
@@ -629,11 +592,14 @@ describe('mapHistoryOptionsToGetRequestsData', () => {
     ['body', { bodyFields: { 'items.id': ['1', '2'] } }, 'Invalid body field filter "items.id"'],
     ['query', { queryFields: { page: ['1', '2'] } }, 'Invalid query field filter "page"'],
   ])('should reject array values in %s fields', (_name, options, message) => {
-    expect(() =>
+    const error = captureError<OASMockValidationError>(() =>
       mapHistoryOptionsToGetRequestsData(
         options as Parameters<typeof mapHistoryOptionsToGetRequestsData>[0]
       )
-    ).toThrow(new OASMockValidationError(`${message}: filters must be string values`));
+    );
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toBe(`${message}: filters must be string values`);
   });
 
   /*

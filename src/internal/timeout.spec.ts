@@ -5,7 +5,8 @@ When withTimeout runs
 Then results, errors, timeout errors, and abort signals follow the contract
 */
 
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
+import { captureRejection } from '../test-support/errors';
 import { withTimeout } from './timeout';
 
 describe('withTimeout', () => {
@@ -49,24 +50,25 @@ describe('withTimeout', () => {
   Scenario: Timing out an operation that ignores aborts
   Given an operation that never resolves and a short timeout
   When withTimeout runs
-  Then it rejects with the timeout error and aborts the signal
+  Then it rejects with the timeout error and the operation signal is aborted
   */
-  it('should reject and abort when the operation hangs', async () => {
-    const abortListener = vi.fn();
-    const createTimeoutError = vi.fn(() => new Error('timed out after 10ms'));
+  it('should reject, abort the signal, and use the timeout error when the operation hangs', async () => {
+    const timeoutError = new Error('timed out after 10ms');
+    let operationSignal: AbortSignal | undefined;
 
-    const failure = await withTimeout(
-      (signal) => {
-        signal.addEventListener('abort', abortListener);
-        return new Promise<never>(() => {});
-      },
-      10,
-      createTimeoutError
-    ).catch((error: unknown) => error);
+    const failure = await captureRejection(() =>
+      withTimeout(
+        (signal) => {
+          operationSignal = signal;
+          return new Promise<never>(() => {});
+        },
+        10,
+        () => timeoutError
+      )
+    );
 
-    expect(failure).toEqual(new Error('timed out after 10ms'));
-    expect(createTimeoutError).toHaveBeenCalledTimes(1);
-    expect(abortListener).toHaveBeenCalledTimes(1);
+    expect(failure).toBe(timeoutError);
+    expect(operationSignal?.aborted).toBe(true);
   });
 
   /*

@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { access, constants } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_TIMEOUTS, TEST_CONSTANTS } from './constants';
@@ -124,11 +125,30 @@ async function getBinaryPath(): Promise<string> {
   }
 }
 
+export function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.unref();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const port = typeof address === 'object' && address !== null ? address.port : 0;
+      probe.close((error) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve(port);
+      });
+    });
+  });
+}
+
 export async function startOASMockServer(
   options: { port?: number; apiSpec?: string; prefix?: string } = {}
 ): Promise<OASMockServer> {
-  const port = options.port ?? TEST_CONSTANTS.DEFAULT_OASMOCK_PORT;
-  const apiSpec = options.apiSpec ?? join(__dirname, 'resources/test-api.yaml');
+  const port = options.port ?? (await getFreePort());
+  const apiSpec = options.apiSpec ?? TEST_CONSTANTS.API_SPEC_PATH;
   const binaryPath = await getBinaryPath();
 
   if (process.env.CI) {

@@ -7,6 +7,7 @@ Then the store reflects the local changes without any network access
 
 import { describe, expect, it } from 'vitest';
 import { OASMockValidationError } from '../errors';
+import { captureError } from '../test-support/errors';
 import { ExampleIdStore } from './example-id-store';
 
 describe('ExampleIdStore', () => {
@@ -122,8 +123,10 @@ describe('ExampleIdStore', () => {
   ])('should reject an invalid example ID: %s', (_name, id) => {
     const store = new ExampleIdStore();
 
-    expect(() => store.add(id as string)).toThrow(OASMockValidationError);
-    expect(() => store.add(id as string)).toThrow('Example ID is required');
+    const error = captureError<OASMockValidationError>(() => store.add(id as string));
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toBe('Example ID is required');
     expect(store.size).toBe(0);
   });
 });

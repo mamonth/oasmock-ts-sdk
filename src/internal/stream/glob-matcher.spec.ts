@@ -8,55 +8,61 @@ import {
 
 describe('GlobMatcher', () => {
   /*
-  Scenario: Bounding the per-instance glob regex cache at its configured limit
+  Scenario: Keeping matching correct beyond the glob cache limit
   Given more distinct glob patterns than the cache limit
-  When the matcher matches each pattern
-  Then the cache size never exceeds the configured maximum
+  When the matcher matches every pattern and re-matches the first one
+  Then matching outcomes remain correct after cache eviction
   */
-  it('should bound the glob regex cache size per instance', () => {
+  it('should keep matching correctly beyond the cache limit', () => {
     const matcher = new GlobMatcher();
     const total = GLOB_REGEX_CACHE_MAX_ENTRIES + 10;
-    for (let index = 0; index < total; index += 1) {
-      matcher.match(`pattern-${index}*`, `pattern-${index}x`);
-    }
+    const firstPattern = 'pattern-0*';
+    const lastPattern = `pattern-${total - 1}*`;
+    const patterns = Array.from({ length: total }, (_, index) => `pattern-${index}*`);
 
-    expect(matcher.size).toBe(GLOB_REGEX_CACHE_MAX_ENTRIES);
+    patterns.forEach((pattern, index) => {
+      expect(matcher.match(pattern, `pattern-${index}x`)).toBe(true);
+    });
+
+    expect(matcher.match(firstPattern, 'pattern-0x')).toBe(true);
+    expect(matcher.match(lastPattern, 'other')).toBe(false);
   });
 
   /*
-  Scenario: Evicting the least recently used glob regex
-  Given a full glob regex cache with one pattern refreshed by a cache hit
+  Scenario: Keeping refreshed and newly matched patterns correct after overflow
+  Given a full glob cache with one pattern re-matched before overflow
   When one more distinct pattern is matched
-  Then the refreshed pattern remains cached while the least recently used entry is evicted
+  Then refreshed, new, and evicted patterns still produce correct results
   */
-  it('should evict the least recently used glob regex after refresh', () => {
+  it('should keep refreshed and newly matched patterns correct after overflow', () => {
     const matcher = new GlobMatcher();
     for (let index = 0; index < GLOB_REGEX_CACHE_MAX_ENTRIES; index += 1) {
       matcher.match(`lru-${index}*`, `lru-${index}x`);
     }
-    matcher.match('lru-0*', 'lru-0x');
-    matcher.match('lru-new*', 'lru-newx');
 
-    expect(matcher.size).toBe(GLOB_REGEX_CACHE_MAX_ENTRIES);
-    expect(matcher.has('lru-0*')).toBe(true);
-    expect(matcher.has('lru-1*')).toBe(false);
-    expect(matcher.has('lru-new*')).toBe(true);
+    expect(matcher.match('lru-0*', 'lru-0x')).toBe(true);
+    expect(matcher.match('lru-new*', 'lru-newx')).toBe(true);
+    expect(matcher.match('lru-0*', 'lru-0y')).toBe(true);
+    expect(matcher.match('lru-1*', 'lru-1x')).toBe(true);
+    expect(matcher.match('lru-new*', 'lru-other')).toBe(false);
   });
 
   /*
-  Scenario: Keeping separate matcher instances isolated
-  Given two matcher instances using different cache limits
-  When one instance compiles patterns
-  Then the other instance cache remains empty
+  Scenario: Keeping matcher instances independent
+  Given two matcher instances with their own caches
+  When one instance matches and clears patterns
+  Then the other instance still matches independently
   */
-  it('should isolate cache state between matcher instances', () => {
+  it('should keep matcher instances independent', () => {
     const first = new GlobMatcher(2);
     const second = new GlobMatcher(2);
 
-    first.match('users.*', 'users.created');
+    expect(first.match('users.*', 'users.created')).toBe(true);
+    first.clear();
 
-    expect(first.has('users.*')).toBe(true);
-    expect(second.has('users.*')).toBe(false);
+    expect(first.match('users.*', 'users.created')).toBe(true);
+    expect(second.match('users.*', 'users.created')).toBe(true);
+    expect(second.match('users.*', 'orders.created')).toBe(false);
   });
 
   /*

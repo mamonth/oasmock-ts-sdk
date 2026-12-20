@@ -14,7 +14,10 @@ import {
   resolveCanonicalEnvelopeType,
   resolveEnvelopeProtocol,
   resolveEnvelopeRequestContext,
+  STREAM_CONTROL_TYPE,
+  STREAM_ENVELOPE_TYPE_SET,
   STREAM_ENVELOPE_TYPES,
+  STREAM_SELECTOR_TYPE_SET,
   supportsEnvelopeRequestFilters,
 } from './envelope-metadata';
 
@@ -35,28 +38,22 @@ const scheduleEnvelope: IManageEnvelope = {
   type: 'schedule',
   schedule: { action: 'started', channel: 'orders/eu' },
 };
+const requestContext = {
+  method: 'POST',
+  path: '/orders',
+  resolvedPath: '/orders/42',
+  protocol: 'http' as const,
+  query: 'page=2',
+  body: { name: 'Ada' },
+  rawBody: '{"name":"Ada"}',
+};
 const requestEnvelope: IManageEnvelope = {
   type: 'request',
   request: {
     action: 'accepted',
     requestId: 'req-1',
-    method: 'POST',
-    path: '/orders',
-    resolvedPath: '/orders/42',
-    protocol: 'http',
-    query: 'page=2',
-    body: { name: 'Ada' },
-    rawBody: '{"name":"Ada"}',
+    ...requestContext,
   },
-};
-const expectedRequestContext = {
-  method: 'POST',
-  path: '/orders',
-  resolvedPath: '/orders/42',
-  protocol: 'http',
-  query: 'page=2',
-  body: { name: 'Ada' },
-  rawBody: '{"name":"Ada"}',
 };
 const responseEnvelope: IManageEnvelope = {
   type: 'response',
@@ -87,48 +84,45 @@ const allEnvelopes: Array<[string, IManageEnvelope]> = [
 describe('stream envelope metadata', () => {
   /*
   Scenario: Exposing stream host type metadata
-  Given the stream envelope metadata module
+  Given the stream envelope metadata module and one envelope per runtime type
   When the exported host types are read
-  Then the selector-capable domain types are listed
+  Then host types are the domain envelope types excluding event and subscribed
   */
-  it('should expose the stream host types', () => {
-    expect(STREAM_HOST_TYPES).toEqual([
-      'push',
-      'consumer',
-      'schedule',
-      'request',
-      'response',
-      'example',
-    ]);
+  it('should expose host types for domain envelopes', () => {
+    const expectedHostTypes = allEnvelopes
+      .map(([, envelope]) => envelope.type)
+      .filter((type) => type !== eventEnvelope.type && type !== STREAM_CONTROL_TYPE)
+      .sort();
+
+    expect([...STREAM_HOST_TYPES].sort()).toEqual(expectedHostTypes);
   });
 
   /*
   Scenario: Exposing stream selector type metadata
   Given the stream envelope metadata module
-  When the exported selector types are read
-  Then host types plus the subscribed control type are listed
+  When the exported selector types and selector type set are read
+  Then they cover host types plus the subscribed control type
   */
-  it('should expose the stream selector types', () => {
-    expect(STREAM_SELECTOR_TYPES).toEqual([...STREAM_HOST_TYPES, 'subscribed']);
+  it('should expose selector types covering host types and the control frame', () => {
+    expect(STREAM_SELECTOR_TYPE_SET).toEqual(new Set(STREAM_SELECTOR_TYPES));
+    expect(STREAM_SELECTOR_TYPES).toHaveLength(STREAM_HOST_TYPES.length + 1);
+    for (const type of STREAM_HOST_TYPES) {
+      expect(STREAM_SELECTOR_TYPES).toContain(type);
+    }
+    expect(STREAM_SELECTOR_TYPES).toContain(STREAM_CONTROL_TYPE);
   });
 
   /*
   Scenario: Exposing all runtime envelope types
-  Given the stream envelope metadata module
-  When the exported envelope types are read
-  Then domain, event, and subscribed control types are listed
+  Given one envelope of every supported runtime type
+  When the exported envelope types and type set are read
+  Then they cover every supported envelope type
   */
   it('should expose all runtime envelope types', () => {
-    expect(STREAM_ENVELOPE_TYPES).toEqual([
-      'subscribed',
-      'event',
-      'push',
-      'consumer',
-      'schedule',
-      'request',
-      'response',
-      'example',
-    ]);
+    expect([...STREAM_ENVELOPE_TYPES].sort()).toEqual(
+      allEnvelopes.map(([, envelope]) => envelope.type).sort()
+    );
+    expect(STREAM_ENVELOPE_TYPE_SET).toEqual(new Set(STREAM_ENVELOPE_TYPES));
   });
 
   /*
@@ -240,16 +234,41 @@ describe('stream envelope metadata', () => {
   When extractEnvelopeOwnRequestContext reads each envelope
   Then only request envelopes return their own request context
   */
-  it.each<[string, IManageEnvelope, typeof expectedRequestContext | undefined]>([
+  it.each<[string, IManageEnvelope, typeof requestContext | undefined]>([
     ...allEnvelopes.map(
-      ([name, envelope]): [string, IManageEnvelope, typeof expectedRequestContext | undefined] => [
+      ([name, envelope]): [string, IManageEnvelope, typeof requestContext | undefined] => [
         name,
         envelope,
-        name === 'request' ? expectedRequestContext : undefined,
+        name === 'request' ? requestContext : undefined,
       ]
     ),
   ])('should extract own request context for %s envelopes', (_name, envelope, expected) => {
     expect(extractEnvelopeOwnRequestContext(envelope)).toEqual(expected);
+  });
+
+  /*
+  Scenario: Extracting request headers into own request context
+  Given a request envelope carrying headers
+  When extractEnvelopeOwnRequestContext is called
+  Then the extracted context includes those headers
+  */
+  it('should extract request headers into own request context', () => {
+    const headers = { 'content-type': 'application/x-www-form-urlencoded' };
+    const envelope: IManageEnvelope = {
+      type: 'request',
+      request: { action: 'accepted', requestId: 'req-headers', headers },
+    };
+
+    expect(extractEnvelopeOwnRequestContext(envelope)).toEqual({
+      method: undefined,
+      path: undefined,
+      resolvedPath: undefined,
+      protocol: undefined,
+      query: undefined,
+      headers,
+      body: undefined,
+      rawBody: undefined,
+    });
   });
 
   /*
@@ -263,7 +282,7 @@ describe('stream envelope metadata', () => {
 
     const context = resolveEnvelopeRequestContext(requestEnvelope, lookup);
 
-    expect(context).toEqual(expectedRequestContext);
+    expect(context).toEqual(requestContext);
     expect(lookup).not.toHaveBeenCalled();
   });
 
@@ -346,117 +365,62 @@ describe('stream envelope metadata', () => {
 
   /*
   Scenario: Exposing the request accepted type constant
-  Given the stream envelope metadata module
+  Given the stream envelope metadata module and a request envelope
   When REQUEST_ACCEPTED_TYPE is read
-  Then it equals the canonical accepted request type
+  Then it matches the canonical type resolved from the request envelope
   */
   it('should expose the request accepted type', () => {
-    expect(REQUEST_ACCEPTED_TYPE).toBe('request.accepted');
+    expect(REQUEST_ACCEPTED_TYPE).toBe(resolveCanonicalEnvelopeType(requestEnvelope));
   });
 
   /*
   Scenario: Exposing the request capture type constant
-  Given the stream envelope metadata module
+  Given the stream envelope metadata module and the request type name
   When REQUEST_CAPTURE_TYPE is read
-  Then it equals the expanded request type pattern
+  Then it matches the expanded request query type pattern
   */
   it('should expose the request capture type pattern', () => {
-    expect(REQUEST_CAPTURE_TYPE).toBe('request.*');
+    expect(REQUEST_CAPTURE_TYPE).toBe(expandQueryTypePattern(requestEnvelope.type));
   });
 
   /*
   Scenario: Exposing request context capture targets
-  Given the stream envelope metadata module
+  Given response and example envelopes carrying capture actions
   When REQUEST_CONTEXT_CAPTURE_TARGETS is read
   Then response and example capture actions are listed
   */
   it('should expose request context capture targets', () => {
-    expect(REQUEST_CONTEXT_CAPTURE_TARGETS).toEqual([
-      { type: 'response', action: 'sent' },
-      { type: 'example', action: 'picked' },
-    ]);
+    const capturedEnvelopes = [responseEnvelope, exampleEnvelope];
+
+    expect(REQUEST_CONTEXT_CAPTURE_TARGETS).toEqual(
+      capturedEnvelopes.map((envelope) => ({
+        type: envelope.type,
+        action: extractEnvelopeAction(envelope),
+      }))
+    );
   });
 
   /*
-  Scenario: Falling back gracefully when extracting an unknown envelope action
+  Scenario: Falling back gracefully when extracting an unknown envelope type
   Given an envelope whose type is not part of the metadata table
-  When extractEnvelopeAction reads it
-  Then undefined is returned without throwing
+  When metadata extractors read it
+  Then each extractor returns its neutral fallback without throwing
   */
-  it('should return undefined action for unknown envelopes', () => {
-    expect(extractEnvelopeAction(unknownEnvelope)).toBeUndefined();
-  });
-
-  /*
-  Scenario: Falling back gracefully when resolving an unknown canonical type
-  Given an envelope whose type is not part of the metadata table
-  When resolveCanonicalEnvelopeType reads it
-  Then the raw type is returned without throwing
-  */
-  it('should return the raw type for unknown envelopes', () => {
-    expect(resolveCanonicalEnvelopeType(unknownEnvelope)).toBe('unknown');
-  });
-
-  /*
-  Scenario: Falling back gracefully when extracting an unknown envelope channel
-  Given an envelope whose type is not part of the metadata table
-  When extractEnvelopeChannel reads it
-  Then undefined is returned without throwing
-  */
-  it('should return undefined channel for unknown envelopes', () => {
-    expect(extractEnvelopeChannel(unknownEnvelope)).toBeUndefined();
-  });
-
-  /*
-  Scenario: Falling back gracefully when resolving an unknown envelope protocol
-  Given an envelope whose type is not part of the metadata table
-  When resolveEnvelopeProtocol reads it with a context
-  Then undefined is returned without throwing
-  */
-  it('should return undefined protocol for unknown envelopes', () => {
-    expect(resolveEnvelopeProtocol(unknownEnvelope, { protocol: 'http' })).toBeUndefined();
-  });
-
-  /*
-  Scenario: Falling back gracefully when extracting an unknown request id
-  Given an envelope whose type is not part of the metadata table
-  When extractEnvelopeRequestId reads it
-  Then undefined is returned without throwing
-  */
-  it('should return undefined request id for unknown envelopes', () => {
-    expect(extractEnvelopeRequestId(unknownEnvelope)).toBeUndefined();
-  });
-
-  /*
-  Scenario: Falling back gracefully when extracting unknown own request context
-  Given an envelope whose type is not part of the metadata table
-  When extractEnvelopeOwnRequestContext reads it
-  Then undefined is returned without throwing
-  */
-  it('should return undefined own request context for unknown envelopes', () => {
-    expect(extractEnvelopeOwnRequestContext(unknownEnvelope)).toBeUndefined();
-  });
-
-  /*
-  Scenario: Falling back gracefully when checking unknown request filter support
-  Given an envelope whose type is not part of the metadata table
-  When supportsEnvelopeRequestFilters reads it
-  Then false is returned without throwing
-  */
-  it('should report no request filter support for unknown envelopes', () => {
-    expect(supportsEnvelopeRequestFilters(unknownEnvelope)).toBe(false);
-  });
-
-  /*
-  Scenario: Falling back gracefully when resolving unknown request context
-  Given an envelope whose type is not part of the metadata table
-  When resolveEnvelopeRequestContext reads it with a lookup
-  Then undefined is returned without throwing
-  */
-  it('should return undefined request context for unknown envelopes', () => {
-    expect(
-      resolveEnvelopeRequestContext(unknownEnvelope, () => ({ method: 'GET' }))
-    ).toBeUndefined();
+  it.each<[string, (envelope: IManageEnvelope) => unknown, unknown]>([
+    ['action', (envelope) => extractEnvelopeAction(envelope), undefined],
+    ['canonical type', (envelope) => resolveCanonicalEnvelopeType(envelope), 'unknown'],
+    ['channel', (envelope) => extractEnvelopeChannel(envelope), undefined],
+    ['protocol', (envelope) => resolveEnvelopeProtocol(envelope, { protocol: 'http' }), undefined],
+    ['request id', (envelope) => extractEnvelopeRequestId(envelope), undefined],
+    ['own request context', (envelope) => extractEnvelopeOwnRequestContext(envelope), undefined],
+    ['request filter support', (envelope) => supportsEnvelopeRequestFilters(envelope), false],
+    [
+      'request context',
+      (envelope) => resolveEnvelopeRequestContext(envelope, () => ({ method: 'GET' })),
+      undefined,
+    ],
+  ])('should fall back for unknown envelopes when reading %s', (_name, read, expected) => {
+    expect(read(unknownEnvelope)).toEqual(expected);
   });
 
   /*

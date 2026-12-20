@@ -27,6 +27,18 @@ channels:
     bindings:
       ws:
         method: GET
+  greeting:
+    address: greeting
+    messages:
+      greeting:
+        payload:
+          type: object
+          properties:
+            greeting:
+              type: string
+    bindings:
+      http:
+        method: GET
 operations:
   receiveUpdates:
     action: receive
@@ -36,3 +48,7 @@ operations:
     action: receive
     channel:
       $ref: '#/channels/notifications'
+  receiveGreeting:
+    action: receive
+    channel:
+      $ref: '#/channels/greeting'

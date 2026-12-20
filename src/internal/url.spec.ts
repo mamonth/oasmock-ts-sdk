@@ -7,6 +7,7 @@ Then returns URL with /_mock suffix and no duplicate slashes
 
 import { describe, expect, it } from 'vitest';
 import { OASMockValidationError } from '../errors';
+import { captureError } from '../test-support/errors';
 import {
   normalizeBaseUrl,
   normalizeStateNamespace,
@@ -93,8 +94,10 @@ describe('normalizeBaseUrl', () => {
     ['URL with hash', 'http://example.com/api#frag'],
     ['URL with empty hash', 'http://example.com/api#'],
   ])('should reject %s base URL', (_name, baseUrl) => {
-    expect(() => normalizeBaseUrl(baseUrl as string)).toThrow(OASMockValidationError);
-    expect(() => normalizeBaseUrl(baseUrl as string)).toThrow(/Invalid base URL/);
+    const error = captureError<OASMockValidationError>(() => normalizeBaseUrl(baseUrl as string));
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toMatch(/Invalid base URL/);
   });
 });
 
@@ -105,21 +108,25 @@ describe('normalizeStateNamespace', () => {
   When normalizeStateNamespace is called
   Then the leading slash is kept and only trailing slashes are removed
   */
-  it('should preserve leading slash and trim trailing slashes', () => {
-    expect(normalizeStateNamespace('/v1/')).toBe('/v1');
-    expect(normalizeStateNamespace('api/v2//')).toBe('api/v2');
-    expect(normalizeStateNamespace('/')).toBe('');
+  it.each([
+    ['/v1/', '/v1'],
+    ['api/v2//', 'api/v2'],
+    ['/', ''],
+  ])('should normalize %s to %s while preserving a leading slash', (namespace, expected) => {
+    expect(normalizeStateNamespace(namespace)).toBe(expected);
   });
 
   /*
   Scenario: Normalizing an omitted namespace
-  Given an undefined namespace
+  Given an undefined or empty namespace
   When normalizeStateNamespace is called
   Then returns the empty namespace
   */
-  it('should map an omitted namespace to empty', () => {
-    expect(normalizeStateNamespace()).toBe('');
-    expect(normalizeStateNamespace('')).toBe('');
+  it.each<[string, string | undefined]>([
+    ['omitted namespace', undefined],
+    ['empty namespace', ''],
+  ])('should map %s to empty', (_name, namespace) => {
+    expect(normalizeStateNamespace(namespace)).toBe('');
   });
 
   /*
@@ -155,8 +162,10 @@ describe('normalizeStateNamespace', () => {
     '/..',
     'a/../b',
   ])('should reject dot-segment namespace %s', (namespace) => {
-    expect(() => normalizeStateNamespace(namespace)).toThrow(OASMockValidationError);
-    expect(() => normalizeStateNamespace(namespace)).toThrow(/Invalid state namespace/);
+    const error = captureError<OASMockValidationError>(() => normalizeStateNamespace(namespace));
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toMatch(/Invalid state namespace/);
   });
 });
 
@@ -182,8 +191,10 @@ describe('stateNamespacePath', () => {
   Then throws a clear error instead of building an escaping path
   */
   it.each(['.', '..', 'a/../b'])('should reject dot-segment namespace %s', (namespace) => {
-    expect(() => stateNamespacePath(namespace)).toThrow(OASMockValidationError);
-    expect(() => stateNamespacePath(namespace)).toThrow(/Invalid state namespace/);
+    const error = captureError<OASMockValidationError>(() => stateNamespacePath(namespace));
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toMatch(/Invalid state namespace/);
   });
 });
 
@@ -194,22 +205,16 @@ describe('resolveStateNamespaceTarget', () => {
   When resolveStateNamespaceTarget is called
   Then only the normalized path namespace is produced
   */
-  it.each<[string, string]>([
-    ['v1', 'v1'],
-    ['/v1/', '/v1'],
-    ['api/v2//', 'api/v2'],
-    ['', ''],
-  ])('should resolve %s to %s', (namespace, expectedNamespace) => {
-    const target = resolveStateNamespaceTarget(namespace);
-    expect(target.namespace).toBe(expectedNamespace);
-    if (expectedNamespace.includes('/')) {
-      expect(target.options).toEqual({
-        path: { namespace: expectedNamespace },
-        url: stateNamespacePath(expectedNamespace),
-      });
-    } else {
-      expect(target.options).toEqual({ path: { namespace: expectedNamespace } });
-    }
+  it.each<[string, string, { path: { namespace: string }; url?: string }]>([
+    ['v1', 'v1', { path: { namespace: 'v1' } }],
+    ['/v1/', '/v1', { path: { namespace: '/v1' }, url: '/state//v1' }],
+    ['api/v2//', 'api/v2', { path: { namespace: 'api/v2' }, url: '/state/api/v2' }],
+    ['', '', { path: { namespace: '' } }],
+  ])('should resolve %s to %s', (namespace, expectedNamespace, expectedOptions) => {
+    expect(resolveStateNamespaceTarget(namespace)).toEqual({
+      namespace: expectedNamespace,
+      options: expectedOptions,
+    });
   });
 
   /*
@@ -219,6 +224,8 @@ describe('resolveStateNamespaceTarget', () => {
   Then throws OASMockValidationError
   */
   it('should reject dot-segment namespaces', () => {
-    expect(() => resolveStateNamespaceTarget('a/../b')).toThrow(OASMockValidationError);
+    const error = captureError<OASMockValidationError>(() => resolveStateNamespaceTarget('a/../b'));
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
   });
 });

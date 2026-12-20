@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { OASMockValidationError } from '../../errors';
+import { captureError } from '../../test-support/errors';
 import type { IStreamFilters } from '../../types';
+import { STREAM_ENVELOPE_TYPES } from './envelope-metadata';
 import { normalizeStreamFilters, parseStreamFilters } from './filter-normalize';
+
+function parseValidationError(filters: unknown): OASMockValidationError {
+  const error = captureError(() => parseStreamFilters(filters));
+  expect(error).toBeInstanceOf(OASMockValidationError);
+  return error as OASMockValidationError;
+}
 
 describe('stream filter parsing and validation', () => {
   /*
@@ -66,10 +74,9 @@ describe('stream filter parsing and validation', () => {
     ['scalar protocol', { protocols: 'ftp' }],
     ['array protocol', { protocols: ['http', 'ftp'] }],
   ])('should reject an invalid %s filter', (_name, filters) => {
-    const parse = () => parseStreamFilters(filters);
+    const error = parseValidationError(filters);
 
-    expect(parse).toThrow(OASMockValidationError);
-    expect(parse).toThrow('Invalid protocol filter: ftp');
+    expect(error.message).toContain('Invalid protocol filter: ftp');
   });
 
   /*
@@ -79,10 +86,9 @@ describe('stream filter parsing and validation', () => {
   Then the response code is rejected with a validation error
   */
   it('should reject invalid response code filters', () => {
-    const parse = () => parseStreamFilters({ responseCodes: [200.5] });
+    const error = parseValidationError({ responseCodes: [200.5] });
 
-    expect(parse).toThrow(OASMockValidationError);
-    expect(parse).toThrow('Invalid responseCode filter: 200.5');
+    expect(error.message).toContain('Invalid responseCode filter: 200.5');
   });
 
   /*
@@ -132,10 +138,9 @@ describe('stream filter parsing and validation', () => {
     ['string', 'request'],
     ['array', []],
   ])('should reject %s filter input', (_name, value) => {
-    const parse = () => parseStreamFilters(value);
+    const error = parseValidationError(value);
 
-    expect(parse).toThrow(OASMockValidationError);
-    expect(parse).toThrow('Stream filters must be an object');
+    expect(error.message).toContain('Stream filters must be an object');
   });
 
   /*
@@ -177,10 +182,9 @@ describe('stream filter parsing and validation', () => {
       'Invalid channels filter: expected string entries',
     ],
   ])('should reject %s with a validation error', (_name, filters, expectedMessage) => {
-    const parse = () => parseStreamFilters(filters);
+    const error = parseValidationError(filters);
 
-    expect(parse).toThrow(OASMockValidationError);
-    expect(parse).toThrow(expectedMessage);
+    expect(error.message).toContain(expectedMessage);
   });
 
   /*
@@ -206,10 +210,9 @@ describe('stream filter parsing and validation', () => {
       'Invalid queryFields filter: expected string or string array values',
     ],
   ])('should reject %s with a validation error', (_name, filters, expectedMessage) => {
-    const parse = () => parseStreamFilters(filters);
+    const error = parseValidationError(filters);
 
-    expect(parse).toThrow(OASMockValidationError);
-    expect(parse).toThrow(expectedMessage);
+    expect(error.message).toContain(expectedMessage);
   });
 
   /*
@@ -241,10 +244,9 @@ describe('stream filter parsing and validation', () => {
     ['unknown key with undefined value', { foo: undefined }, 'foo'],
     ['unknown key alongside a valid key', { types: 'request', typo: true }, 'typo'],
   ])('should reject an unknown filter key for %s', (_name, filters, unknownKey) => {
-    const parse = () => parseStreamFilters(filters);
+    const error = parseValidationError(filters);
 
-    expect(parse).toThrow(OASMockValidationError);
-    expect(parse).toThrow(`Unknown stream filter: ${unknownKey}.`);
+    expect(error.message).toContain(`Unknown stream filter: ${unknownKey}.`);
   });
 
   /*
@@ -270,9 +272,9 @@ describe('stream filter parsing and validation', () => {
     ['blank strings', ['', '   ']],
     ['scalar empty', ''],
   ])('should reject %s types input', (_name, types) => {
-    const parse = () => parseStreamFilters({ types });
+    const error = parseValidationError({ types });
 
-    expect(parse).toThrow(OASMockValidationError);
+    expect(error.message).toContain('Invalid types filter: expected at least one non-empty type');
   });
 
   /*
@@ -282,15 +284,16 @@ describe('stream filter parsing and validation', () => {
   Then each input throws OASMockValidationError
   */
   it.each([
-    'requst',
-    'requst.accepted',
-    '.request',
-    'request.',
-    'request..accepted',
-  ])('should reject malformed or unknown type token %j', (token) => {
-    const parse = () => parseStreamFilters({ types: [token] });
+    ['requst', 'Base type must be one of'],
+    ['requst.accepted', 'Base type must be one of'],
+    ['.request', 'Expected non-empty dot-separated type segments'],
+    ['request.', 'Expected non-empty dot-separated type segments'],
+    ['request..accepted', 'Expected non-empty dot-separated type segments'],
+  ])('should reject malformed or unknown type token %j', (token, expectedReason) => {
+    const error = parseValidationError({ types: [token] });
 
-    expect(parse).toThrow(OASMockValidationError);
+    expect(error.message).toContain(`Invalid types filter: ${token}.`);
+    expect(error.message).toContain(expectedReason);
   });
 
   /*
@@ -301,14 +304,7 @@ describe('stream filter parsing and validation', () => {
   */
   it('should accept known types, wildcards, and type.action tokens', () => {
     const types = [
-      'event',
-      'push',
-      'consumer',
-      'schedule',
-      'request',
-      'response',
-      'example',
-      'subscribed',
+      ...STREAM_ENVELOPE_TYPES,
       '*',
       'request.*',
       'request.other',

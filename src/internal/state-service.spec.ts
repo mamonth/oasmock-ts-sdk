@@ -7,6 +7,7 @@ Then validation, namespace targeting, action errors, and response parsing are en
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { OASMockApiError, OASMockValidationError } from '../errors';
+import { captureRejection } from '../test-support/errors';
 import type { TStateValues } from '../types';
 import { StateService } from './state-service';
 
@@ -164,39 +165,65 @@ describe('StateService writes', () => {
   it('should reject failed set actions', async () => {
     client.setStateValues.mockResolvedValue({ success: false });
 
-    await expect(service().set({ key: 'value' })).rejects.toBeInstanceOf(OASMockApiError);
-    await expect(service().set({ key: 'value' })).rejects.toThrow('Failed to set state');
+    const error = await captureRejection<OASMockApiError>(() => service().set({ key: 'value' }));
+
+    expect(error).toBeInstanceOf(OASMockApiError);
+    expect(error.message).toBe('Failed to set state');
   });
 
   /*
   Scenario: Clearing one state namespace
   Given a raw namespace with a trailing slash
-  When clearNamespace runs
-  Then the client receives normalized input and failures name the raw namespace
+  When clearNamespace runs successfully
+  Then the client receives the normalized namespace
   */
-  it('should clear a namespace and report raw namespace failures', async () => {
+  it('should clear a namespace using its normalized form', async () => {
     client.clearStateNamespace.mockResolvedValueOnce({ success: true });
+
     await service().clearNamespace('/v1/');
 
     expect(client.clearStateNamespace).toHaveBeenCalledWith('/v1');
+  });
 
+  /*
+  Scenario: Reporting failed namespace clearing
+  Given a failed clearNamespace action for a raw namespace
+  When clearNamespace runs
+  Then it throws OASMockApiError naming the raw namespace
+  */
+  it('should report raw namespace failures', async () => {
     client.clearStateNamespace.mockResolvedValueOnce({ success: false });
-    await expect(service().clearNamespace('/v1/')).rejects.toThrow(
-      'Failed to clear state namespace: /v1/'
-    );
+
+    const error = await captureRejection<OASMockApiError>(() => service().clearNamespace('/v1/'));
+
+    expect(error).toBeInstanceOf(OASMockApiError);
+    expect(error.message).toBe('Failed to clear state namespace: /v1/');
   });
 
   /*
   Scenario: Clearing all state
-  Given a successful or failed clearAll action response
+  Given a successful clearAll action response
   When clearAll runs
-  Then it reports failure with the clear-all message
+  Then it resolves without an error
   */
-  it('should clear all state and wrap failures', async () => {
+  it('should clear all state', async () => {
     client.clearAllState.mockResolvedValueOnce({ success: true });
-    await expect(service().clearAll()).resolves.toBeUndefined();
 
+    await expect(service().clearAll()).resolves.toBeUndefined();
+  });
+
+  /*
+  Scenario: Reporting a failed clear-all action
+  Given a failed clearAll action response
+  When clearAll runs
+  Then it throws OASMockApiError with the clear-all message
+  */
+  it('should wrap clear-all failures', async () => {
     client.clearAllState.mockResolvedValueOnce({ success: false });
-    await expect(service().clearAll()).rejects.toThrow('Failed to clear all state');
+
+    const error = await captureRejection<OASMockApiError>(() => service().clearAll());
+
+    expect(error).toBeInstanceOf(OASMockApiError);
+    expect(error.message).toBe('Failed to clear all state');
   });
 });

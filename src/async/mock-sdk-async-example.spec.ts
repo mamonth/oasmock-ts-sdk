@@ -5,41 +5,125 @@ When event/interval builders are chained with conditions, delay, and options
 Then addAsyncExample is called with mapped async params
 */
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { OASMockValidationError } from '../errors';
-import type { IAsyncExampleRegistrar } from '../internal/ports';
+import type { AsyncTrigger, IAsyncExampleRegistrar } from '../index';
 import { MockSDK } from '../mock-sdk';
-import { type IAsyncExampleRequest, SDKEvent, type TAsyncConditions } from '../types';
+import { captureError, captureRejection } from '../test-support/errors';
+import {
+  type IAsyncEventExample,
+  type IAsyncExample,
+  type IAsyncExampleRequest,
+  SDKEvent,
+  type TAsyncConditions,
+  type TAsyncProtocol,
+} from '../types';
 import { MockSDKAsyncEventExample, MockSDKAsyncExample } from './mock-sdk-async-example';
 
-const mockAddAsyncExample = vi.fn<IAsyncExampleRegistrar['addAsyncExample']>();
-const mockSdk: IAsyncExampleRegistrar = { addAsyncExample: mockAddAsyncExample };
+const CHANNEL = '/schema/user/updates';
+const BASE_URL = 'http://localhost:19191';
+
+const registeredParams: IAsyncExampleRequest[] = [];
+const stubSdk: IAsyncExampleRegistrar = {
+  addAsyncExample: async (params) => {
+    registeredParams.push(params);
+    return 'example-1';
+  },
+};
 
 function firstAsyncExampleRequest(): IAsyncExampleRequest {
-  const call = mockAddAsyncExample.mock.calls[0];
-  if (!call) {
+  const params = registeredParams[0];
+  if (!params) {
     throw new Error('Expected addAsyncExample to be called');
   }
-  return call[0];
+  return params;
 }
 
 beforeEach(() => {
-  mockAddAsyncExample.mockClear();
+  registeredParams.length = 0;
 });
 
 function eventExample(
   name: string | undefined,
-  channel = '/schema/user/updates',
-  protocol = 'ws' as const
+  channel = CHANNEL,
+  protocol: TAsyncProtocol = 'ws'
 ): MockSDKAsyncEventExample {
-  return new MockSDKAsyncEventExample(mockSdk, channel, protocol, { kind: 'event', name });
+  const trigger: AsyncTrigger = { kind: 'event', name };
+  return new MockSDKAsyncEventExample(stubSdk, channel, protocol, trigger);
 }
 
 function intervalExample(interval = 1000): MockSDKAsyncExample {
-  return new MockSDKAsyncExample(mockSdk, '/schema/user/updates', 'ws', {
-    kind: 'interval',
-    interval,
-  });
+  const trigger: AsyncTrigger = { kind: 'interval', interval };
+  return new MockSDKAsyncExample(stubSdk, CHANNEL, 'ws', trigger);
+}
+
+function pushWithOptions(
+  example: IAsyncExample,
+  payload: unknown,
+  options: unknown
+): Promise<string> {
+  // @ts-expect-error intentionally malformed runtime push options
+  return example.push(payload, options);
+}
+
+function pushOnceWithOptions(
+  example: IAsyncEventExample,
+  payload: unknown,
+  options: unknown
+): Promise<string> {
+  // @ts-expect-error intentionally malformed runtime push options
+  return example.pushOnce(payload, options);
+}
+
+function constructExample(
+  sdk: unknown,
+  channel: unknown,
+  protocol: unknown,
+  trigger: unknown
+): MockSDKAsyncExample {
+  // @ts-expect-error intentionally invalid runtime constructor inputs
+  return new MockSDKAsyncExample(sdk, channel, protocol, trigger);
+}
+
+function constructEventExample(
+  sdk: unknown,
+  channel: unknown,
+  protocol: unknown,
+  trigger: unknown
+): MockSDKAsyncEventExample {
+  // @ts-expect-error intentionally invalid runtime constructor inputs
+  return new MockSDKAsyncEventExample(sdk, channel, protocol, trigger);
+}
+
+type TFetchCall = Parameters<typeof fetch>;
+
+interface IFetchRecorder {
+  calls: TFetchCall[];
+  fetch: typeof fetch;
+}
+
+function createFetchRecorder(): IFetchRecorder {
+  const calls: TFetchCall[] = [];
+  const fetchStub: typeof fetch = async (...args) => {
+    calls.push(args);
+    throw new Error('Unexpected HTTP request');
+  };
+  return { calls, fetch: fetchStub };
+}
+
+function createRealSdk(): { sdk: MockSDK; fetchCalls: TFetchCall[] } {
+  const { calls: fetchCalls, fetch: fetchStub } = createFetchRecorder();
+  const sdk = new MockSDK(BASE_URL, { fetch: fetchStub, trackExamples: false });
+  return { sdk, fetchCalls };
+}
+
+function realEventExample(): {
+  example: IAsyncEventExample;
+  fetchCalls: TFetchCall[];
+} {
+  const { sdk, fetchCalls } = createRealSdk();
+  const example = sdk.asyncChannel(CHANNEL).onEvent('user.created');
+  return { example, fetchCalls };
 }
 
 describe('MockSDKAsyncEventExample', () => {
@@ -51,23 +135,24 @@ describe('MockSDKAsyncEventExample', () => {
   */
   it('should pin the event identity condition', async () => {
     const example = eventExample('user.created');
-    mockAddAsyncExample.mockResolvedValue('example-1');
 
     const id = await example.push({ kind: 'greeting' });
 
     expect(id).toBe('example-1');
-    expect(mockAddAsyncExample).toHaveBeenCalledWith({
-      channel: '/schema/user/updates',
-      protocol: 'ws',
-      kind: 'event',
-      conditions: { '{$event.name}': 'user.created' },
-      interval: undefined,
-      delay: undefined,
-      once: undefined,
-      ttl: undefined,
-      validate: undefined,
-      payload: { kind: 'greeting' },
-    });
+    expect(registeredParams).toEqual([
+      {
+        channel: CHANNEL,
+        protocol: 'ws',
+        kind: 'event',
+        conditions: { '{$event.name}': 'user.created' },
+        interval: undefined,
+        delay: undefined,
+        once: undefined,
+        ttl: undefined,
+        validate: undefined,
+        payload: { kind: 'greeting' },
+      },
+    ]);
   });
 
   /*
@@ -80,7 +165,6 @@ describe('MockSDKAsyncEventExample', () => {
     const example = eventExample('user.created').withConditions({
       '{$connection.id}': 'conn-1',
     });
-    mockAddAsyncExample.mockResolvedValue('example-1');
 
     await example.push({});
 
@@ -99,7 +183,6 @@ describe('MockSDKAsyncEventExample', () => {
   */
   it('should register a one-shot example via pushOnce', async () => {
     const example = eventExample('user.created');
-    mockAddAsyncExample.mockResolvedValue('example-1');
 
     await example.pushOnce({ hello: true }, { ttl: '10s' });
 
@@ -116,27 +199,10 @@ describe('MockSDKAsyncEventExample', () => {
   */
   it('should forward raw delay to addAsyncExample', async () => {
     const example = eventExample('user.created').withDelay('1s');
-    mockAddAsyncExample.mockResolvedValue('example-1');
 
     await example.push({});
 
     expect(firstAsyncExampleRequest().delay).toBe('1s');
-  });
-
-  /*
-  Scenario: Deferring invalid delay validation to addAsyncExample
-  Given an event example configured with an invalid delay duration
-  When withDelay is called and then push is attempted
-  Then withDelay does not throw and the raw delay is forwarded for shared validation
-  */
-  it('should defer invalid delay validation to addAsyncExample', async () => {
-    const example = eventExample('user.created');
-    expect(() => example.withDelay('soon')).not.toThrow();
-    mockAddAsyncExample.mockResolvedValue('example-1');
-
-    await example.push({});
-
-    expect(firstAsyncExampleRequest().delay).toBe('soon');
   });
 
   /*
@@ -147,7 +213,6 @@ describe('MockSDKAsyncEventExample', () => {
   */
   it('should forward raw ttl durations', async () => {
     const example = eventExample('user.created');
-    mockAddAsyncExample.mockResolvedValue('example-1');
 
     await example.push({}, { ttl: '10s', validate: false });
 
@@ -165,10 +230,10 @@ describe('MockSDKAsyncEventExample', () => {
   it('should throw for SDKEvent.ANY without event conditions', async () => {
     const example = eventExample(SDKEvent.ANY);
 
-    await expect(example.push({})).rejects.toThrow(
-      'Event examples require an event-context condition'
-    );
-    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+    const error = await captureRejection<Error>(() => example.push({}));
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toContain('Event examples require an event-context condition');
+    expect(registeredParams).toEqual([]);
   });
 
   /*
@@ -186,10 +251,10 @@ describe('MockSDKAsyncEventExample', () => {
   ])('should reject wildcard event examples with %s conditions', async (_name, conditions) => {
     const example = eventExample(SDKEvent.ANY).withConditions(conditions);
 
-    await expect(example.push({})).rejects.toThrow(
-      'Event examples require an event-context condition'
-    );
-    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+    const error = await captureRejection<Error>(() => example.push({}));
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toContain('Event examples require an event-context condition');
+    expect(registeredParams).toEqual([]);
   });
 
   /*
@@ -203,7 +268,6 @@ describe('MockSDKAsyncEventExample', () => {
     ['arbitrary event field', { '{$event.parity}': 'odd' }],
   ])('should allow SDKEvent.ANY with %s condition', async (_name, conditions) => {
     const example = eventExample(SDKEvent.ANY).withConditions(conditions);
-    mockAddAsyncExample.mockResolvedValue('example-1');
 
     const id = await example.push({ ok: true });
 
@@ -222,56 +286,18 @@ describe('MockSDKAsyncEventExample', () => {
       '{$event.data}': { type: 'object' },
       '{$connection.id}': 'conn-1',
     });
-    mockAddAsyncExample.mockResolvedValue('example-1');
 
     const id = await example.push({ ok: true });
 
     expect(id).toBe('example-1');
-    expect(mockAddAsyncExample).toHaveBeenCalledWith(
+    expect(registeredParams).toEqual([
       expect.objectContaining({
         conditions: {
           '{$event.data}': { type: 'object' },
           '{$connection.id}': 'conn-1',
         },
-      })
-    );
-  });
-
-  /*
-  Scenario: Forwarding reply-context conditions for shared validation
-  Given a concrete event example with a reply-context condition
-  When push is called
-  Then the raw conditions are passed to addAsyncExample
-  */
-  it('should forward reply-context conditions to addAsyncExample', async () => {
-    const example = eventExample('user.created').withConditions({
-      '{$message.payload.kind}': 'ping',
-    });
-    mockAddAsyncExample.mockResolvedValue('example-1');
-
-    await example.push({});
-
-    expect(firstAsyncExampleRequest().conditions).toEqual({
-      '{$event.name}': 'user.created',
-      '{$message.payload.kind}': 'ping',
-    });
-  });
-
-  /*
-  Scenario: Forwarding templated event identity values
-  Given an event example whose identity value contains a template
-  When push is called
-  Then the raw identity condition is passed to addAsyncExample
-  */
-  it('should forward templated event identity values to addAsyncExample', async () => {
-    const example = eventExample('order-{$state.tenant}');
-    mockAddAsyncExample.mockResolvedValue('example-1');
-
-    await example.push({});
-
-    expect(firstAsyncExampleRequest().conditions).toEqual({
-      '{$event.name}': 'order-{$state.tenant}',
-    });
+      }),
+    ]);
   });
 
   /*
@@ -282,7 +308,6 @@ describe('MockSDKAsyncEventExample', () => {
   */
   it('should support built-in triggers', async () => {
     const example = eventExample(SDKEvent.RECEIVE);
-    mockAddAsyncExample.mockResolvedValue('example-1');
 
     await example.push({});
 
@@ -301,11 +326,10 @@ describe('MockSDKAsyncExample (interval)', () => {
   */
   it('should register a periodic example', async () => {
     const example = intervalExample(1000);
-    mockAddAsyncExample.mockResolvedValue('example-2');
 
     const id = await example.push({ ping: 'pong' }, { ttl: '10s', validate: false });
 
-    expect(id).toBe('example-2');
+    expect(id).toBe('example-1');
     const params = firstAsyncExampleRequest();
     expect(params.interval).toBe(1000);
     expect(params.ttl).toBe('10s');
@@ -321,7 +345,10 @@ describe('MockSDKAsyncExample (interval)', () => {
   */
   it('should reject conditions on interval examples', () => {
     const example = intervalExample(1000);
-    expect(() => example.withConditions({ '{$event.name}': 'x' })).toThrow(
+
+    const error = captureError<Error>(() => example.withConditions({ '{$event.name}': 'x' }));
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toContain(
       'Interval examples are single-trigger and cannot have conditions'
     );
   });
@@ -340,12 +367,12 @@ describe('MockSDKAsyncExample validation and push options', () => {
     ['string', 'options'],
     ['number', 1],
   ])('push should reject %s options', async (_name, options) => {
-    const example = eventExample('user.created');
+    const error = await captureRejection<Error>(() =>
+      pushWithOptions(eventExample('user.created'), {}, options)
+    );
 
-    await expect(
-      example.push({}, options as Parameters<typeof example.push>[1])
-    ).rejects.toBeInstanceOf(OASMockValidationError);
-    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(registeredParams).toEqual([]);
   });
 
   /*
@@ -359,34 +386,12 @@ describe('MockSDKAsyncExample validation and push options', () => {
     ['array', []],
     ['string', 'options'],
   ])('pushOnce should reject %s options', async (_name, options) => {
-    const example = eventExample('user.created');
+    const error = await captureRejection<Error>(() =>
+      pushOnceWithOptions(eventExample('user.created'), {}, options)
+    );
 
-    await expect(
-      example.pushOnce({}, options as Parameters<typeof example.pushOnce>[1])
-    ).rejects.toMatchObject({ name: 'OASMockValidationError' });
-    expect(mockAddAsyncExample).not.toHaveBeenCalled();
-  });
-
-  /*
-  Scenario: Forwarding raw async push once and validate flags
-  Given non-boolean once or validate values on push
-  When push is called
-  Then the raw values are forwarded to addAsyncExample for shared validation
-  */
-  it.each<[string, 'once' | 'validate', unknown]>([
-    ['string once', 'once', 'yes'],
-    ['number once', 'once', 1],
-    ['null once', 'once', null],
-    ['string validate', 'validate', 'no'],
-    ['number validate', 'validate', 0],
-    ['null validate', 'validate', null],
-  ])('push should forward raw %s to addAsyncExample', async (_name, field, value) => {
-    const example = eventExample('user.created');
-    mockAddAsyncExample.mockResolvedValue('example-1');
-
-    await example.push({}, { [field]: value } as unknown as Parameters<typeof example.push>[1]);
-
-    expect(firstAsyncExampleRequest()[field]).toBe(value);
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(registeredParams).toEqual([]);
   });
 
   /*
@@ -400,33 +405,12 @@ describe('MockSDKAsyncExample validation and push options', () => {
     ['number once', 1],
     ['null once', null],
   ])('pushOnce should reject %s', async (_name, value) => {
-    const example = eventExample('user.created');
+    const error = await captureRejection<Error>(() =>
+      pushOnceWithOptions(eventExample('user.created'), {}, { once: value })
+    );
 
-    await expect(
-      example.pushOnce({}, { once: value } as unknown as Parameters<typeof example.pushOnce>[1])
-    ).rejects.toBeInstanceOf(OASMockValidationError);
-    expect(mockAddAsyncExample).not.toHaveBeenCalled();
-  });
-
-  /*
-  Scenario: Forwarding malformed validate flags from pushOnce for shared validation
-  Given non-boolean validate values on pushOnce
-  When pushOnce is called
-  Then the raw validate value is forwarded to addAsyncExample
-  */
-  it.each<[string, unknown]>([
-    ['string validate', 'no'],
-    ['number validate', 0],
-    ['null validate', null],
-  ])('pushOnce should forward raw %s to addAsyncExample', async (_name, value) => {
-    const example = eventExample('user.created');
-    mockAddAsyncExample.mockResolvedValue('example-1');
-
-    await example.pushOnce({}, { validate: value } as unknown as Parameters<
-      typeof example.pushOnce
-    >[1]);
-
-    expect(firstAsyncExampleRequest().validate).toBe(value);
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(registeredParams).toEqual([]);
   });
 
   /*
@@ -440,11 +424,13 @@ describe('MockSDKAsyncExample validation and push options', () => {
     ['array', []],
     ['string', 'conditions'],
   ])('withConditions should reject %s', (_name, conditions) => {
-    const example = eventExample('user.created');
+    const error = captureError<Error>(() => {
+      // @ts-expect-error intentionally malformed runtime conditions
+      return eventExample('user.created').withConditions(conditions);
+    });
 
-    expect(() => example.withConditions(conditions as never)).toThrow(
-      'Async conditions must be a non-null object'
-    );
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toContain('Async conditions must be a non-null object');
   });
 
   /*
@@ -455,7 +441,6 @@ describe('MockSDKAsyncExample validation and push options', () => {
   */
   it('should forward code and headers through push options', async () => {
     const example = eventExample('user.created');
-    mockAddAsyncExample.mockResolvedValue('example-1');
 
     await example.push(
       { ok: true },
@@ -482,21 +467,25 @@ describe('MockSDKAsyncExample validation and push options', () => {
   When push or pushOnce is called with a runtime drop option
   Then it rejects with OASMockValidationError before calling addAsyncExample
   */
-  it.each<[string, () => MockSDKAsyncEventExample | MockSDKAsyncExample, 'push' | 'pushOnce']>([
-    ['event push', () => eventExample('user.created'), 'push'],
-    ['event pushOnce', () => eventExample('user.created'), 'pushOnce'],
-    ['interval push', () => intervalExample(1000), 'push'],
-  ])('should reject drop on %s', async (_name, makeExample, method) => {
-    const example = makeExample();
-    const options = { drop: 'reset' } as unknown as Parameters<typeof example.push>[1];
-    const result =
-      method === 'push'
-        ? example.push({ ok: true }, options)
-        : (example as MockSDKAsyncEventExample).pushOnce({ ok: true }, options);
+  it.each<[string, () => Promise<string>]>([
+    [
+      'event push',
+      () => pushWithOptions(eventExample('user.created'), { ok: true }, { drop: 'reset' }),
+    ],
+    [
+      'event pushOnce',
+      () => pushOnceWithOptions(eventExample('user.created'), { ok: true }, { drop: 'reset' }),
+    ],
+    [
+      'interval push',
+      () => pushWithOptions(intervalExample(1000), { ok: true }, { drop: 'reset' }),
+    ],
+  ])('should reject drop on %s', async (_name, call) => {
+    const error = await captureRejection<Error>(() => call());
 
-    await expect(result).rejects.toBeInstanceOf(OASMockValidationError);
-    await expect(result).rejects.toThrow('drop is valid only for reply/response examples');
-    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toContain('drop is valid only for reply/response examples');
+    expect(registeredParams).toEqual([]);
   });
 
   /*
@@ -507,7 +496,6 @@ describe('MockSDKAsyncExample validation and push options', () => {
   */
   it('should forward response options through pushOnce', async () => {
     const example = eventExample('user.created');
-    mockAddAsyncExample.mockResolvedValue('example-1');
 
     await example.pushOnce({ ok: true }, { code: 202, headers: { 'x-reply': 'yes' } });
 
@@ -520,70 +508,104 @@ describe('MockSDKAsyncExample validation and push options', () => {
 });
 
 describe('MockSDKAsyncExample real-flow validation', () => {
-  function realEventExample(): {
-    example: MockSDKAsyncEventExample;
-    fetchMock: ReturnType<typeof vi.fn>;
-  } {
-    const fetchMock = vi.fn();
-    const sdk = new MockSDK('http://localhost:19191', {
-      fetch: fetchMock as unknown as typeof fetch,
-      trackExamples: false,
-    });
-    return {
-      example: new MockSDKAsyncEventExample(sdk, '/schema/user/updates', 'ws', {
-        kind: 'event',
-        name: 'user.created',
-      }),
-      fetchMock,
-    };
-  }
-
   /*
   Scenario: Rejecting malformed push inputs through the real SDK flow
   Given an event builder with an invalid delay, ttl, once, or validate value
   When push is called on a real builder
   Then it rejects with OASMockValidationError before any HTTP request
   */
-  it.each<[string, (example: MockSDKAsyncEventExample) => Promise<string>, RegExp]>([
+  it.each<[string, (example: IAsyncEventExample) => Promise<string>, RegExp]>([
     ['invalid delay', (example) => example.withDelay('soon').push({}), /Invalid duration: soon/],
     ['invalid ttl', (example) => example.push({}, { ttl: '500ms' }), /ttl must|Invalid duration/],
     [
-      'non-boolean once',
-      (example) =>
-        example.push({}, { once: 'yes' } as unknown as Parameters<typeof example.push>[1]),
+      'string once',
+      (example) => pushWithOptions(example, {}, { once: 'yes' }),
       /Async example once must be a boolean/,
     ],
     [
-      'non-boolean validate',
-      (example) =>
-        example.push({}, { validate: 'no' } as unknown as Parameters<typeof example.push>[1]),
+      'number once',
+      (example) => pushWithOptions(example, {}, { once: 1 }),
+      /Async example once must be a boolean/,
+    ],
+    [
+      'null once',
+      (example) => pushWithOptions(example, {}, { once: null }),
+      /Async example once must be a boolean/,
+    ],
+    [
+      'string validate',
+      (example) => pushWithOptions(example, {}, { validate: 'no' }),
+      /Async example validate must be a boolean/,
+    ],
+    [
+      'number validate',
+      (example) => pushWithOptions(example, {}, { validate: 0 }),
+      /Async example validate must be a boolean/,
+    ],
+    [
+      'null validate',
+      (example) => pushWithOptions(example, {}, { validate: null }),
       /Async example validate must be a boolean/,
     ],
   ])('should reject %s before HTTP', async (_name, call, message) => {
-    const { example, fetchMock } = realEventExample();
+    const { example, fetchCalls } = realEventExample();
 
-    await expect(call(example)).rejects.toBeInstanceOf(OASMockValidationError);
-    await expect(call(example)).rejects.toThrow(message);
-    expect(fetchMock).not.toHaveBeenCalled();
+    const error = await captureRejection<Error>(() => call(example));
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toMatch(message);
+    expect(fetchCalls).toEqual([]);
   });
 
   /*
-  Scenario: Rejecting malformed pushOnce once options through the real SDK flow
-  Given an event builder with a non-boolean once option
+  Scenario: Rejecting malformed pushOnce options through the real SDK flow
+  Given an event builder with malformed once or validate pushOnce options
   When pushOnce is called on a real builder
   Then it rejects with OASMockValidationError before any HTTP request
   */
-  it.each([
-    'yes',
-    1,
-    null,
-  ])('should reject malformed pushOnce once %s before HTTP', async (once) => {
-    const { example, fetchMock } = realEventExample();
+  it.each<[string, Record<string, unknown>, RegExp]>([
+    ['string once', { once: 'yes' }, /Async push once must be a boolean/],
+    ['number once', { once: 1 }, /Async push once must be a boolean/],
+    ['null once', { once: null }, /Async push once must be a boolean/],
+    ['string validate', { validate: 'no' }, /Async example validate must be a boolean/],
+    ['number validate', { validate: 0 }, /Async example validate must be a boolean/],
+    ['null validate', { validate: null }, /Async example validate must be a boolean/],
+  ])('should reject malformed pushOnce %s before HTTP', async (_name, options, message) => {
+    const { example, fetchCalls } = realEventExample();
 
-    await expect(
-      example.pushOnce({}, { once } as unknown as Parameters<typeof example.pushOnce>[1])
-    ).rejects.toBeInstanceOf(OASMockValidationError);
-    expect(fetchMock).not.toHaveBeenCalled();
+    const error = await captureRejection<Error>(() => pushOnceWithOptions(example, {}, options));
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toMatch(message);
+    expect(fetchCalls).toEqual([]);
+  });
+
+  /*
+  Scenario: Rejecting invalid event conditions through the real SDK flow
+  Given an event builder with mixed reply-context conditions or a templated identity
+  When push is called on a real builder
+  Then it rejects with OASMockValidationError before any HTTP request
+  */
+  it.each<[string, (sdk: MockSDK) => IAsyncEventExample, RegExp]>([
+    [
+      'mixed reply-context conditions',
+      (sdk) =>
+        sdk.asyncChannel(CHANNEL).onEvent('user.created').withConditions({
+          '{$message.payload.kind}': 'ping',
+        }),
+      /Event examples cannot mix reply contexts/,
+    ],
+    [
+      'templated event identity',
+      (sdk) => sdk.asyncChannel(CHANNEL).onEvent('order-{$state.tenant}'),
+      /Event name must be a literal string/,
+    ],
+  ])('should reject event %s before HTTP', async (_name, buildExample, message) => {
+    const { sdk, fetchCalls } = createRealSdk();
+    const example = buildExample(sdk);
+
+    const error = await captureRejection<Error>(() => example.push({}));
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toMatch(message);
+    expect(fetchCalls).toEqual([]);
   });
 });
 
@@ -599,13 +621,11 @@ describe('MockSDKAsyncExample direct construction validation', () => {
     ['empty registrar', {}],
     ['non-callable addAsyncExample', { addAsyncExample: 'no' }],
   ])('should reject %s', (_name, sdk) => {
-    expect(
-      () =>
-        new MockSDKAsyncExample(sdk as IAsyncExampleRegistrar, '/schema/user/updates', 'ws', {
-          kind: 'interval',
-          interval: 1000,
-        })
-    ).toThrow(OASMockValidationError);
+    const error = captureError(() =>
+      constructExample(sdk, CHANNEL, 'ws', { kind: 'interval', interval: 1000 })
+    );
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
   });
 
   /*
@@ -614,21 +634,20 @@ describe('MockSDKAsyncExample direct construction validation', () => {
   When an async example builder is constructed directly
   Then it throws OASMockValidationError
   */
-  it.each<[string, string, 'ws' | 'http' | 'signalr']>([
+  it.each<[string, string, unknown]>([
     ['empty channel', '', 'ws'],
     ['whitespace channel', '   ', 'ws'],
-    ['unsupported protocol', '/schema/user/updates', 'ftp' as 'ws'],
+    ['unsupported protocol', CHANNEL, 'ftp'],
   ])('should reject %s', (_name, channel, protocol) => {
+    const intervalTrigger = { kind: 'interval', interval: 1000 };
+    const eventTrigger = { kind: 'event', name: 'x' };
+
     expect(
-      () =>
-        new MockSDKAsyncExample(mockSdk, channel, protocol, {
-          kind: 'interval',
-          interval: 1000,
-        })
-    ).toThrow(OASMockValidationError);
+      captureError(() => constructExample(stubSdk, channel, protocol, intervalTrigger))
+    ).toBeInstanceOf(OASMockValidationError);
     expect(
-      () => new MockSDKAsyncEventExample(mockSdk, channel, protocol, { kind: 'event', name: 'x' })
-    ).toThrow(OASMockValidationError);
+      captureError(() => constructEventExample(stubSdk, channel, protocol, eventTrigger))
+    ).toBeInstanceOf(OASMockValidationError);
   });
 
   /*
@@ -648,9 +667,9 @@ describe('MockSDKAsyncExample direct construction validation', () => {
     ['zero interval', { kind: 'interval', interval: 0 }],
     ['fractional interval', { kind: 'interval', interval: 1.5 }],
   ])('should reject %s', (_name, trigger) => {
-    expect(
-      () => new MockSDKAsyncExample(mockSdk, '/schema/user/updates', 'ws', trigger as never)
-    ).toThrow(OASMockValidationError);
+    const error = captureError(() => constructExample(stubSdk, CHANNEL, 'ws', trigger));
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
   });
 
   /*
@@ -660,13 +679,11 @@ describe('MockSDKAsyncExample direct construction validation', () => {
   Then it throws OASMockValidationError
   */
   it('should reject an interval trigger on the event example class', () => {
-    expect(
-      () =>
-        new MockSDKAsyncEventExample(mockSdk, '/schema/user/updates', 'ws', {
-          kind: 'interval',
-          interval: 1000,
-        })
-    ).toThrow(OASMockValidationError);
+    const trigger: AsyncTrigger = { kind: 'interval', interval: 1000 };
+
+    const error = captureError(() => constructEventExample(stubSdk, CHANNEL, 'ws', trigger));
+
+    expect(error).toBeInstanceOf(OASMockValidationError);
   });
 });
 
@@ -677,23 +694,22 @@ describe('MockSDKAsyncExample kind and unknown push options', () => {
   When the builder method is called
   Then it rejects with OASMockValidationError naming the key and allowed keys
   */
-  it.each<[string, () => MockSDKAsyncExample, 'push' | 'pushOnce']>([
-    ['event push', () => eventExample('user.created'), 'push'],
-    ['event pushOnce', () => eventExample('user.created'), 'pushOnce'],
-    ['interval push', () => intervalExample(1000), 'push'],
-  ])('should reject unknown push options for %s', async (_name, makeExample, method) => {
-    const example = makeExample();
-    const options = { typo: true } as unknown as Parameters<typeof example.push>[1];
-    const result =
-      method === 'push'
-        ? example.push({ ok: true }, options)
-        : (example as MockSDKAsyncEventExample).pushOnce({ ok: true }, options);
+  it.each<[string, () => Promise<string>]>([
+    [
+      'event push',
+      () => pushWithOptions(eventExample('user.created'), { ok: true }, { typo: true }),
+    ],
+    [
+      'event pushOnce',
+      () => pushOnceWithOptions(eventExample('user.created'), { ok: true }, { typo: true }),
+    ],
+    ['interval push', () => pushWithOptions(intervalExample(1000), { ok: true }, { typo: true })],
+  ])('should reject unknown push options for %s', async (_name, call) => {
+    const error = await captureRejection<Error>(() => call());
 
-    await expect(result).rejects.toBeInstanceOf(OASMockValidationError);
-    await expect(result).rejects.toThrow(
-      /Unknown async push option key: "typo"\. Allowed keys: .*drop/
-    );
-    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(error.message).toMatch(/Unknown async push option key: "typo"\. Allowed keys: .*drop/);
+    expect(registeredParams).toEqual([]);
   });
 
   /*
@@ -703,11 +719,12 @@ describe('MockSDKAsyncExample kind and unknown push options', () => {
   Then it rejects with OASMockValidationError before addAsyncExample
   */
   it('should reject unknown push options with undefined values', async () => {
-    const example = eventExample('user.created');
-    const options = { typo: undefined } as unknown as Parameters<typeof example.push>[1];
+    const error = await captureRejection<Error>(() =>
+      pushWithOptions(eventExample('user.created'), {}, { typo: undefined })
+    );
 
-    await expect(example.push({}, options)).rejects.toBeInstanceOf(OASMockValidationError);
-    expect(mockAddAsyncExample).not.toHaveBeenCalled();
+    expect(error).toBeInstanceOf(OASMockValidationError);
+    expect(registeredParams).toEqual([]);
   });
 
   /*
@@ -720,8 +737,6 @@ describe('MockSDKAsyncExample kind and unknown push options', () => {
     ['event builder', () => eventExample('user.created'), 'event'],
     ['interval builder', () => intervalExample(1000), 'interval'],
   ])('should pass explicit %s kind', async (_name, makeExample, kind) => {
-    mockAddAsyncExample.mockResolvedValue('example-1');
-
     await makeExample().push({ ok: true });
 
     expect(firstAsyncExampleRequest().kind).toBe(kind);
